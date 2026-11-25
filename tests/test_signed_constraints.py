@@ -1,8 +1,8 @@
 import ast
+import tracemalloc
 import unittest
 from decimal import Decimal, localcontext
 from pathlib import Path
-import tracemalloc
 from unittest import mock
 
 import numpy as np
@@ -64,6 +64,76 @@ class _JointDofs(Optimizable):
 
     def __init__(self, parents):
         super().__init__(depends_on=parents)
+
+
+class PairDistanceTreeTests(unittest.TestCase):
+    def test_sparse_tiles_preserve_the_hard_minimum_and_both_gradients(self):
+        # Equidistant points in different tiles contribute to the same sum.
+        left = np.array([[0.0, 0.0, 0.0], [0.25, 0.0, 0.0]])
+        right = np.ones((2**15 + 1, 3))
+        right[0] = [0.0, 0.001, 0.002]
+        right[-1] = [0.25, -0.001, -0.002]
+        points = [left, right]
+        pairs = [(0, 1)]
+        temperature = 0.001
+        hard, smooth, gradients = signed_constraints._dense_pair_distance(
+            points, pairs, temperature
+        )
+        with mock.patch.object(signed_constraints, "_dense_pair_distance", side_effect=AssertionError):
+            sparse_hard, sparse_smooth, sparse_gradients = (
+                signed_constraints.soft_min_pair_distance(points, iter(pairs), temperature)
+            )
+        self.assertEqual(hard, sparse_hard)
+        self.assertAlmostEqual(smooth, sparse_smooth, places=15)
+        for expected, actual in zip(gradients, sparse_gradients):
+            np.testing.assert_allclose(actual, expected, rtol=1e-13, atol=1e-15)
+
+    def test_many_sparse_tiles_do_not_retain_their_trees(self):
+        rng = np.random.default_rng(886)
+        points = [rng.uniform(-9.0, 9.0, (2**15, 3)) for _ in range(2)]
+        with mock.patch.object(signed_constraints, "_dense_pair_distance", side_effect=AssertionError):
+            tracemalloc.start()
+            try:
+                signed_constraints.soft_min_pair_distance(points, [(0, 1)], 1e-6)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+        self.assertLess(peak, 16 * 2**20, f"peak scratch memory {peak} bytes")
+
+    def test_large_surface_tiles_are_indexed_once(self):
+        rng = np.random.default_rng(817)
+        left = rng.uniform(-9.0, 9.0, (128, 3))
+        right = rng.uniform(-9.0, 9.0, (2**16, 3))
+        points = [left, right]
+        pairs = [(0, 1)]
+        temperature = 1e-6
+        make_tree = signed_constraints.cKDTree
+        with mock.patch.object(signed_constraints, "cKDTree", side_effect=make_tree) as indexes:
+            with mock.patch.object(signed_constraints, "_dense_pair_distance", side_effect=AssertionError):
+                actual_minimum, _, _ = signed_constraints.soft_min_pair_distance(
+                    points, pairs, temperature
+                )
+        large_tile_builds = sum(len(call.args[0]) == len(right) // 2 for call in indexes.call_args_list)
+        self.assertEqual(large_tile_builds, 2)
+        expected_minimum, _, _ = signed_constraints._dense_pair_distance(points, pairs, temperature)
+        self.assertEqual(actual_minimum, expected_minimum)
+
+    def test_dense_overlap_and_subnormal_squared_distances_use_the_reference(self):
+        rng = np.random.default_rng(5194)
+        left = rng.uniform(-0.003, 0.003, (256, 3))
+        right = rng.uniform(-0.003, 0.003, (256, 3))
+        near = np.zeros_like(left)
+        almost_coincident = np.full_like(right, 1e-170)
+        dense_reference = signed_constraints._dense_pair_distance
+        for points in ([left, right], [near, almost_coincident]):
+            with self.subTest(first_point=points[0][0].tolist()):
+                expected = dense_reference(points, [(0, 1)], 0.005)
+                with mock.patch.object(signed_constraints, "_dense_pair_distance", wraps=dense_reference) as dense:
+                    actual = signed_constraints.soft_min_pair_distance(points, [(0, 1)], 0.005)
+                dense.assert_called_once()
+                self.assertEqual(actual[:2], expected[:2])
+                for actual_gradient, expected_gradient in zip(actual[2], expected[2]):
+                    np.testing.assert_array_equal(actual_gradient, expected_gradient)
 
 
 def _central_difference(signed_value_fn, dofs_owner, direction, step=1.0e-6):
@@ -981,18 +1051,17 @@ class SampledGeometryTests(unittest.TestCase):
 
 class SignedConstraintsImportBoundaryTests(unittest.TestCase):
     def test_the_rows_import_nothing_from_the_solver(self):
-        # The geometry rows serve any optimizer: the module imports simsopt
-        # and numpy, and no solver module (the
-        # package's __init__ still runs, as for any submodule import).
+        # The geometry rows depend on geometry and numerical primitives.
+        # Keep the allowlist specific enough to catch a solver dependency.
         tree = ast.parse(Path(signed_constraints.__file__).read_text(encoding="utf-8"))
-        roots = set()
+        modules = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
-                roots.update(alias.name.split(".")[0] for alias in node.names)
+                modules.update(alias.name for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
                 self.assertEqual(node.level, 0, "signed_constraints imports a solver module")
-                roots.add(node.module.split(".")[0])
-        self.assertEqual(roots, {"numpy", "simsopt"})
+                modules.add(node.module)
+        self.assertEqual(modules, {"numpy", "scipy.spatial", "simsopt._core.derivative"})
 
 
 if __name__ == "__main__":

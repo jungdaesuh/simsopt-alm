@@ -4,8 +4,9 @@ Every kernel returns ``(signed_value, grad, hard_signed_value)``.
 ``hard_signed_value`` is the constraint at the extremum over the sampled points
 (quadrature points of curves and surface), and ``signed_value`` its log-sum-exp
 surrogate at ``temperature`` T over every sample (curvature) or every point pair
-(distances), with no support truncation. A pair enters through the smooth
-distance ``s(d) = sqrt(d^2 + T^2) - T`` (``d - T <= s(d) <= d``, differentiable
+(distances). The sparse distance calculation drops a tail bounded below
+floating-point precision relative to the nearest pair. Each pair enters through
+``s(d) = sqrt(d^2 + T^2) - T`` (``d - T <= s(d) <= d``, differentiable
 at coincident points), so ``signed_value`` is a smooth function of the sampled
 points and ``grad = d(signed_value)/dx`` over the free dofs of
 ``objective_optimizable`` holds everywhere (an empty array when it has
@@ -35,6 +36,7 @@ curve, so no nonfinite gradient is returned.
 """
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 from simsopt._core.derivative import Derivative
 
@@ -45,11 +47,12 @@ __all__ = [
 ]
 
 
-# Point pairs per distance block. A block holds its three coordinate
-# differences, squared distances, regularized norms, smooth distances and
-# weights (about 8 floats, 64 bytes, per pair), so the kernels' scratch memory
-# stays near 4-5 MiB whatever the number of pairs.
+# Pair storage is bounded per block. Dense blocks use about eight floats
+# per pair, or 4–5 MiB of pair scratch. Sparse searches also keep one index
+# per point set and at most two tile indexes, with storage linear in their
+# point counts.
 _PAIR_BLOCK = 1 << 16
+_SPARSE_PAIR_BLOCK = 1 << 15
 
 # The kernels' domain (module docstring).
 TEMPERATURE_RANGE = (1.0e-100, 1.0e100)
@@ -91,12 +94,18 @@ def soft_min_pair_distance(point_sets, set_pairs, temperature: float):
     ``d(soft_min)/d points`` per set. ``temperature`` and the points must lie
     in the module's domain (``ValueError`` otherwise); no square or quotient
     of d or T is formed unscaled, so d underflows gracefully near contact.
-    Pairs are visited in blocks of
-    ``_PAIR_BLOCK`` with the running minimum of s as the exponent shift, so
-    every exponent is <= 0.
+    Both implementations bound temporary storage by visiting pairs in blocks.
     """
     temperature = require_smoothing_temperature(temperature)
     point_sets = [require_sample_coordinates(points) for points in point_sets]
+    set_pairs = tuple(set_pairs)
+    sparse = _sparse_pair_distance(point_sets, set_pairs, temperature)
+    if sparse is not None:
+        return sparse
+    return _dense_pair_distance(point_sets, set_pairs, temperature)
+
+
+def _dense_pair_distance(point_sets, set_pairs, temperature):
     gradients = [np.zeros_like(points) for points in point_sets]
     shift = np.inf
     hard_min = np.inf
@@ -152,6 +161,74 @@ def soft_min_pair_distance(point_sets, set_pairs, temperature: float):
     for gradient in gradients:
         gradient /= weight_sum
     soft_min = shift - temperature * float(np.log(weight_sum))
+    return hard_min, soft_min, gradients
+
+
+def _pair_tiles(tree, step):
+    if step >= tree.n:
+        yield slice(None), tree
+    else:
+        for start in range(0, tree.n, step):
+            window = slice(start, start + step)
+            yield window, cKDTree(tree.data[window])
+
+
+def _sparse_pair_distance(point_sets, set_pairs, temperature):
+    """Use a bounded tree search, or return None for the dense reference."""
+    if not 1e-6 <= temperature <= 0.01 or any(
+        points.ndim != 2 or points.shape[1] != 3 or not len(points)
+        or np.max(np.abs(points)) > 10.0 for points in point_sets
+    ):
+        return None
+    pair_count = sum(len(point_sets[i]) * len(point_sets[j]) for i, j in set_pairs)
+    if not _SPARSE_PAIR_BLOCK <= pair_count <= (1 << 30):
+        return None
+
+    trees = [cKDTree(points) for points in point_sets]
+    nearest = min(float(trees[j].query(point_sets[i])[0].min()) for i, j in set_pairs)
+    if nearest < 1e-150:
+        return None
+
+    # s(d) >= d - T and s(d_min) <= d_min. Beyond d_min + 65*T, each pair
+    # contributes < exp(-64) relative to the nearest. The extra width covers
+    # rounding in tree distances; pair_count bounds the total omitted weight.
+    cutoff = nearest + 66.0 * temperature
+    if sum(trees[i].count_neighbors(trees[j], cutoff) for i, j in set_pairs) > pair_count // 8:
+        return None
+
+    root = np.hypot(nearest, temperature)
+    shift = nearest * ((nearest / root) / (1.0 + temperature / root))
+    gradients = [np.zeros_like(points) for points in point_sets]
+    weight_sum = 0.0
+    hard_min = np.inf
+    for i, j in set_pairs:
+        first, second = trees[i], trees[j]
+        column_step = min(second.n, _SPARSE_PAIR_BLOCK)
+        row_step = max(1, _SPARSE_PAIR_BLOCK // column_step)
+        # The wider column index is shared by every row tile. Build it once
+        # while retaining only the current row and column indexes.
+        for columns, right_tree in _pair_tiles(second, column_step):
+            for rows, left_tree in _pair_tiles(first, row_step):
+                entries = left_tree.sparse_distance_matrix(right_tree, cutoff, output_type="ndarray")
+                if not len(entries):
+                    continue
+                left, right = entries["i"], entries["j"]
+                differences = left_tree.data[left] - right_tree.data[right]
+                distances = np.hypot(np.hypot(differences[:, 0], differences[:, 1]), differences[:, 2])
+                hard_min = min(hard_min, float(distances.min()))
+                roots = np.hypot(distances, temperature)
+                smooth_distances = distances * ((distances / roots) / (1.0 + temperature / roots))
+                weights = np.exp((shift - smooth_distances) / temperature)
+                weight_sum += float(weights.sum())
+                weighted_directions = (differences / roots[:, None]) * weights[:, None]
+                for axis, direction in enumerate(weighted_directions.T):
+                    gradients[i][rows, axis] += np.bincount(left, direction, minlength=left_tree.n)
+                    gradients[j][columns, axis] -= np.bincount(right, direction, minlength=right_tree.n)
+    if weight_sum < 0.5:
+        return None
+    for gradient in gradients:
+        gradient /= weight_sum
+    soft_min = min(hard_min, shift - temperature * float(np.log(weight_sum)))
     return hard_min, soft_min, gradients
 
 
