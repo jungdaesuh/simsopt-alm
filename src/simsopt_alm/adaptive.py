@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from numbers import Integral
+from numbers import Integral, Real
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -327,6 +327,7 @@ class AdaptiveALMCheckpoint:
     total_physics_evals: int
     best_feasible_x: Optional[np.ndarray]
     best_feasible_objective: Optional[float]
+    best_feasible_is_margined: Optional[bool] = None
 
     def __post_init__(self) -> None:
         x = _readonly(self.x)
@@ -371,10 +372,16 @@ class AdaptiveALMCheckpoint:
             best_objective = _finite(
                 "AdaptiveALMCheckpoint.best_feasible_objective", best_objective
             )
+        best_is_margined = self.best_feasible_is_margined
+        if best_is_margined is not None and type(best_is_margined) is not bool:
+            raise ValueError(
+                "AdaptiveALMCheckpoint.best_feasible_is_margined must be bool or None"
+            )
         object.__setattr__(self, "x", x)
         object.__setattr__(self, "multipliers_physical", multipliers)
         object.__setattr__(self, "best_feasible_x", best_x)
         object.__setattr__(self, "best_feasible_objective", best_objective)
+        object.__setattr__(self, "best_feasible_is_margined", best_is_margined)
         object.__setattr__(self, "penalty_physical", float(self.penalty_physical))
         object.__setattr__(self, "relative_penalty", float(self.relative_penalty))
         object.__setattr__(self, "fixed_reference", float(self.fixed_reference))
@@ -421,6 +428,7 @@ class AdaptiveALMCheckpoint:
                 if self.best_feasible_objective is None
                 else float(self.best_feasible_objective)
             ),
+            "best_feasible_is_margined": self.best_feasible_is_margined,
         }
 
     @classmethod
@@ -442,10 +450,24 @@ class AdaptiveALMCheckpoint:
             physics = data["total_physics_evals"]
             best_x = data.get("best_feasible_x")
             best_objective = data.get("best_feasible_objective")
+            best_is_margined = data.get("best_feasible_is_margined")
         except KeyError as exc:
             raise ValueError(
                 "AdaptiveALMCheckpoint.from_dict missing key " + str(exc)
             ) from exc
+        if best_is_margined is not None and type(best_is_margined) is not bool:
+            raise ValueError(
+                "AdaptiveALMCheckpoint.best_feasible_is_margined must be bool or None"
+            )
+        completed_val = _integer(
+            "AdaptiveALMCheckpoint.completed_outer_iterations", completed
+        )
+        inner_val = _integer(
+            "AdaptiveALMCheckpoint.total_inner_iterations", inner
+        )
+        physics_val = _integer(
+            "AdaptiveALMCheckpoint.total_physics_evals", physics
+        )
         return cls(
             x=np.asarray(x, dtype=float),
             multipliers_physical=np.asarray(multipliers, dtype=float),
@@ -453,15 +475,16 @@ class AdaptiveALMCheckpoint:
             relative_penalty=float(relative),
             fixed_reference=float(reference),
             previous_shifted_violation=float(previous),
-            completed_outer_iterations=int(completed),
-            total_inner_iterations=int(inner),
-            total_physics_evals=int(physics),
+            completed_outer_iterations=completed_val,
+            total_inner_iterations=inner_val,
+            total_physics_evals=physics_val,
             best_feasible_x=(
                 None if best_x is None else np.asarray(best_x, dtype=float)
             ),
             best_feasible_objective=(
                 None if best_objective is None else float(best_objective)
             ),
+            best_feasible_is_margined=best_is_margined,
         )
 
 
@@ -633,6 +656,11 @@ def _validate_physics(
                 f"at row {index}"
             )
     extras = physics.extras
+    if bool(extras.get("nonfinite_evaluation", False)):
+        raise ValueError("evaluate_physics flagged a non-finite evaluation")
+    step_ok = extras.get("search_step_success", True)
+    if step_ok is not None and not bool(step_ok):
+        raise ValueError("evaluate_physics flagged a failed search step")
     for key in (
         "hard_signed_constraint_values",
         "hard_violation_values",
@@ -669,33 +697,242 @@ def _hard_channels(physics: ALMPhysics) -> Tuple[np.ndarray, np.ndarray, np.ndar
     return hard_signed, hard_violation, dual_values
 
 
+def _validate_constraint_names(constraint_names) -> Tuple[str, ...]:
+    """Validate a sequence of at most 500 constraint-name strings."""
+    if isinstance(constraint_names, (str, bytes)):
+        raise ValueError("constraint_names must be a sequence of strings")
+    try:
+        raw_names = list(constraint_names)
+    except TypeError as exc:
+        raise ValueError(
+            "constraint_names must be a sequence of strings"
+        ) from exc
+    if len(raw_names) > 500:
+        raise ValueError("constraint_names must contain at most 500 names")
+    names = []
+    for index, name in enumerate(raw_names):
+        if not isinstance(name, str):
+            raise ValueError(f"constraint_names[{index}] must be a string")
+        names.append(name)
+    return tuple(names)
+
+
+def _is_real_scalar(item) -> bool:
+    if isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        return False
+    return isinstance(item, (Real, np.floating, np.integer))
+
+
+def _is_strict_int(item) -> bool:
+    if isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        return False
+    return isinstance(item, (Integral, np.integer))
+
+
+def _validate_constraint_margins(
+    constraint_margins, n_constraints: int
+) -> np.ndarray:
+    """Validate optional scalar or length-m nonnegative finite constraint margins."""
+    if constraint_margins is None:
+        margins = np.zeros(n_constraints, dtype=float)
+        margins.setflags(write=False)
+        return margins
+    if isinstance(constraint_margins, (str, bytes, bool, np.bool_)):
+        raise ValueError("constraint_margins must be scalar or a numeric vector")
+    if isinstance(constraint_margins, np.ndarray):
+        if constraint_margins.dtype.kind not in ("f", "i", "u", "O"):
+            raise ValueError(
+                "constraint_margins must be scalar or a real numeric vector"
+            )
+    try:
+        raw = np.asarray(constraint_margins, dtype=object)
+    except Exception as exc:
+        raise ValueError(
+            "constraint_margins must be scalar or a numeric vector"
+        ) from exc
+    if raw.ndim == 0:
+        item = raw.item()
+        if not _is_real_scalar(item):
+            raise ValueError(
+                "constraint_margins must be a real number, not bool/string/complex"
+            )
+        scalar = float(item)
+        if not np.isfinite(scalar):
+            raise ValueError("constraint_margins must be finite")
+        if scalar < 0.0:
+            raise ValueError("constraint_margins must be nonnegative")
+        margins = np.full(n_constraints, scalar, dtype=float)
+        margins.setflags(write=False)
+        return margins
+    if raw.ndim != 1 or raw.shape != (n_constraints,):
+        raise ValueError(
+            f"constraint_margins shape {raw.shape} != ({n_constraints},)"
+        )
+    for item in raw:
+        if not _is_real_scalar(item):
+            raise ValueError(
+                "constraint_margins must contain real numbers, not bool/string/complex"
+            )
+    margins = np.array([float(item) for item in raw], dtype=float)
+    if not np.all(np.isfinite(margins)):
+        raise ValueError("constraint_margins must be finite")
+    if np.any(margins < 0.0):
+        raise ValueError("constraint_margins must be nonnegative")
+    margins.setflags(write=False)
+    return margins
+
+
+def _validate_topological_constraint_indices(
+    topological_constraint_indices, n_constraints: int
+) -> Tuple[int, ...]:
+    """Validate a sequence of distinct integer indices in ``[0, n_constraints)``."""
+    if isinstance(topological_constraint_indices, (str, bytes)):
+        raise ValueError(
+            "topological_constraint_indices must be a sequence of integers"
+        )
+    if isinstance(topological_constraint_indices, np.ndarray):
+        if topological_constraint_indices.ndim != 1:
+            raise ValueError(
+                "topological_constraint_indices must be one-dimensional"
+            )
+        if topological_constraint_indices.dtype.kind not in ("i", "u", "O"):
+            raise ValueError(
+                "topological_constraint_indices must contain integers"
+            )
+    try:
+        raw = list(topological_constraint_indices)
+    except TypeError as exc:
+        raise ValueError(
+            "topological_constraint_indices must be a sequence of integers"
+        ) from exc
+    seen = set()
+    indices = []
+    for index in raw:
+        if not _is_strict_int(index):
+            raise ValueError(
+                "topological_constraint_indices must contain integers"
+            )
+        index_value = int(index)
+        if index_value < 0 or index_value >= n_constraints:
+            raise ValueError(
+                "topological_constraint_indices entry "
+                f"{index_value} is outside [0, {n_constraints})"
+            )
+        if index_value in seen:
+            raise ValueError(
+                "topological_constraint_indices must be distinct"
+            )
+        seen.add(index_value)
+        indices.append(index_value)
+    return tuple(sorted(indices))
+
+
+def _run_topological_check(
+    topological_check_fn, x_phys: np.ndarray
+) -> Tuple[bool, str]:
+    """Invoke ``topological_check_fn`` and validate its ``(bool, str)`` return."""
+    if topological_check_fn is None:
+        return True, ""
+    checked = topological_check_fn(np.array(x_phys, dtype=float, copy=True))
+    if not isinstance(checked, tuple) or len(checked) != 2:
+        raise ValueError("topological_check_fn must return (bool, str)")
+    ok, reason = checked
+    if not isinstance(ok, (bool, np.bool_)):
+        raise ValueError(
+            "topological_check_fn must return a bool as its first item"
+        )
+    if not isinstance(reason, str):
+        raise ValueError(
+            "topological_check_fn must return a str as its second item"
+        )
+    return bool(ok), reason
+
+
+def _bad_trial_barrier(
+    z_value: np.ndarray,
+    z_anchor: np.ndarray,
+    f_anchor: float,
+    grad_anchor: np.ndarray,
+) -> Tuple[float, np.ndarray]:
+    """Return a finite barrier with a positive slope along a rejected step.
+
+    L-BFGS-B's More-Thuente line search relies on a nonzero directional
+    derivative.  Returning a huge constant with a zero gradient makes the
+    search collapse to ``alpha=0``; this barrier instead grows along the
+    rejected direction so the line search backtracks toward ``z_anchor``.
+    """
+    anchor = np.asarray(z_anchor, dtype=float)
+    delta = np.asarray(z_value, dtype=float) - anchor
+    dist = float(np.linalg.norm(delta))
+    grad_anchor = np.asarray(grad_anchor, dtype=float)
+    grad_norm = float(np.linalg.norm(grad_anchor))
+    slope = max(
+        1.0e2,
+        10.0 * grad_norm,
+        10.0 * max(1.0, abs(float(f_anchor))),
+    )
+    if dist > 1e-15:
+        barrier_val = float(f_anchor) + slope * (dist + 0.1)
+        barrier_grad = (slope / dist) * delta
+        return barrier_val, barrier_grad
+    return float(f_anchor) + slope, np.zeros_like(anchor)
+
+
 def _measure(
     physics: ALMPhysics,
     x_phys: np.ndarray,
     multipliers: np.ndarray,
     penalty: float,
     base_bounds,
+    constraint_margins=None,
+    topological_indices=(),
 ) -> Dict[str, float]:
     smooth_values = np.asarray(physics.constraint_values, dtype=float)
     hard_signed, hard_violation, _dual_values = _hard_channels(physics)
+    count = int(smooth_values.size)
+    if constraint_margins is None:
+        margins = np.zeros(count, dtype=float)
+    else:
+        margins = np.asarray(constraint_margins, dtype=float)
+    topological = np.asarray(topological_indices, dtype=int)
+    active_mask = np.ones(count, dtype=bool)
+    if topological.size > 0:
+        active_mask[topological] = False
+    active = np.nonzero(active_mask)[0]
+    solver_smooth = np.array(smooth_values, dtype=float, copy=True)
+    solver_hard = np.array(hard_signed, dtype=float, copy=True)
+    if active.size > 0:
+        solver_smooth[active] += margins[active]
+        solver_hard[active] += margins[active]
     smooth_max = _max_value(np.maximum(smooth_values, 0.0))
     hard_max = _max_value(hard_violation)
-    shift = np.maximum(0.0, multipliers + float(penalty) * smooth_values)
+    solver_smooth_max = _max_value(np.maximum(solver_smooth[active], 0.0))
+    solver_hard_max = _max_value(np.maximum(solver_hard[active], 0.0))
+    topological_max = _max_value(hard_signed[topological])
+    shift = np.zeros(count, dtype=float)
     grad = np.asarray(physics.base_grad, dtype=float).copy()
-    if smooth_values.size > 0:
+    if active.size > 0:
+        shift[active] = np.maximum(
+            0.0,
+            multipliers[active] + float(penalty) * solver_smooth[active],
+        )
         grads = np.stack(
-            [np.asarray(row, dtype=float) for row in physics.constraint_grads],
+            [np.asarray(physics.constraint_grads[index], dtype=float)
+             for index in active],
             axis=0,
         )
-        grad += np.tensordot(shift, grads, axes=(0, 0))
+        grad += np.tensordot(shift[active], grads, axes=(0, 0))
     projected = _bound_projected_gradient(grad, x_phys, base_bounds)
     complementarity = float(
-        np.sum(shift * np.maximum(0.0, -smooth_values))
+        np.sum(shift[active] * np.maximum(0.0, -solver_smooth[active]))
     )
     return {
         "objective": float(physics.base_value),
         "smooth_max_violation": float(smooth_max),
         "hard_max_violation": float(hard_max),
+        "solver_smooth_max_violation": float(solver_smooth_max),
+        "solver_hard_max_violation": float(solver_hard_max),
+        "topological_max_violation": float(topological_max),
         "stationarity_physical": float(np.linalg.norm(projected)),
         "augmented_grad": grad,
         "complementarity_gap": complementarity,
@@ -752,6 +989,17 @@ def _clip_to_bounds(z: np.ndarray, bounds) -> np.ndarray:
     return clipped
 
 
+def _within_bounds(x_phys: np.ndarray, base_bounds) -> bool:
+    if base_bounds is None:
+        return True
+    for index, (lower, upper) in enumerate(base_bounds):
+        lower = -np.inf if lower is None else float(lower)
+        upper = np.inf if upper is None else float(upper)
+        if x_phys[index] < lower or x_phys[index] > upper:
+            return False
+    return True
+
+
 def _check_resume_bounds(x_phys: np.ndarray, base_bounds) -> None:
     if base_bounds is None:
         return
@@ -779,6 +1027,10 @@ def minimize_adaptive_alm(
     resume_from: Optional[Union[AdaptiveALMCheckpoint, Mapping[str, object]]] = None,
     on_outer_step: Optional[Callable[[AdaptiveALMOuterRecord], None]] = None,
     accepted_callback: Optional[Callable[[np.ndarray], None]] = None,
+    constraint_margins: Optional[Sequence[float]] = None,
+    topological_constraint_indices: Sequence[int] = (),
+    topological_check_fn: Optional[Callable[[np.ndarray], Tuple[bool, str]]] = None,
+    inner_callback: Optional[Callable[[np.ndarray], None]] = None,
 ) -> AdaptiveALMResult:
     """Minimize ``f(x)`` subject to ``g(x) <= 0`` with an adaptive PHR ALM.
 
@@ -797,6 +1049,14 @@ def minimize_adaptive_alm(
         raise ValueError("settings must be an AdaptiveALMSettings instance")
     if not callable(evaluate_physics):
         raise ValueError("evaluate_physics must be callable")
+    if on_outer_step is not None and not callable(on_outer_step):
+        raise ValueError("on_outer_step must be callable or None")
+    if accepted_callback is not None and not callable(accepted_callback):
+        raise ValueError("accepted_callback must be callable or None")
+    if inner_callback is not None and not callable(inner_callback):
+        raise ValueError("inner_callback must be callable or None")
+    if topological_check_fn is not None and not callable(topological_check_fn):
+        raise ValueError("topological_check_fn must be callable or None")
 
     x0_array = np.asarray(x0, dtype=float)
     if x0_array.ndim != 1 or x0_array.size == 0:
@@ -807,17 +1067,19 @@ def minimize_adaptive_alm(
         raise ValueError("x0 must be finite")
     n_dof = int(x0_array.size)
 
-    if isinstance(constraint_names, (str, bytes)):
-        raise ValueError("constraint_names must be a sequence of strings")
-    try:
-        names = tuple(str(name) for name in constraint_names)
-    except TypeError as exc:
-        raise ValueError(
-            "constraint_names must be a sequence of strings"
-        ) from exc
+    names = _validate_constraint_names(constraint_names)
     n_constraints = len(names)
-    if n_constraints > 500:
-        raise ValueError("constraint_names must contain at most 500 names")
+
+    margins = _validate_constraint_margins(constraint_margins, n_constraints)
+    topological_tuple = _validate_topological_constraint_indices(
+        topological_constraint_indices, n_constraints
+    )
+    topological_indices = np.asarray(topological_tuple, dtype=int)
+    non_topological_mask = np.ones(n_constraints, dtype=bool)
+    if topological_indices.size > 0:
+        non_topological_mask[topological_indices] = False
+    non_topological_indices = np.nonzero(non_topological_mask)[0]
+    active_margins = margins[non_topological_indices]
 
     if variable_scales is None:
         scale = np.ones(n_dof, dtype=float)
@@ -877,7 +1139,7 @@ def minimize_adaptive_alm(
             )
         _check_resume_bounds(np.asarray(checkpoint.x, dtype=float), physical_bounds)
         z = _clip_to_bounds(np.asarray(checkpoint.x, dtype=float) / scale, bounds)
-        x_phys = np.asarray(checkpoint.x, dtype=float).copy()
+        x_phys = _to_physical(z)
         multipliers = np.asarray(checkpoint.multipliers_physical, dtype=float).copy()
         penalty_physical = float(checkpoint.penalty_physical)
         relative_penalty = float(checkpoint.relative_penalty)
@@ -886,14 +1148,22 @@ def minimize_adaptive_alm(
             checkpoint.previous_shifted_violation
         )
         completed = int(checkpoint.completed_outer_iterations)
+        has_violation_history = bool(completed > 0)
         total_inner_iterations = int(checkpoint.total_inner_iterations)
         initial_evals = int(checkpoint.total_physics_evals)
-        best_feasible_x = (
+        # Treat a checkpoint incumbent as unverified until re-certified against
+        # the current bounds, physics, margins, and topology rules.
+        resumed_candidate_x = (
             None
             if checkpoint.best_feasible_x is None
             else np.array(checkpoint.best_feasible_x, dtype=float, copy=True)
         )
-        best_feasible_objective = checkpoint.best_feasible_objective
+        best_margined_x = None
+        best_margined_objective = None
+        best_margined_physics = None
+        best_physical_x = None
+        best_physical_objective = None
+        best_physical_physics = None
     else:
         checkpoint = None
         if initial_multipliers is None:
@@ -910,10 +1180,20 @@ def minimize_adaptive_alm(
         fixed_reference = None
         previous_shifted_violation = 0.0
         completed = 0
+        has_violation_history = False
         total_inner_iterations = 0
         initial_evals = 0
-        best_feasible_x = None
-        best_feasible_objective = None
+        resumed_candidate_x = None
+        best_margined_x = None
+        best_margined_objective = None
+        best_margined_physics = None
+        best_physical_x = None
+        best_physical_objective = None
+        best_physical_physics = None
+
+    if topological_indices.size > 0:
+        multipliers = np.array(multipliers, dtype=float, copy=True)
+        multipliers[topological_indices] = 0.0
 
     cache = _PhysicsCache(
         evaluate_physics,
@@ -942,14 +1222,67 @@ def minimize_adaptive_alm(
             penalty_physical = relative_penalty * fixed_reference
         else:
             relative_penalty = penalty_physical / fixed_reference
-    hard_signed, hard_violation, _ = _hard_channels(first_physics)
-    best_feasible_physics = None  # type: Optional[ALMPhysics]
-    if _max_value(hard_violation) <= settings.feasibility_tol and (
-        best_feasible_objective is None or first_objective < best_feasible_objective
+
+    def _passes_topological(
+        x_value: np.ndarray, physics_value: ALMPhysics
+    ) -> bool:
+        if topological_indices.size > 0:
+            hard_signed_value = _hard_channels(physics_value)[0]
+            if not bool(np.all(hard_signed_value[topological_indices] <= 0.0)):
+                return False
+        if topological_check_fn is not None:
+            return _run_topological_check(topological_check_fn, x_value)[0]
+        return True
+
+    def _passes_margined(
+        x_value: np.ndarray, physics_value: ALMPhysics
+    ) -> bool:
+        if not _passes_topological(x_value, physics_value):
+            return False
+        smooth_values = np.asarray(physics_value.constraint_values, dtype=float)
+        hard_signed_value, hard_violation_value, _ = _hard_channels(
+            physics_value
+        )
+        if non_topological_indices.size > 0 and (
+            np.any(
+                hard_signed_value[non_topological_indices]
+                + margins[non_topological_indices]
+                > settings.feasibility_tol
+            )
+            or np.any(
+                smooth_values[non_topological_indices]
+                + margins[non_topological_indices]
+                > settings.feasibility_tol
+            )
+        ):
+            return False
+        return _max_value(hard_violation_value) <= settings.feasibility_tol
+
+    def _passes_physical(
+        x_value: np.ndarray, physics_value: ALMPhysics
+    ) -> bool:
+        if not _passes_topological(x_value, physics_value):
+            return False
+        hard_violation_value = _hard_channels(physics_value)[1]
+        return _max_value(hard_violation_value) <= settings.feasibility_tol
+
+    # Validate topological_check_fn return shape/types loudly on x0.
+    _run_topological_check(topological_check_fn, x_phys)
+
+    if _passes_margined(x_phys, first_physics) and (
+        best_margined_objective is None
+        or first_objective < best_margined_objective
     ):
-        best_feasible_x = np.array(x_phys, dtype=float, copy=True)
-        best_feasible_objective = first_objective
-        best_feasible_physics = first_physics
+        best_margined_x = np.array(x_phys, dtype=float, copy=True)
+        best_margined_objective = first_objective
+        best_margined_physics = first_physics
+    if _passes_physical(x_phys, first_physics) and (
+        best_physical_objective is None
+        or first_objective < best_physical_objective
+    ):
+        best_physical_x = np.array(x_phys, dtype=float, copy=True)
+        best_physical_objective = first_objective
+        best_physical_physics = first_physics
 
     history = []  # type: List[AdaptiveALMOuterRecord]
     total_inner_iterations = int(total_inner_iterations)
@@ -963,6 +1296,7 @@ def minimize_adaptive_alm(
     penalty_cap_blocked = False
     budget_exhausted = False
     nonfinite_iterate = False
+    topological_iterate = False
 
     def current_reference(physics: ALMPhysics) -> float:
         if settings.dynamic_reference:
@@ -974,26 +1308,48 @@ def minimize_adaptive_alm(
     def consider_best(
         x_value: np.ndarray,
         physics: ALMPhysics,
-        best_x: Optional[np.ndarray],
-        best_objective: Optional[float],
-        best_physics: Optional[ALMPhysics],
+        margined_x: Optional[np.ndarray],
+        margined_objective: Optional[float],
+        margined_physics: Optional[ALMPhysics],
+        physical_x: Optional[np.ndarray],
+        physical_objective: Optional[float],
+        physical_physics: Optional[ALMPhysics],
     ):
-        hard_vals = _hard_channels(physics)[1]
-        if _max_value(hard_vals) > settings.feasibility_tol:
-            return best_x, best_objective, best_physics
         objective = float(physics.base_value)
-        if best_objective is None or objective < best_objective:
-            return np.array(x_value, dtype=float, copy=True), objective, physics
-        return best_x, best_objective, best_physics
+        if _passes_margined(x_value, physics) and (
+            margined_objective is None or objective < margined_objective
+        ):
+            margined_x = np.array(x_value, dtype=float, copy=True)
+            margined_objective = objective
+            margined_physics = physics
+        if _passes_physical(x_value, physics) and (
+            physical_objective is None or objective < physical_objective
+        ):
+            physical_x = np.array(x_value, dtype=float, copy=True)
+            physical_objective = objective
+            physical_physics = physics
+        return (
+            margined_x,
+            margined_objective,
+            margined_physics,
+            physical_x,
+            physical_objective,
+            physical_physics,
+        )
 
     use_scale_relative_tol = bool(
         settings.dynamic_reference or settings.adaptive_penalty
     )
 
     def _is_kkt_converged(measure_dict: dict, ref_value: float) -> bool:
+        if measure_dict["topological_max_violation"] > 0.0:
+            return False
+        if not measure_dict.get("topological_fn_ok", True):
+            return False
         if (
             max(
-                measure_dict["smooth_max_violation"],
+                measure_dict["solver_smooth_max_violation"],
+                measure_dict["solver_hard_max_violation"],
                 measure_dict["hard_max_violation"],
             )
             > settings.feasibility_tol
@@ -1033,6 +1389,10 @@ def minimize_adaptive_alm(
         stationarity_tol=settings.stationarity_tol,
     )
 
+    def _refresh_adaptive_penalty(reference_value: float) -> None:
+        nonlocal penalty_physical
+        penalty_physical = relative_penalty * reference_value
+
     outer_iteration = completed
     while outer_iteration < settings.max_outer_iterations:
         outer_iteration += 1
@@ -1042,16 +1402,40 @@ def minimize_adaptive_alm(
         last_objective = float(outer_physics.base_value)
         reference = current_reference(outer_physics)
         last_reference = reference
+        outer_hard_signed = _hard_channels(outer_physics)[0]
+        outer_topo_cap = np.full(n_constraints, np.inf, dtype=float)
+        if topological_indices.size > 0:
+            outer_topo_cap[topological_indices] = np.maximum(
+                0.0,
+                outer_hard_signed[topological_indices],
+            )
+        outer_topo_fn_ok = _run_topological_check(
+            topological_check_fn, x_phys
+        )[0]
         if settings.adaptive_penalty:
-            penalty_physical = relative_penalty * reference
+            _refresh_adaptive_penalty(reference)
         elif checkpoint is not None:
             penalty_physical = min(
                 penalty_physical,
                 settings.relative_penalty_max * fixed_reference,
             )
             relative_penalty = penalty_physical / fixed_reference
-        best_feasible_x, best_feasible_objective, best_feasible_physics = consider_best(
-            x_phys, outer_physics, best_feasible_x, best_feasible_objective, best_feasible_physics
+        (
+            best_margined_x,
+            best_margined_objective,
+            best_margined_physics,
+            best_physical_x,
+            best_physical_objective,
+            best_physical_physics,
+        ) = consider_best(
+            x_phys,
+            outer_physics,
+            best_margined_x,
+            best_margined_objective,
+            best_margined_physics,
+            best_physical_x,
+            best_physical_objective,
+            best_physical_physics,
         )
 
         eff_multiplier_max = (
@@ -1060,9 +1444,16 @@ def minimize_adaptive_alm(
             else float(settings.multiplier_max) * max(1.0, reference)
         )
         start_measure = _measure(
-            outer_physics, x_phys, multipliers, penalty_physical, physical_bounds
+            outer_physics,
+            x_phys,
+            multipliers,
+            penalty_physical,
+            physical_bounds,
+            margins,
+            topological_indices,
         )
         start_measure["x_phys"] = x_phys
+        start_measure["topological_fn_ok"] = outer_topo_fn_ok
         if _is_kkt_converged(start_measure, reference):
             termination_reason = "converged"
             message = "KKT tolerances met at the outer iterate"
@@ -1083,59 +1474,149 @@ def minimize_adaptive_alm(
             )
         )
 
-        inner_best = [best_feasible_x, best_feasible_objective, best_feasible_physics]
+        inner_best = [
+            best_margined_x,
+            best_margined_objective,
+            best_margined_physics,
+            best_physical_x,
+            best_physical_objective,
+            best_physical_physics,
+        ]
         inner_cb_iters = [0]
 
-        def on_inner_accept(z_accepted):
-            inner_cb_iters[0] += 1
-            x_acc = _to_physical(z_accepted)
-            if (
-                cache.last_key == (x_acc.shape, x_acc.tobytes())
-                and cache.last_physics is not None
-            ):
-                inner_best[0], inner_best[1], inner_best[2] = consider_best(
-                    x_acc, cache.last_physics, inner_best[0], inner_best[1], inner_best[2]
-                )
-
-        def objective_and_gradient(z_value):
-            try:
-                physics = cache.evaluate(_to_physical(z_value))
-            except _BudgetExhausted:
-                raise
-            except Exception:
-                return 1e30, np.zeros(n_dof, dtype=float)
+        def _augmented_from_physics(physics: ALMPhysics) -> Tuple[float, np.ndarray]:
             values = np.asarray(physics.constraint_values, dtype=float)
             reference_value = float(reference)
             penalty_scaled = float(penalty_physical) / reference_value
-            multipliers_scaled = multipliers / reference_value
+            active_values = values[non_topological_indices] + active_margins
+            active_multipliers_scaled = (
+                multipliers[non_topological_indices] / reference_value
+            )
             shift_scaled = np.maximum(
-                0.0, multipliers_scaled + penalty_scaled * values
+                0.0,
+                active_multipliers_scaled
+                + penalty_scaled * active_values,
             )
             terms = _augmented_terms(
                 shift_scaled,
-                multipliers_scaled,
-                np.full(values.size, penalty_scaled, dtype=float),
-                values,
+                active_multipliers_scaled,
+                np.full(active_values.size, penalty_scaled, dtype=float),
+                active_values,
             )
             total = float(physics.base_value) / reference_value
-            if values.size > 0:
+            if active_values.size > 0:
                 total += float(np.sum(terms))
             gradient_x = np.asarray(physics.base_grad, dtype=float).copy()
-            if values.size > 0:
+            if active_values.size > 0:
                 shift_physical = shift_scaled * reference_value
                 grads = np.stack(
-                    [np.asarray(row, dtype=float) for row in physics.constraint_grads],
+                    [
+                        np.asarray(
+                            physics.constraint_grads[index], dtype=float
+                        )
+                        for index in non_topological_indices
+                    ],
                     axis=0,
                 )
                 gradient_x += np.tensordot(
                     shift_physical, grads, axes=(0, 0)
                 )
             gradient_z = gradient_x * scale / reference_value
+            return float(total), gradient_z
+
+        # Seed the good-trial anchor directly from the already-evaluated outer
+        # iterate (no extra physics call or cache miss).
+        z_anchor = np.array(z, dtype=float, copy=True)
+        f_anchor, grad_anchor = _augmented_from_physics(outer_physics)
+        if not (np.isfinite(f_anchor) and np.all(np.isfinite(grad_anchor))):
+            f_anchor = float(start_measure["objective"]) / reference
+            grad_anchor = np.array(
+                start_measure["augmented_grad"] * scale / reference,
+                dtype=float,
+                copy=True,
+            )
+        last_valid_key = (z_anchor.shape, z_anchor.tobytes())
+        last_valid_eval = (z_anchor, f_anchor, grad_anchor)
+
+        def on_inner_accept(z_accepted):
+            nonlocal z_anchor, f_anchor, grad_anchor
+            inner_cb_iters[0] += 1
+            z_acc = np.asarray(z_accepted, dtype=float)
+            acc_z_key = (z_acc.shape, z_acc.tobytes())
+            if acc_z_key == last_valid_key:
+                z_anchor, f_anchor, grad_anchor = last_valid_eval
+            x_acc = _to_physical(z_acc)
+            if inner_callback is not None:
+                inner_callback(np.array(x_acc, dtype=float, copy=True))
+            if (
+                cache.last_key == (x_acc.shape, x_acc.tobytes())
+                and cache.last_physics is not None
+            ):
+                if acc_z_key != last_valid_key:
+                    acc_f, acc_g = _augmented_from_physics(cache.last_physics)
+                    if np.isfinite(acc_f) and np.all(np.isfinite(acc_g)):
+                        z_anchor = np.array(z_acc, dtype=float, copy=True)
+                        f_anchor = float(acc_f)
+                        grad_anchor = np.array(acc_g, dtype=float, copy=True)
+                (
+                    inner_best[0],
+                    inner_best[1],
+                    inner_best[2],
+                    inner_best[3],
+                    inner_best[4],
+                    inner_best[5],
+                ) = consider_best(
+                    x_acc,
+                    cache.last_physics,
+                    inner_best[0],
+                    inner_best[1],
+                    inner_best[2],
+                    inner_best[3],
+                    inner_best[4],
+                    inner_best[5],
+                )
+
+        def objective_and_gradient(z_value):
+            nonlocal last_valid_key, last_valid_eval
+            x_trial_phys = _to_physical(z_value)
+            if outer_topo_fn_ok and topological_check_fn is not None:
+                if not _run_topological_check(
+                    topological_check_fn, x_trial_phys
+                )[0]:
+                    return _bad_trial_barrier(
+                        z_value, z_anchor, f_anchor, grad_anchor
+                    )
+            try:
+                physics = cache.evaluate(x_trial_phys)
+            except _BudgetExhausted:
+                raise
+            except Exception:
+                return _bad_trial_barrier(
+                    z_value, z_anchor, f_anchor, grad_anchor
+                )
+            hard_signed_value = _hard_channels(physics)[0]
+            if topological_indices.size > 0 and np.any(
+                hard_signed_value[topological_indices]
+                > outer_topo_cap[topological_indices]
+            ):
+                return _bad_trial_barrier(
+                    z_value, z_anchor, f_anchor, grad_anchor
+                )
+            total, gradient_z = _augmented_from_physics(physics)
             if not (
                 np.isfinite(total)
                 and np.all(np.isfinite(gradient_z))
             ):
-                return 1e30, np.zeros(n_dof, dtype=float)
+                return _bad_trial_barrier(
+                    z_value, z_anchor, f_anchor, grad_anchor
+                )
+            z_copy = np.array(z_value, dtype=float, copy=True)
+            last_valid_key = (z_copy.shape, z_copy.tobytes())
+            last_valid_eval = (
+                z_copy,
+                float(total),
+                np.array(gradient_z, dtype=float, copy=True),
+            )
             return total, gradient_z
 
         inner_status = "0"
@@ -1160,8 +1641,20 @@ def minimize_adaptive_alm(
                 },
             )
         except _BudgetExhausted:
-            best_feasible_x, best_feasible_objective, best_feasible_physics = (
-                inner_best[0], inner_best[1], inner_best[2]
+            (
+                best_margined_x,
+                best_margined_objective,
+                best_margined_physics,
+                best_physical_x,
+                best_physical_objective,
+                best_physical_physics,
+            ) = (
+                inner_best[0],
+                inner_best[1],
+                inner_best[2],
+                inner_best[3],
+                inner_best[4],
+                inner_best[5],
             )
             total_inner_iterations += int(inner_cb_iters[0])
             budget_exhausted = True
@@ -1171,8 +1664,20 @@ def minimize_adaptive_alm(
                 "the best certified hard-feasible incumbent"
             )
             break
-        best_feasible_x, best_feasible_objective, best_feasible_physics = (
-            inner_best[0], inner_best[1], inner_best[2]
+        (
+            best_margined_x,
+            best_margined_objective,
+            best_margined_physics,
+            best_physical_x,
+            best_physical_objective,
+            best_physical_physics,
+        ) = (
+            inner_best[0],
+            inner_best[1],
+            inner_best[2],
+            inner_best[3],
+            inner_best[4],
+            inner_best[5],
         )
         inner_status = str(getattr(inner_result, "status", 0))
         inner_message = str(getattr(inner_result, "message", ""))
@@ -1211,20 +1716,57 @@ def minimize_adaptive_alm(
             )
             break
 
+        trial_hard_signed = _hard_channels(trial_physics)[0]
+        trial_topo_fn_ok = _run_topological_check(
+            topological_check_fn, x_trial
+        )[0]
+        if (
+            topological_indices.size > 0
+            and np.any(
+                trial_hard_signed[topological_indices]
+                > outer_topo_cap[topological_indices]
+            )
+        ) or (outer_topo_fn_ok and not trial_topo_fn_ok):
+            topological_iterate = True
+            termination_reason = "topological_inner_iterate"
+            message = (
+                "the inner solve crossed a topological constraint; the "
+                "previous certified state is retained"
+            )
+            break
+
         measure = _measure(
-            trial_physics, x_trial, multipliers, penalty_physical, physical_bounds
+            trial_physics,
+            x_trial,
+            multipliers,
+            penalty_physical,
+            physical_bounds,
+            margins,
+            topological_indices,
         )
         measure["x_phys"] = x_trial
+        measure["topological_fn_ok"] = trial_topo_fn_ok
         converged = _is_kkt_converged(measure, reference)
 
         dual_updated = False
         _, _, dual_values = _hard_channels(trial_physics)
-        shifted_violation = float(
-            _max_value(
-                np.abs(np.maximum(dual_values, -multipliers / penalty_physical))
+        solver_dual = np.array(dual_values, dtype=float, copy=True)
+        if non_topological_indices.size > 0:
+            solver_dual[non_topological_indices] += active_margins
+            shifted_violation = float(
+                _max_value(
+                    np.abs(
+                        np.maximum(
+                            solver_dual[non_topological_indices],
+                            -multipliers[non_topological_indices]
+                            / penalty_physical,
+                        )
+                    )
+                )
             )
-        )
-        if not converged and n_constraints > 0:
+        else:
+            shifted_violation = 0.0
+        if not converged and non_topological_indices.size > 0:
             if settings.use_dual_update_gate:
                 stationarity_scaled = (
                     measure["stationarity_physical"] / fixed_reference
@@ -1235,9 +1777,12 @@ def minimize_adaptive_alm(
                 )
                 gate = _dual_update_gate_satisfied(
                     max_feasibility_violation=measure[
-                        "smooth_max_violation"
+                        "solver_smooth_max_violation"
                     ],
-                    hard_max_violation=measure["hard_max_violation"],
+                    hard_max_violation=max(
+                        measure["solver_hard_max_violation"],
+                        measure["hard_max_violation"],
+                    ),
                     stationarity_norm=stationarity_scaled,
                     update_feasibility_tol=gate_feas_tol,
                     update_stationarity_tol=gate_stat_tol,
@@ -1245,11 +1790,19 @@ def minimize_adaptive_alm(
             else:
                 gate = True
             if gate:
-                updated = np.maximum(
-                    0.0, multipliers + penalty_physical * dual_values
+                updated = np.array(multipliers, dtype=float, copy=True)
+                updated[non_topological_indices] = np.maximum(
+                    0.0,
+                    multipliers[non_topological_indices]
+                    + penalty_physical
+                    * solver_dual[non_topological_indices],
                 )
                 if eff_multiplier_max is not None:
-                    updated = np.minimum(updated, eff_multiplier_max)
+                    updated[non_topological_indices] = np.minimum(
+                        updated[non_topological_indices], eff_multiplier_max
+                    )
+                if topological_indices.size > 0:
+                    updated[topological_indices] = 0.0
                 dual_updated = bool(np.any(updated != multipliers))
                 multipliers = updated
 
@@ -1287,8 +1840,22 @@ def minimize_adaptive_alm(
         last_x = np.array(x_phys, dtype=float, copy=True)
         last_objective = float(trial_physics.base_value)
         last_reference = float(reference)
-        best_feasible_x, best_feasible_objective, best_feasible_physics = consider_best(
-            x_phys, trial_physics, best_feasible_x, best_feasible_objective, best_feasible_physics
+        (
+            best_margined_x,
+            best_margined_objective,
+            best_margined_physics,
+            best_physical_x,
+            best_physical_objective,
+            best_physical_physics,
+        ) = consider_best(
+            x_phys,
+            trial_physics,
+            best_margined_x,
+            best_margined_objective,
+            best_margined_physics,
+            best_physical_x,
+            best_physical_objective,
+            best_physical_physics,
         )
 
         if on_outer_step is not None:
@@ -1310,12 +1877,15 @@ def minimize_adaptive_alm(
                     relative_penalty * settings.penalty_relax,
                 )
             previous_shifted_violation = shifted_violation
-        elif shifted_violation <= (
+            has_violation_history = True
+        elif has_violation_history and shifted_violation <= (
             settings.sufficient_decrease_tau * previous_shifted_violation
         ):
             previous_shifted_violation = shifted_violation
+            has_violation_history = True
         else:
             previous_shifted_violation = shifted_violation
+            has_violation_history = True
             if settings.adaptive_penalty:
                 requested = relative_penalty * settings.penalty_scale
                 capped = min(requested, settings.relative_penalty_max)
@@ -1357,14 +1927,53 @@ def minimize_adaptive_alm(
         reference = current_reference(terminal_physics)
         last_reference = reference
         if settings.adaptive_penalty:
-            penalty_physical = relative_penalty * reference
+            _refresh_adaptive_penalty(reference)
         measure = _measure(
-            terminal_physics, x_phys, multipliers, penalty_physical, physical_bounds
+            terminal_physics,
+            x_phys,
+            multipliers,
+            penalty_physical,
+            physical_bounds,
+            margins,
+            topological_indices,
         )
         measure["x_phys"] = x_phys
+        measure["topological_fn_ok"] = _run_topological_check(
+            topological_check_fn, x_phys
+        )[0]
         if _is_kkt_converged(measure, reference):
             termination_reason = "converged"
             message = "KKT tolerances met at the resumed iterate"
+
+    # Re-certify any resumed checkpoint incumbent against current bounds,
+    # physics, margins, and topology before considering it for restoration.
+    if (
+        resumed_candidate_x is not None
+        and _within_bounds(resumed_candidate_x, physical_bounds)
+        and not np.array_equal(resumed_candidate_x, last_x)
+    ):
+        try:
+            resumed_candidate_physics = cache.evaluate(resumed_candidate_x)
+        except (_BudgetExhausted, Exception):
+            resumed_candidate_physics = None
+        if resumed_candidate_physics is not None:
+            (
+                best_margined_x,
+                best_margined_objective,
+                best_margined_physics,
+                best_physical_x,
+                best_physical_objective,
+                best_physical_physics,
+            ) = consider_best(
+                resumed_candidate_x,
+                resumed_candidate_physics,
+                best_margined_x,
+                best_margined_objective,
+                best_margined_physics,
+                best_physical_x,
+                best_physical_objective,
+                best_physical_physics,
+            )
 
     # Restore a certified hard-feasible incumbent when the last iterate is
     # infeasible or strictly worse than an incumbent seen earlier.
@@ -1372,38 +1981,50 @@ def minimize_adaptive_alm(
     restore_reason = None
     result_physics = last_physics
     result_x = last_x
-    if best_feasible_x is not None:
-        final_hard = _hard_channels(last_physics)[1]
+    if best_margined_x is not None:
+        selected_best_x = best_margined_x
+        selected_best_objective = best_margined_objective
+        selected_best_physics = best_margined_physics
+        selected_is_margined = True
+    else:
+        selected_best_x = best_physical_x
+        selected_best_objective = best_physical_objective
+        selected_best_physics = best_physical_physics
+        selected_is_margined = False
+    if selected_best_x is not None and termination_reason != "converged":
+        final_physical_feasible = _passes_physical(last_x, last_physics)
         final_feasible = (
-            _max_value(final_hard) <= settings.feasibility_tol
+            _passes_margined(last_x, last_physics)
+            if selected_is_margined
+            else final_physical_feasible
         )
         if not final_feasible:
             restored = True
-            restore_reason = "final_iterate_hard_infeasible"
-        elif best_feasible_objective is not None and (
-            best_feasible_objective < last_objective
+            restore_reason = (
+                "final_iterate_margin_infeasible"
+                if (selected_is_margined and final_physical_feasible)
+                else "final_iterate_hard_infeasible"
+            )
+        elif selected_best_objective is not None and (
+            selected_best_objective < last_objective
         ):
             restored = True
             restore_reason = "better_hard_feasible_objective"
         if restored:
-            result_x = np.array(best_feasible_x, dtype=float, copy=True)
+            result_x = np.array(selected_best_x, dtype=float, copy=True)
             if np.array_equal(result_x, last_x):
                 result_physics = last_physics
-            elif best_feasible_physics is not None:
-                result_physics = best_feasible_physics
             else:
-                try:
-                    result_physics = cache.evaluate(result_x)
-                except _BudgetExhausted:
-                    # Never pair an un-evaluated resumed best_feasible_x with
-                    # stale last_physics from a different coordinate.
-                    result_x = last_x
-                    result_physics = last_physics
-                    restored = False
-                    restore_reason = None
+                result_physics = selected_best_physics
 
     final_measure = _measure(
-        result_physics, result_x, multipliers, penalty_physical, physical_bounds
+        result_physics,
+        result_x,
+        multipliers,
+        penalty_physical,
+        physical_bounds,
+        margins,
+        topological_indices,
     )
     final_hard_signed, _, _ = _hard_channels(result_physics)
     success = (
@@ -1411,6 +2032,7 @@ def minimize_adaptive_alm(
         and not restored
         and not budget_exhausted
         and not nonfinite_iterate
+        and not topological_iterate
     )
     result_relative_penalty = float(relative_penalty)
     checkpoint_result = AdaptiveALMCheckpoint(
@@ -1423,8 +2045,11 @@ def minimize_adaptive_alm(
         completed_outer_iterations=completed,
         total_inner_iterations=total_inner_iterations,
         total_physics_evals=cache.count,
-        best_feasible_x=best_feasible_x,
-        best_feasible_objective=best_feasible_objective,
+        best_feasible_x=selected_best_x,
+        best_feasible_objective=selected_best_objective,
+        best_feasible_is_margined=(
+            None if selected_best_x is None else bool(selected_is_margined)
+        ),
     )
     return AdaptiveALMResult(
         x=result_x,

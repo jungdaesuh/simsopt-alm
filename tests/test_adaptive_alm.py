@@ -541,5 +541,631 @@ class AdaptiveCheckpointTests(unittest.TestCase):
         np.testing.assert_allclose(res.x, [1.0, 1.0], atol=1e-4)
 
 
+class AdaptiveHardeningTests(unittest.TestCase):
+    def test_barrier_recovers_from_sharp_nonfinite_wall(self):
+        def wall_physics(x):
+            if abs(float(x[0])) > 0.5:
+                raise RuntimeError("nonfinite wall")
+            return ALMPhysics(
+                base_value=float((x[0] - 0.4) ** 2),
+                base_grad=np.array([2.0 * (x[0] - 0.4)]),
+                constraint_values=np.zeros(0),
+                constraint_grads=(),
+            )
+
+        result = minimize_adaptive_alm(
+            np.array([0.0]), [], wall_physics
+        )
+        self.assertTrue(result.success, result.termination_reason)
+        self.assertGreater(result.nit, 1)
+        self.assertGreater(result.history[0].inner_nit, 1)
+        self.assertAlmostEqual(float(result.x[0]), 0.4, places=5)
+        self.assertTrue(np.all(np.isfinite(result.x)))
+
+        bounded = minimize_adaptive_alm(
+            np.array([0.0]),
+            [],
+            wall_physics,
+            AdaptiveALMSettings(
+                max_outer_iterations=3, max_physics_evals=4
+            ),
+        )
+        self.assertLessEqual(bounded.n_physics_evals, 4)
+        self.assertTrue(np.all(np.isfinite(bounded.x)))
+
+    def test_dynamic_penalty_tracks_reference_and_escalates_relative_penalty(self):
+        # Escalation raises relative_penalty while physical penalty continues
+        # tracking the dynamic reference so multi-decade basins stay well-conditioned.
+        def far_target_physics(x):
+            return ALMPhysics(
+                base_value=float((x[0] - 100.0) ** 2),
+                base_grad=np.array([2.0 * (x[0] - 100.0)]),
+                constraint_values=np.array([x[0] - 0.1]),
+                constraint_grads=(np.array([1.0]),),
+            )
+
+        infeasible = minimize_adaptive_alm(
+            np.array([10.0]),
+            ["cap"],
+            far_target_physics,
+            AdaptiveALMSettings(
+                max_outer_iterations=2, inner_maxiter_per_outer=2
+            ),
+            initial_penalty=0.01,
+        )
+        self.assertGreaterEqual(len(infeasible.history), 2)
+        first, second = infeasible.history[0], infeasible.history[1]
+        self.assertGreater(second.relative_penalty, first.relative_penalty)
+
+        def feasible_quadratic(x):
+            return ALMPhysics(
+                base_value=float((x[0] - 1.0) ** 2),
+                base_grad=np.array([2.0 * (x[0] - 1.0)]),
+                constraint_values=np.array([x[0] - 2.0]),
+                constraint_grads=(np.array([1.0]),),
+            )
+
+        relaxing = minimize_adaptive_alm(
+            np.array([10.0]),
+            ["cap"],
+            feasible_quadratic,
+            AdaptiveALMSettings(
+                max_outer_iterations=3, inner_maxiter_per_outer=2
+            ),
+        )
+        self.assertGreaterEqual(len(relaxing.history), 2)
+        first, second = relaxing.history[0], relaxing.history[1]
+        self.assertLessEqual(first.objective, 81.0 / 20.0)
+        self.assertLessEqual(
+            first.shifted_violation,
+            AdaptiveALMSettings().relax_feasibility_tol,
+        )
+        self.assertLess(second.penalty_physical, first.penalty_physical)
+
+    def test_constraint_margins_shift_solver_but_report_physical_values(self):
+        result = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["g"],
+            quadratic_physics,
+            constraint_margins=[0.2],
+        )
+        self.assertTrue(result.success, result.termination_reason)
+        self.assertLessEqual(
+            float(result.x[0]), 0.8 + 1e-5
+        )
+        self.assertLessEqual(
+            float(result.constraint_values[0]), -0.2 + 1e-6
+        )
+        self.assertLessEqual(
+            float(result.hard_constraint_values[0]), -0.2 + 1e-6
+        )
+        self.assertLessEqual(result.max_violation, 1e-6)
+        self.assertGreater(float(result.multipliers[0]), 0.0)
+
+        first = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["g"],
+            quadratic_physics,
+            AdaptiveALMSettings(max_outer_iterations=1),
+            constraint_margins=[0.2],
+        )
+        payload = json.loads(json.dumps(first.checkpoint.to_dict()))
+        resumed = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["g"],
+            quadratic_physics,
+            AdaptiveALMSettings(max_outer_iterations=6),
+            resume_from=payload,
+            constraint_margins=[0.2],
+        )
+        self.assertTrue(np.all(np.isfinite(resumed.x)))
+        self.assertLessEqual(
+            float(resumed.constraint_values[0]), -0.2 + 1e-4
+        )
+
+        for margins in (
+            [0.1, 0.2],
+            [-0.1],
+            [float("nan")],
+            [float("inf")],
+            ["bad"],
+            [None],
+        ):
+            with self.subTest(margins=margins):
+                with self.assertRaises(ValueError):
+                    minimize_adaptive_alm(
+                        np.array([0.0]),
+                        ["g"],
+                        quadratic_physics,
+                        constraint_margins=margins,
+                    )
+
+    def test_topological_rows_are_excluded_and_never_crossed(self):
+        def topological_physics(x):
+            hard = np.array([x[0] - 1.0, x[0] - 0.5])
+            return ALMPhysics(
+                base_value=float((x[0] - 0.4) ** 2),
+                base_grad=np.array([2.0 * (x[0] - 0.4)]),
+                constraint_values=hard,
+                constraint_grads=(np.array([1.0]), np.array([1.0])),
+                extras={
+                    "hard_signed_constraint_values": hard,
+                    "hard_violation_values": np.maximum(hard, 0.0),
+                },
+            )
+
+        result = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["smooth", "topological"],
+            topological_physics,
+            topological_constraint_indices=[1],
+        )
+        self.assertTrue(result.success, result.termination_reason)
+        self.assertAlmostEqual(float(result.x[0]), 0.4, places=5)
+        self.assertEqual(float(result.multipliers[1]), 0.0)
+        self.assertLessEqual(float(result.hard_constraint_values[1]), 1e-6)
+        self.assertTrue(
+            all(float(record.shifted_violation) >= 0.0 for record in result.history)
+        )
+
+        linked_start = minimize_adaptive_alm(
+            np.array([0.6]),
+            ["smooth", "topological"],
+            topological_physics,
+            topological_constraint_indices=[1],
+        )
+        self.assertTrue(linked_start.success, linked_start.termination_reason)
+        self.assertAlmostEqual(float(linked_start.x[0]), 0.4, places=5)
+        self.assertLessEqual(
+            float(linked_start.hard_constraint_values[1]), 1e-6
+        )
+
+        def all_topological_physics(x):
+            return ALMPhysics(
+                base_value=float((x[0] - 0.4) ** 2),
+                base_grad=np.array([2.0 * (x[0] - 0.4)]),
+                constraint_values=np.array([x[0] - 0.5]),
+                constraint_grads=(np.array([1.0]),),
+            )
+
+        all_topological = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["topological"],
+            all_topological_physics,
+            topological_constraint_indices=[0],
+        )
+        self.assertTrue(
+            all_topological.success, all_topological.termination_reason
+        )
+        self.assertAlmostEqual(float(all_topological.x[0]), 0.4, places=5)
+        self.assertEqual(float(all_topological.multipliers[0]), 0.0)
+
+        for indices in (
+            [True],
+            [0.0],
+            [0, 0],
+            [-1],
+            [1],
+            "0",
+            b"0",
+            0,
+        ):
+            with self.subTest(indices=indices):
+                with self.assertRaises(ValueError):
+                    minimize_adaptive_alm(
+                        np.array([0.0]),
+                        ["g"],
+                        quadratic_physics,
+                        topological_constraint_indices=indices,
+                    )
+
+    def test_inner_callback_receives_physical_coordinates(self):
+        calls = []
+
+        def physics(x):
+            calls.append(np.array(x, dtype=float, copy=True))
+            return ALMPhysics(
+                base_value=float((x[0] - 1.0) ** 2),
+                base_grad=np.array([2.0 * (x[0] - 1.0)]),
+                constraint_values=np.zeros(0),
+                constraint_grads=(),
+            )
+
+        inner_points = []
+        accepted = []
+        result = minimize_adaptive_alm(
+            np.array([0.0]),
+            [],
+            physics,
+            variable_scales=np.array([10.0]),
+            base_bounds=[(0.0, 1.5)],
+            inner_callback=inner_points.append,
+            accepted_callback=accepted.append,
+        )
+        self.assertGreater(len(inner_points), 0)
+        self.assertEqual(len(accepted), len(result.history))
+        self.assertGreaterEqual(len(inner_points), len(accepted))
+        for point in inner_points:
+            self.assertEqual(point.shape, (1,))
+            self.assertGreaterEqual(float(point[0]), 0.0 - 1e-12)
+            self.assertLessEqual(float(point[0]), 1.5 + 1e-12)
+            self.assertTrue(
+                any(
+                    np.allclose(point, call)
+                    for call in calls
+                )
+            )
+        with self.assertRaises(ValueError):
+            minimize_adaptive_alm(
+                np.array([0.0]),
+                [],
+                unconstrained_physics,
+                inner_callback=object(),
+            )
+
+    def test_zero_constraints_with_optional_features_is_unchanged(self):
+        result = minimize_adaptive_alm(
+            np.array([-1.0, 5.0]),
+            [],
+            unconstrained_physics,
+            constraint_margins=[],
+            topological_constraint_indices=[],
+        )
+        self.assertTrue(result.success, result.termination_reason)
+        np.testing.assert_allclose(result.x, [3.0, 3.0], atol=1e-5)
+        self.assertEqual(result.constraint_values.shape, (0,))
+        self.assertEqual(result.multipliers.shape, (0,))
+
+    def test_resumed_physical_only_incumbent_does_not_block_margined_incumbent(self):
+        # Regression for R1-01: a resumed physical-only incumbent must not block
+        # a higher-objective margined-feasible iterate found after resume.
+        ckpt = AdaptiveALMCheckpoint(
+            x=np.array([0.8]),
+            multipliers_physical=np.array([0.0]),
+            penalty_physical=1.0,
+            relative_penalty=1.0,
+            fixed_reference=4.0,
+            previous_shifted_violation=0.1,
+            completed_outer_iterations=1,
+            total_inner_iterations=1,
+            total_physics_evals=1,
+            best_feasible_x=np.array([0.95]),  # g = -0.05 (physical ok, violates 0.2 margin)
+            best_feasible_objective=1.1025,    # (0.95 - 2)^2 = 1.1025 < (0.8 - 2)^2 = 1.44
+            best_feasible_is_margined=False,
+        )
+        resumed = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["g"],
+            quadratic_physics,
+            AdaptiveALMSettings(max_outer_iterations=10, inner_maxiter_per_outer=20),
+            resume_from=ckpt.to_dict(),
+            constraint_margins=[0.2],
+        )
+        self.assertTrue(resumed.success, resumed.termination_reason)
+        self.assertLessEqual(float(resumed.hard_constraint_values[0]) + 0.2, 1e-6)
+        self.assertAlmostEqual(float(resumed.x[0]), 0.8, places=4)
+
+    def test_resume_with_nonunit_scales_and_one_remaining_eval_does_not_leak_budget(self):
+        # Regression for R1-02 & R2-12: choose an x/scale pair whose round-trip
+        # genuinely changes the bit representation so the cache-key path runs.
+        x_val = 0.9860894628834065
+        scale_val = 1.0 / 9.0
+        self.assertNotEqual((x_val / scale_val) * scale_val, x_val)
+        scales = np.array([scale_val])
+        ckpt = AdaptiveALMCheckpoint(
+            x=np.array([x_val]),
+            multipliers_physical=np.zeros(0),
+            penalty_physical=1.0,
+            relative_penalty=1.0,
+            fixed_reference=4.0,
+            previous_shifted_violation=0.0,
+            completed_outer_iterations=1,
+            total_inner_iterations=1,
+            total_physics_evals=5,
+            best_feasible_x=None,
+            best_feasible_objective=None,
+        )
+        resumed = minimize_adaptive_alm(
+            np.array([x_val]),
+            [],
+            unconstrained_physics,
+            AdaptiveALMSettings(
+                max_outer_iterations=3,
+                inner_maxiter_per_outer=5,
+                max_physics_evals=6,
+            ),
+            variable_scales=scales,
+            resume_from=ckpt,
+        )
+        self.assertEqual(resumed.n_physics_evals, 6)
+        self.assertEqual(resumed.termination_reason, "physics_budget_exhausted")
+        self.assertTrue(np.all(np.isfinite(resumed.x)))
+
+    def test_resume_preserves_relative_penalty_across_checkpoint(self):
+        # Resumed run reproduces uninterrupted next-outer physical penalty.
+        def infeasible_drop(x):
+            f = 1.0e-3 + (x[0] - 0.1) ** 2 + 10.0 * (x[1] - 0.1) ** 2
+            grad = np.array([2.0 * (x[0] - 0.1), 20.0 * (x[1] - 0.1)])
+            g = np.array([0.5 - x[0] - x[1]])
+            return ALMPhysics(
+                base_value=float(f),
+                base_grad=grad,
+                constraint_values=g,
+                constraint_grads=(np.array([-1.0, -1.0]),),
+            )
+
+        settings_full = AdaptiveALMSettings(
+            max_outer_iterations=3,
+            inner_maxiter_per_outer=2,
+            relative_penalty_init=1.0,
+            penalty_scale=4.0,
+        )
+        full = minimize_adaptive_alm(
+            np.array([-2.0, -2.0]), ["g"], infeasible_drop, settings_full
+        )
+        part1 = minimize_adaptive_alm(
+            np.array([-2.0, -2.0]),
+            ["g"],
+            infeasible_drop,
+            AdaptiveALMSettings(
+                max_outer_iterations=1,
+                inner_maxiter_per_outer=2,
+                relative_penalty_init=1.0,
+                penalty_scale=4.0,
+            ),
+        )
+        part2 = minimize_adaptive_alm(
+            np.array([-2.0, -2.0]),
+            ["g"],
+            infeasible_drop,
+            settings_full,
+            resume_from=part1.checkpoint.to_dict(),
+        )
+        self.assertAlmostEqual(
+            part2.history[0].penalty_physical,
+            full.history[1].penalty_physical,
+            places=10,
+        )
+
+    def test_topological_wall_at_active_constrained_optimum(self):
+        # Regression for Opus missing test: unconstrained optimum is beyond a
+        # topological wall at x = 0.5 while the smooth constraint sits right at 0.5.
+        def wall_at_opt(x):
+            val = float(x[0])
+            topo = 0.5 if val > 0.5 else -0.5
+            hard = np.array([val - 0.5, topo])
+            return ALMPhysics(
+                base_value=float((val - 2.0) ** 2),
+                base_grad=np.array([2.0 * (val - 2.0)]),
+                constraint_values=hard,
+                constraint_grads=(np.array([1.0]), np.array([0.0])),
+                extras={
+                    "hard_signed_constraint_values": hard,
+                    "hard_violation_values": np.maximum(hard, 0.0),
+                },
+            )
+
+        res = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["smooth_cap", "topo_wall"],
+            wall_at_opt,
+            AdaptiveALMSettings(max_outer_iterations=15, inner_maxiter_per_outer=30),
+            topological_constraint_indices=(1,),
+        )
+        self.assertLessEqual(float(res.x[0]), 0.5 + 1e-6)
+        self.assertLessEqual(float(res.hard_constraint_values[1]), 0.0)
+        self.assertGreater(float(res.x[0]), 0.45)
+        self.assertEqual(float(res.multipliers[1]), 0.0)
+
+    def test_resumed_checkpoint_incumbent_requires_current_certification(self):
+        # Regression for R2-04: checkpoint best_feasible_x violating current
+        # topology, bounds, or margins must never be restored.
+        def topo_prob(x):
+            val = float(x[0])
+            return ALMPhysics(
+                base_value=float((val - 2.0) ** 2),
+                base_grad=np.array([2.0 * (val - 2.0)]),
+                constraint_values=np.array([val - 0.9499995]),
+                constraint_grads=(np.array([1.0]),),
+            )
+
+        ckpt = AdaptiveALMCheckpoint(
+            x=np.array([0.9]),
+            multipliers_physical=np.array([0.0]),
+            penalty_physical=10.0,
+            relative_penalty=10.0,
+            fixed_reference=1.0,
+            previous_shifted_violation=0.0,
+            completed_outer_iterations=1,
+            total_inner_iterations=1,
+            total_physics_evals=2,
+            best_feasible_x=np.array([0.95]),  # g = +5e-7 > 0 (topology-invalid!)
+            best_feasible_objective=1.1025,
+        )
+        res = minimize_adaptive_alm(
+            np.array([0.9]),
+            ["g"],
+            topo_prob,
+            AdaptiveALMSettings(max_outer_iterations=1),
+            resume_from=ckpt.to_dict(),
+            topological_constraint_indices=(0,),
+        )
+        self.assertAlmostEqual(float(res.x[0]), 0.9, places=12)
+        self.assertLessEqual(float(res.hard_constraint_values[0]), 0.0)
+
+        # Also check tighter bounds and margins reject out-of-bounds/unmargined incumbent.
+        res_margin = minimize_adaptive_alm(
+            np.array([0.85]),
+            ["g"],
+            quadratic_physics,
+            AdaptiveALMSettings(max_outer_iterations=1),
+            base_bounds=[(-1.0, 0.9)],
+            constraint_margins=[0.1],
+            resume_from=AdaptiveALMCheckpoint(
+                x=np.array([0.85]),
+                multipliers_physical=np.array([0.0]),
+                penalty_physical=1.0,
+                relative_penalty=1.0,
+                fixed_reference=1.0,
+                previous_shifted_violation=0.0,
+                completed_outer_iterations=1,
+                total_inner_iterations=1,
+                total_physics_evals=2,
+                best_feasible_x=np.array([0.95]),
+                best_feasible_objective=1.1025,
+            ).to_dict(),
+        )
+        self.assertLessEqual(float(res_margin.x[0]), 0.9 + 1e-12)
+
+        # Saved incumbent whose smooth surrogate violates the margin must not
+        # replace a converged live point.
+        def smooth_gap_physics(x):
+            val = float(x[0])
+            smooth = np.array([val - 1.0])
+            hard = np.array([val - 1.1])
+            return ALMPhysics(
+                base_value=float((val - 2.0) ** 2),
+                base_grad=np.array([2.0 * (val - 2.0)]),
+                constraint_values=smooth,
+                constraint_grads=(np.array([1.0]),),
+                extras={
+                    "hard_signed_constraint_values": hard,
+                    "hard_violation_values": np.maximum(hard, 0.0),
+                },
+            )
+
+        res_smooth_gap = minimize_adaptive_alm(
+            np.array([0.9]),
+            ["g"],
+            smooth_gap_physics,
+            AdaptiveALMSettings(max_outer_iterations=5, inner_maxiter_per_outer=20),
+            constraint_margins=[0.1],
+            resume_from=AdaptiveALMCheckpoint(
+                x=np.array([0.9]),
+                multipliers_physical=np.array([2.2]),
+                penalty_physical=10.0,
+                relative_penalty=10.0,
+                fixed_reference=1.21,
+                previous_shifted_violation=0.0,
+                completed_outer_iterations=1,
+                total_inner_iterations=1,
+                total_physics_evals=2,
+                best_feasible_x=np.array([0.95]),  # hard=-0.15<= -0.1, but smooth=-0.05 > -0.1!
+                best_feasible_objective=1.1025,
+                best_feasible_is_margined=True,
+            ).to_dict(),
+        )
+        self.assertLessEqual(float(res_smooth_gap.x[0]), 0.9 + 1e-5)
+
+    def test_unusable_evaluation_flags_and_topological_check_fn_rejected(self):
+        # Regression for R2-05 & R2-06: extras flags nonfinite_evaluation and
+        # search_step_success=False trigger trial rejection; topological_check_fn
+        # gates ALM trials and incumbents.
+        for flag_key, flag_val in (
+            ("nonfinite_evaluation", True),
+            ("nonfinite_evaluation", np.bool_(True)),
+            ("search_step_success", False),
+            ("search_step_success", np.bool_(False)),
+        ):
+            with self.subTest(flag=flag_key):
+                def flagged(x):
+                    val = float(x[0])
+                    extras = {flag_key: flag_val} if val > 0.5 else {}
+                    return ALMPhysics(
+                        base_value=float((val - 0.6) ** 2),
+                        base_grad=np.array([2.0 * (val - 0.6)]),
+                        constraint_values=np.zeros(0),
+                        constraint_grads=(),
+                        extras=extras,
+                    )
+
+                res = minimize_adaptive_alm(
+                    np.array([0.0]),
+                    [],
+                    flagged,
+                    AdaptiveALMSettings(max_outer_iterations=8, inner_maxiter_per_outer=20),
+                )
+                self.assertLessEqual(float(res.x[0]), 0.5 + 1e-12)
+
+        def plain_quad(x):
+            val = float(x[0])
+            return ALMPhysics(
+                base_value=float((val - 0.6) ** 2),
+                base_grad=np.array([2.0 * (val - 0.6)]),
+                constraint_values=np.zeros(0),
+                constraint_grads=(),
+            )
+
+        res_topo = minimize_adaptive_alm(
+            np.array([0.0]),
+            [],
+            plain_quad,
+            AdaptiveALMSettings(max_outer_iterations=8, inner_maxiter_per_outer=20),
+            topological_check_fn=lambda x: (bool(x[0] <= 0.5), "wall"),
+        )
+        self.assertLessEqual(float(res_topo.x[0]), 0.5 + 1e-12)
+
+    def test_strict_dtype_callback_and_checkpoint_counter_validation(self):
+        # Regression for R2-08, R2-09, R2-11.
+        for bad_margin in (
+            np.bool_(True),
+            [np.bool_(False)],
+            [".05"],
+            np.array([0.1 + 1j]),
+            [np.timedelta64(0)],
+        ):
+            with self.subTest(bad_margin=bad_margin):
+                with self.assertRaises(ValueError):
+                    minimize_adaptive_alm(
+                        np.array([0.0]),
+                        ["g"],
+                        quadratic_physics,
+                        constraint_margins=bad_margin,
+                    )
+
+        for bad_idx in ([np.bool_(True)], [np.timedelta64(0)]):
+            with self.subTest(bad_idx=bad_idx):
+                with self.assertRaises(ValueError):
+                    minimize_adaptive_alm(
+                        np.array([0.0]),
+                        ["g"],
+                        quadratic_physics,
+                        topological_constraint_indices=bad_idx,
+                    )
+
+        with self.assertRaises(ValueError):
+            minimize_adaptive_alm(
+                np.array([3.0]), [], unconstrained_physics, accepted_callback=42
+            )
+        with self.assertRaises(ValueError):
+            minimize_adaptive_alm(
+                np.array([3.0]), [], unconstrained_physics, on_outer_step=42
+            )
+        with self.assertRaises(ValueError):
+            minimize_adaptive_alm(
+                np.array([0.0]), [1], quadratic_physics
+            )
+
+        base_payload = AdaptiveALMCheckpoint(
+            x=np.array([0.0]),
+            multipliers_physical=np.zeros(0),
+            penalty_physical=1.0,
+            relative_penalty=1.0,
+            fixed_reference=1.0,
+            previous_shifted_violation=0.0,
+            completed_outer_iterations=1,
+            total_inner_iterations=1,
+            total_physics_evals=1,
+            best_feasible_x=None,
+            best_feasible_objective=None,
+        ).to_dict()
+        for bad_counter in (True, 1.9, "2"):
+            with self.subTest(bad_counter=bad_counter):
+                broken = dict(base_payload)
+                broken["total_physics_evals"] = bad_counter
+                with self.assertRaises(ValueError):
+                    AdaptiveALMCheckpoint.from_dict(broken)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -27,7 +27,16 @@ from scipy.optimize import minimize, nnls
 from ._src.alm_math import _bound_projected_gradient
 from ._src.problem.physics import ALMPhysics
 from ._src.public_api import set_module
-from .adaptive import AdaptiveALMResult, AdaptiveALMSettings, minimize_adaptive_alm
+from .adaptive import (
+    AdaptiveALMResult,
+    AdaptiveALMSettings,
+    _hard_channels,
+    _run_topological_check,
+    _validate_constraint_margins as _validate_margins,
+    _validate_constraint_names,
+    _validate_topological_constraint_indices,
+    minimize_adaptive_alm,
+)
 
 __all__ = [
     "HybridALMSQPResult",
@@ -426,46 +435,91 @@ def _validate_base_bounds(base_bounds, dimension: int):
     return lower, upper, witness_bounds
 
 
-def _validate_margins(constraint_margins, count: int) -> np.ndarray:
-    if constraint_margins is None:
-        return np.zeros(count, dtype=float)
-    margins = np.asarray(constraint_margins, dtype=float)
-    if margins.shape == ():
-        margins = np.full(count, float(margins), dtype=float)
-    elif margins.shape == (count,):
-        margins = margins.astype(float, copy=True)
-    else:
-        raise ValueError("constraint_margins must be scalar or length-m")
-    if not np.all(np.isfinite(margins)):
-        raise ValueError("constraint_margins must be finite")
-    if np.any(margins < 0.0):
-        raise ValueError("constraint_margins must be nonnegative")
-    return margins
+def _margined_max_violation(
+    hard_values, margins, topological_indices
+) -> float:
+    values = np.asarray(hard_values, dtype=float).reshape(-1)
+    shifted = values + np.asarray(margins, dtype=float).reshape(-1)
+    if topological_indices:
+        index_array = np.asarray(topological_indices, dtype=int)
+        shifted[index_array] = values[index_array]
+    return _max_violation(shifted)
+
+
+def _prefer_sqp_candidate(
+    alm_margined_ok: bool,
+    sqp_margined_ok: bool,
+    alm_physical_ok: bool,
+    sqp_physical_ok: bool,
+    alm_topo_ok: bool,
+    sqp_topo_ok: bool,
+    alm_objective: float,
+    sqp_objective: float,
+    alm_success: bool,
+    sqp_success: bool,
+    alm_hard_max_violation: float,
+    sqp_hard_max_violation: float,
+    alm_eff_viol: float,
+    sqp_eff_viol: float,
+) -> bool:
+    """Return ``True`` when the SQP candidate should be selected."""
+    sqp_wins_tie = (
+        sqp_objective == alm_objective
+        and sqp_success
+        and not alm_success
+    )
+    if alm_margined_ok and sqp_margined_ok:
+        return bool(sqp_objective < alm_objective or sqp_wins_tie)
+    if sqp_margined_ok:
+        return True
+    if alm_margined_ok:
+        return False
+    if alm_physical_ok and sqp_physical_ok:
+        return bool(sqp_objective < alm_objective or sqp_wins_tie)
+    if sqp_physical_ok:
+        return True
+    if alm_physical_ok:
+        return False
+    if alm_topo_ok != sqp_topo_ok:
+        return bool(sqp_topo_ok)
+    if sqp_eff_viol < alm_eff_viol:
+        return True
+    if sqp_eff_viol > alm_eff_viol:
+        return False
+    if sqp_hard_max_violation < alm_hard_max_violation:
+        return True
+    return False
 
 
 def _physics_arrays(physics, dimension: int, count: int) -> Dict[str, object]:
     if not isinstance(physics, ALMPhysics):
         raise TypeError("evaluate_physics must return an ALMPhysics instance")
+    extras = physics.extras
+    if bool(extras.get("nonfinite_evaluation", False)):
+        raise _NonFinitePhysics("evaluate_physics flagged a non-finite evaluation")
+    step_ok = extras.get("search_step_success", True)
+    if step_ok is not None and not bool(step_ok):
+        raise _NonFinitePhysics("evaluate_physics flagged a failed search step")
     objective = float(physics.base_value)
-    grad = np.asarray(physics.base_grad, dtype=float).reshape(-1)
-    values = np.asarray(physics.constraint_values, dtype=float).reshape(-1)
-    if grad.size != dimension:
+    grad = np.asarray(physics.base_grad, dtype=float)
+    values = np.asarray(physics.constraint_values, dtype=float)
+    if grad.ndim != 1 or grad.shape != (dimension,):
         raise ValueError(
-            "ALMPhysics.base_grad length %d does not match x dimension %d"
-            % (grad.size, dimension)
+            "ALMPhysics.base_grad shape %s does not match (%d,)"
+            % (grad.shape, dimension)
         )
-    if values.size != count:
+    if values.ndim != 1 or values.shape != (count,):
         raise ValueError(
-            "ALMPhysics.constraint_values length %d does not match %d names"
-            % (values.size, count)
+            "ALMPhysics.constraint_values shape %s does not match (%d,)"
+            % (values.shape, count)
         )
     rows = []
     for index, raw_grad in enumerate(physics.constraint_grads):
-        row = np.asarray(raw_grad, dtype=float).reshape(-1)
-        if row.size != dimension:
+        row = np.asarray(raw_grad, dtype=float)
+        if row.ndim != 1 or row.shape != (dimension,):
             raise ValueError(
-                "ALMPhysics.constraint_grads[%d] length %d does not match %d"
-                % (index, row.size, dimension)
+                "ALMPhysics.constraint_grads[%d] shape %s does not match (%d,)"
+                % (index, row.shape, dimension)
             )
         rows.append(row)
     if len(rows) != count:
@@ -473,30 +527,36 @@ def _physics_arrays(physics, dimension: int, count: int) -> Dict[str, object]:
             "ALMPhysics.constraint_grads length %d does not match %d names"
             % (len(rows), count)
         )
-    hard = physics.extras.get("hard_signed_constraint_values")
-    if hard is None:
-        hard_values = values
-    else:
-        hard_values = np.asarray(hard, dtype=float).reshape(-1)
-        if hard_values.size != count:
-            raise ValueError(
-                "extras['hard_signed_constraint_values'] length %d does not match %d"
-                % (hard_values.size, count)
-            )
+    for key in ("hard_signed_constraint_values", "hard_violation_values"):
+        if key in extras:
+            arr = np.asarray(extras[key], dtype=float)
+            if arr.ndim != 1 or arr.shape != (count,):
+                raise ValueError(
+                    "extras[%r] shape %s does not match (%d,)"
+                    % (key, arr.shape, count)
+                )
+    hard_values, hard_violation_values, _ = _hard_channels(physics)
     finite = (
         np.isfinite(objective)
         and np.all(np.isfinite(grad))
         and np.all(np.isfinite(values))
         and np.all(np.isfinite(hard_values))
+        and np.all(np.isfinite(hard_violation_values))
         and all(np.all(np.isfinite(row)) for row in rows)
     )
     if not finite:
         raise _NonFinitePhysics("evaluation is not finite")
+    hard_max_violation = max(
+        _max_violation(hard_values),
+        _max_violation(hard_violation_values),
+    )
     return {
         "objective": objective,
         "grad": grad,
         "values": values,
         "hard_values": hard_values,
+        "hard_violation_values": hard_violation_values,
+        "hard_max_violation": hard_max_violation,
         "grads": rows,
     }
 
@@ -523,6 +583,7 @@ def minimize_boxed_sqp(
     topological_constraint_indices=(),
     topological_check_fn=None,
     on_outer_step=None,
+    inner_callback: Optional[Callable[[np.ndarray], None]] = None,
 ) -> SQPResult:
     """Minimize ``f`` over ``g <= 0`` with safeguarded sequential SLSQP.
 
@@ -532,6 +593,8 @@ def minimize_boxed_sqp(
     evaluations re-evaluates it and counts toward ``max_physics_evals``.
     Topological rows never enter the SLSQP QP; they and
     ``topological_check_fn`` gate acceptance and incumbent certification.
+    ``inner_callback`` receives a private physical-coordinate copy of each
+    outer-accepted trust-box step; rejected SLSQP trials are not reported.
     """
 
     if settings is None:
@@ -546,21 +609,14 @@ def minimize_boxed_sqp(
         raise ValueError("x0 must be one-dimensional")
     x0_array = x0_array.reshape(-1)
     dimension = x0_array.size
-    if not 1 <= dimension <= 5000:
-        raise ValueError("x0 dimension must be in [1, 5000]")
+    if not 1 <= dimension <= 10000:
+        raise ValueError("x0 dimension must be in [1, 10000]")
     if not np.all(np.isfinite(x0_array)):
         raise ValueError("x0 must be finite")
 
-    names_list = list(constraint_names)
-    count = len(names_list)
-    if not 0 <= count <= 500:
-        raise ValueError("constraint count must be in [0, 500]")
-    names = []
-    for index, name in enumerate(names_list):
-        if not isinstance(name, str):
-            raise ValueError("constraint_names[%d] must be a string" % index)
-        names.append(name)
-    names_tuple = tuple(names)
+    names_tuple = _validate_constraint_names(constraint_names)
+    names = list(names_tuple)
+    count = len(names)
 
     if variable_scales is None:
         scales = np.ones(dimension, dtype=float)
@@ -577,28 +633,54 @@ def minimize_boxed_sqp(
     )
     margins = _validate_margins(constraint_margins, count)
 
-    topological = set()
-    for index in topological_constraint_indices:
-        if isinstance(index, bool) or not isinstance(index, Integral):
-            raise ValueError("topological_constraint_indices must be integers")
-        index_i = int(index)
-        if not 0 <= index_i < count:
-            raise ValueError(
-                "topological constraint index %d is out of range" % index_i
-            )
-        topological.add(index_i)
-    topological_indices = tuple(sorted(topological))
+    topological_indices = _validate_topological_constraint_indices(
+        topological_constraint_indices, count
+    )
+    topological = set(topological_indices)
     smooth_indices = tuple(index for index in range(count) if index not in topological)
 
     if topological_check_fn is not None and not callable(topological_check_fn):
         raise TypeError("topological_check_fn must be callable")
     if on_outer_step is not None and not callable(on_outer_step):
         raise TypeError("on_outer_step must be callable")
+    if inner_callback is not None and not callable(inner_callback):
+        raise ValueError("inner_callback must be callable or None")
 
     x0_projected = np.clip(x0_array, base_lo, base_hi)
     z0 = x0_projected / scales
     base_lo_z = base_lo / scales
     base_hi_z = base_hi / scales
+    smooth_idx_arr = np.asarray(smooth_indices, dtype=int)
+    smooth_margins_arr = (
+        margins[smooth_idx_arr] if smooth_idx_arr.size > 0 else np.zeros(0, dtype=float)
+    )
+
+    def _to_physical(z_value: np.ndarray) -> np.ndarray:
+        return np.clip(np.asarray(z_value, dtype=float) * scales, base_lo, base_hi)
+
+    def _solver_violations(entry_obj: dict) -> Tuple[float, float, float, float]:
+        values_arr = np.asarray(entry_obj["values"], dtype=float)
+        hard_arr = np.asarray(entry_obj["hard_values"], dtype=float)
+        physical_hard_max = float(entry_obj["hard_max_violation"])
+        if smooth_idx_arr.size > 0:
+            physical_smooth_max = _max_violation(values_arr[smooth_idx_arr])
+            solver_smooth_max = _max_violation(
+                values_arr[smooth_idx_arr] + smooth_margins_arr
+            )
+            solver_hard_max = max(
+                _max_violation(hard_arr[smooth_idx_arr] + smooth_margins_arr),
+                physical_hard_max,
+            )
+        else:
+            physical_smooth_max = 0.0
+            solver_smooth_max = 0.0
+            solver_hard_max = physical_hard_max
+        return (
+            solver_smooth_max,
+            solver_hard_max,
+            physical_smooth_max,
+            physical_hard_max,
+        )
 
     state = {
         "n_evals": 0,
@@ -611,7 +693,13 @@ def minimize_boxed_sqp(
         "current_hi": None,
         "strict_exceptions": True,
     }
-    best = {
+    best_margined = {
+        "x": None,
+        "objective": np.inf,
+        "physics": None,
+        "entry": None,
+    }
+    best_physical = {
         "x": None,
         "objective": np.inf,
         "physics": None,
@@ -620,35 +708,38 @@ def minimize_boxed_sqp(
     drift_limit = [np.inf]
 
     def _consider_best(x_phys: np.ndarray, physics: ALMPhysics, entry: dict) -> None:
-        smooth_max = _max_violation(np.asarray(entry["values"], dtype=float))
+        if not entry["topological_ok"] or entry["objective"] > drift_limit[0]:
+            return
+        solver_smooth, solver_hard, phys_smooth, phys_hard = _solver_violations(
+            entry
+        )
         if (
-            max(float(entry["hard_max_violation"]), smooth_max) <= settings.feasibility_tol
-            and entry["topological_ok"]
-            and entry["objective"] <= drift_limit[0]
-            and entry["objective"] < best["objective"]
+            max(solver_hard, solver_smooth) <= settings.feasibility_tol
+            and entry["objective"] < best_margined["objective"]
         ):
-            best["x"] = x_phys.copy()
-            best["objective"] = float(entry["objective"])
-            best["physics"] = physics
-            best["entry"] = entry
+            best_margined["x"] = x_phys.copy()
+            best_margined["objective"] = float(entry["objective"])
+            best_margined["physics"] = physics
+            best_margined["entry"] = entry
+        if (
+            max(phys_hard, phys_smooth) <= settings.feasibility_tol
+            and entry["objective"] < best_physical["objective"]
+        ):
+            best_physical["x"] = x_phys.copy()
+            best_physical["objective"] = float(entry["objective"])
+            best_physical["physics"] = physics
+            best_physical["entry"] = entry
 
     def _topology_status(x_phys: np.ndarray, hard_values: np.ndarray):
         ok = True
         reasons = []
         if topological_check_fn is not None:
-            checked = topological_check_fn(x_phys.copy())
-            if not isinstance(checked, tuple) or len(checked) != 2:
-                raise ValueError(
-                    "topological_check_fn must return (bool, str)"
-                )
-            function_ok, function_reason = checked
-            if not isinstance(function_ok, (bool, np.bool_)):
-                raise ValueError(
-                    "topological_check_fn must return a bool as its first item"
-                )
+            function_ok, function_reason = _run_topological_check(
+                topological_check_fn, x_phys
+            )
             if not function_ok:
                 ok = False
-                reasons.append(str(function_reason))
+                reasons.append(function_reason)
         for index in topological_indices:
             if hard_values[index] > 0.0:
                 ok = False
@@ -665,7 +756,7 @@ def minimize_boxed_sqp(
         if not np.all(np.isfinite(z_array)):
             raise _NonFinitePhysics("SLSQP passed a non-finite point")
         z_eval = np.clip(z_array, state["current_lo"], state["current_hi"])
-        x_phys = z_eval * scales
+        x_phys = _to_physical(z_eval)
         key = (dimension, x_phys.tobytes())
         if state["last_key"] == key:
             if state["last_error"] is not None:
@@ -700,7 +791,6 @@ def minimize_boxed_sqp(
             x_phys, hard_values
         )
         entry = dict(arrays)
-        entry["hard_max_violation"] = _max_violation(hard_values)
         entry["topological_ok"] = bool(topological_ok)
         entry["topological_reason"] = topological_reason
 
@@ -736,7 +826,7 @@ def minimize_boxed_sqp(
         drift_limit[0] = initial_objective + abs(initial_objective) * float(
             settings.max_objective_drift
         )
-    _consider_best(z0 * scales, initial_physics, initial_entry)
+    _consider_best(_to_physical(z0), initial_physics, initial_entry)
 
     z_current = z0.copy()
     current_physics = initial_physics
@@ -758,16 +848,51 @@ def minimize_boxed_sqp(
     termination_reason = ""
     termination_message = ""
 
-    def _shifted_witness(physics_obj: ALMPhysics, entry_obj: dict, x_phys: np.ndarray) -> KKTWitness:
-        shifted_values = np.asarray(entry_obj["values"], dtype=float).copy()
-        for idx in smooth_indices:
-            shifted_values[idx] = shifted_values[idx] + float(margins[idx])
-        return nonnegative_kkt_witness(
-            np.asarray(physics_obj.base_grad, dtype=float) / initial_reference,
-            shifted_values,
-            physics_obj.constraint_grads,
+    def _fit_witness(
+        physics_obj: ALMPhysics,
+        entry_obj: dict,
+        x_phys: np.ndarray,
+        *,
+        apply_margins: bool,
+        grad_scale: float,
+    ) -> KKTWitness:
+        smooth_vals = (
+            np.asarray(entry_obj["values"], dtype=float)[smooth_idx_arr]
+            + (smooth_margins_arr if apply_margins else 0.0)
+            if smooth_idx_arr.size > 0
+            else np.zeros(0, dtype=float)
+        )
+        smooth_grads = tuple(
+            physics_obj.constraint_grads[idx] for idx in smooth_indices
+        )
+        sub_witness = nonnegative_kkt_witness(
+            np.asarray(physics_obj.base_grad, dtype=float) / grad_scale,
+            smooth_vals,
+            smooth_grads,
             x=x_phys,
             base_bounds=witness_bounds,
+        )
+        full_multipliers = np.zeros(count, dtype=float)
+        if smooth_idx_arr.size > 0:
+            full_multipliers[smooth_idx_arr] = sub_witness.multipliers
+        mapped_active = tuple(
+            smooth_indices[idx] for idx in sub_witness.active_indices
+        )
+        return KKTWitness(
+            multipliers=full_multipliers,
+            stationarity_norm=sub_witness.stationarity_norm,
+            complementarity_gap=sub_witness.complementarity_gap,
+            max_violation=sub_witness.max_violation,
+            active_indices=mapped_active,
+        )
+
+    def _shifted_witness(physics_obj: ALMPhysics, entry_obj: dict, x_phys: np.ndarray) -> KKTWitness:
+        return _fit_witness(
+            physics_obj,
+            entry_obj,
+            x_phys,
+            apply_margins=True,
+            grad_scale=initial_reference,
         )
 
     def _box_for(z_center: np.ndarray):
@@ -782,14 +907,16 @@ def minimize_boxed_sqp(
         state["current_lo"], state["current_hi"] = _box_for(z_current)
         used_radius = trust_radius
 
+        current_x_phys = _to_physical(z_current)
         current_witness = _shifted_witness(
-            current_physics, current_entry, z_current * scales
+            current_physics, current_entry, current_x_phys
         )
-        current_smooth_max = _max_violation(
-            np.asarray(current_entry["values"], dtype=float)
+        current_solver_smooth, current_solver_hard, _, _ = _solver_violations(
+            current_entry
         )
         feasible_now = (
-            max(current_hard_max, current_smooth_max) <= settings.feasibility_tol
+            max(current_solver_hard, current_solver_smooth)
+            <= settings.feasibility_tol
             and current_topological_ok
         )
         if (
@@ -809,9 +936,10 @@ def minimize_boxed_sqp(
         else:
             reference = 1.0
         objective_factor = 1.0 / reference
+        current_solver_viol = max(current_solver_hard, current_solver_smooth)
         current_merit = (
             float(current_entry["objective"]) * objective_factor
-            + settings.merit_penalty * current_hard_max
+            + settings.merit_penalty * current_solver_viol
         )
 
         smooth_margin = (
@@ -898,15 +1026,30 @@ def minimize_boxed_sqp(
                 candidate_entry = state["last_entry"]
                 step_norm = float(np.linalg.norm(candidate_z - z_current))
                 candidate_topological = bool(candidate_entry["topological_ok"])
-                candidate_hard_max = float(
-                    candidate_entry["hard_max_violation"]
+                (
+                    candidate_solver_smooth,
+                    candidate_solver_hard,
+                    _,
+                    _,
+                ) = _solver_violations(candidate_entry)
+                candidate_solver_viol = max(
+                    candidate_solver_hard, candidate_solver_smooth
                 )
                 candidate_merit = (
                     float(candidate_entry["objective"]) * objective_factor
-                    + settings.merit_penalty * candidate_hard_max
+                    + settings.merit_penalty * candidate_solver_viol
                 )
                 merit_tol = 1e-12 * max(
                     1.0, abs(current_merit), abs(candidate_merit)
+                )
+                feasibility_progress = (
+                    current_solver_viol > settings.feasibility_tol
+                    and (
+                        candidate_solver_viol <= settings.feasibility_tol
+                        or candidate_solver_viol
+                        <= current_solver_viol
+                        - max(1e-12, 1e-4 * current_solver_viol)
+                    )
                 )
                 if not candidate_topological:
                     reason = (
@@ -919,7 +1062,10 @@ def minimize_boxed_sqp(
                     and float(candidate_entry["objective"]) > drift_limit[0]
                 ):
                     reason = "objective drift exceeds max_objective_drift"
-                elif candidate_merit > current_merit + merit_tol:
+                elif (
+                    not feasibility_progress
+                    and candidate_merit > current_merit + merit_tol
+                ):
                     reason = (
                         "merit increase (%.6g > %.6g)"
                         % (candidate_merit, current_merit)
@@ -929,7 +1075,8 @@ def minimize_boxed_sqp(
                 ):
                     if (
                         status == 0
-                        and candidate_hard_max <= settings.feasibility_tol
+                        and max(candidate_solver_hard, candidate_solver_smooth)
+                        <= settings.feasibility_tol
                         and candidate_topological
                     ):
                         accepted = True
@@ -1040,7 +1187,10 @@ def minimize_boxed_sqp(
             last_accepted_z = z_current.copy()
             last_accepted_physics = current_physics
             last_accepted_entry = current_entry
-            _consider_best(z_current * scales, current_physics, current_entry)
+            accepted_x_phys = _to_physical(z_current)
+            if inner_callback is not None:
+                inner_callback(np.array(accepted_x_phys, dtype=float, copy=True))
+            _consider_best(accepted_x_phys, current_physics, current_entry)
             accepted_steps += 1
             if step_norm <= 1e-10 * max(1.0, float(np.linalg.norm(z_current))):
                 small_step_count += 1
@@ -1051,17 +1201,20 @@ def minimize_boxed_sqp(
                     float(settings.trust_radius_max),
                     used_radius * float(settings.trust_radius_grow),
                 )
+            (
+                accepted_solver_smooth,
+                accepted_solver_hard,
+                _,
+                _,
+            ) = _solver_violations(current_entry)
             if (
-                max(
-                    current_hard_max,
-                    _max_violation(np.asarray(current_entry["values"], dtype=float)),
-                )
+                max(accepted_solver_hard, accepted_solver_smooth)
                 <= settings.feasibility_tol
                 and current_topological_ok
                 and small_step_count >= 2
             ):
                 step_witness = _shifted_witness(
-                    current_physics, current_entry, z_current * scales
+                    current_physics, current_entry, accepted_x_phys
                 )
                 global_box_active = (
                     settings.global_step_box is not None
@@ -1091,14 +1244,18 @@ def minimize_boxed_sqp(
             rejected_steps += 1
             trust_radius = used_radius * float(settings.trust_radius_shrink)
             if trust_radius < float(settings.trust_radius_min):
+                floor_x_phys = _to_physical(z_current)
                 floor_witness = _shifted_witness(
-                    current_physics, current_entry, z_current * scales
+                    current_physics, current_entry, floor_x_phys
                 )
+                (
+                    floor_solver_smooth,
+                    floor_solver_hard,
+                    _,
+                    _,
+                ) = _solver_violations(current_entry)
                 if (
-                    max(
-                        current_hard_max,
-                        _max_violation(np.asarray(current_entry["values"], dtype=float)),
-                    )
+                    max(floor_solver_hard, floor_solver_smooth)
                     <= settings.feasibility_tol
                     and current_topological_ok
                     and floor_witness.stationarity_norm <= eff_stationarity_tol
@@ -1127,13 +1284,16 @@ def minimize_boxed_sqp(
         termination_reason = "max_outer_steps"
         termination_message = "maximum number of trust-box rounds reached"
 
-    last_x = last_accepted_z * scales
+    last_x = _to_physical(last_accepted_z)
     last_objective = float(last_accepted_entry["objective"])
 
-    if best["x"] is not None:
-        returned_x = np.asarray(best["x"], dtype=float).copy()
-        returned_entry = best["entry"]
-        returned_physics = best["physics"]
+    selected_best = (
+        best_margined if best_margined["x"] is not None else best_physical
+    )
+    if selected_best["x"] is not None:
+        returned_x = np.asarray(selected_best["x"], dtype=float).copy()
+        returned_entry = selected_best["entry"]
+        returned_physics = selected_best["physics"]
         restored = not np.array_equal(returned_x, last_x)
         restored_reason = (
             "best certified hard-feasible topological incumbent" if restored else None
@@ -1145,23 +1305,27 @@ def minimize_boxed_sqp(
         restored = False
         restored_reason = None
 
-    witness = nonnegative_kkt_witness(
-        returned_physics.base_grad,
-        returned_physics.constraint_values,
-        returned_physics.constraint_grads,
-        x=returned_x,
-        base_bounds=witness_bounds,
+    witness = _fit_witness(
+        returned_physics,
+        returned_entry,
+        returned_x,
+        apply_margins=False,
+        grad_scale=1.0,
     )
     shifted_returned_witness = _shifted_witness(
         returned_physics, returned_entry, returned_x
     )
     hard_values = np.asarray(returned_entry["hard_values"], dtype=float)
     values = np.asarray(returned_entry["values"], dtype=float)
-    hard_max = _max_violation(hard_values)
-    smooth_max = _max_violation(values)
+    (
+        ret_solver_smooth,
+        ret_solver_hard,
+        ret_phys_smooth,
+        ret_phys_hard,
+    ) = _solver_violations(returned_entry)
     success = bool(
         termination_reason == "converged"
-        and max(hard_max, smooth_max) <= settings.feasibility_tol
+        and max(ret_solver_hard, ret_solver_smooth) <= settings.feasibility_tol
         and returned_entry["topological_ok"]
         and shifted_returned_witness.stationarity_norm <= eff_stationarity_tol
         and shifted_returned_witness.complementarity_gap <= eff_comp_tol
@@ -1176,8 +1340,8 @@ def minimize_boxed_sqp(
         constraint_names=names_tuple,
         constraint_values=values,
         hard_constraint_values=hard_values,
-        max_violation=_max_violation(values),
-        hard_max_violation=hard_max,
+        max_violation=ret_phys_smooth if topological_indices else _max_violation(values),
+        hard_max_violation=ret_phys_hard,
         topological_ok=bool(returned_entry["topological_ok"]),
         kkt_witness=witness,
         nit=int(total_nit),
@@ -1236,13 +1400,29 @@ def minimize_alm_sqp_hybrid(
     constraint_margins=None,
     topological_constraint_indices: Sequence[int] = (),
     topological_check_fn: Optional[Callable[[np.ndarray], Tuple[bool, str]]] = None,
+    inner_callback: Optional[Callable[[np.ndarray], None]] = None,
 ) -> HybridALMSQPResult:
     """Run adaptive-scale PHR ALM and polish its incumbent with boxed SQP.
 
     Splits ``max_physics_evals`` between the ALM and SQP phases (when given)
     and returns whichever phase produced the lower-objective certified
-    hard-feasible, topologically valid iterate.
+    hard-feasible, topologically valid iterate (preferring margined-feasible
+    incumbents when ``constraint_margins`` is given).  Both phases receive the
+    same margins and topological rows; ``inner_callback`` receives every
+    accepted inner L-BFGS-B iterate during ALM and every outer-accepted trust
+    step during SQP.
     """
+    names = _validate_constraint_names(constraint_names)
+    count = len(names)
+    margins = _validate_margins(constraint_margins, count)
+    topological_indices = _validate_topological_constraint_indices(
+        topological_constraint_indices, count
+    )
+    if topological_check_fn is not None and not callable(topological_check_fn):
+        raise TypeError("topological_check_fn must be callable")
+    if inner_callback is not None and not callable(inner_callback):
+        raise ValueError("inner_callback must be callable or None")
+
     fraction = _finite_float("alm_eval_fraction", alm_eval_fraction)
     if not 0.0 < fraction <= 1.0:
         raise ValueError("alm_eval_fraction must lie in (0, 1]")
@@ -1266,33 +1446,50 @@ def minimize_alm_sqp_hybrid(
 
     alm_res = minimize_adaptive_alm(
         x0,
-        constraint_names,
+        names,
         evaluate_physics,
         alm_cfg,
         variable_scales=variable_scales,
         base_bounds=base_bounds,
+        constraint_margins=None if constraint_margins is None else margins,
+        topological_constraint_indices=topological_indices,
+        topological_check_fn=topological_check_fn,
+        inner_callback=inner_callback,
+    )
+
+    alm_hard_values = np.asarray(
+        alm_res.hard_constraint_values, dtype=float
+    ).reshape(-1)
+    alm_topo_ok = _run_topological_check(topological_check_fn, alm_res.x)[0]
+    if topological_indices:
+        alm_topo_ok = alm_topo_ok and all(
+            float(alm_hard_values[i]) <= 0.0 for i in topological_indices
+        )
+    alm_eff_viol = _margined_max_violation(
+        alm_hard_values, margins, topological_indices
+    )
+    alm_margined_ok = bool(
+        alm_topo_ok
+        and alm_eff_viol <= sqp_cfg.feasibility_tol
+        and alm_res.hard_max_violation <= sqp_cfg.feasibility_tol
+    )
+    alm_physical_ok = bool(
+        alm_topo_ok
+        and alm_res.hard_max_violation <= sqp_cfg.feasibility_tol
     )
 
     remaining_budget = None
     if total_budget is not None:
         remaining_budget = total_budget - alm_res.n_physics_evals
         if remaining_budget <= 0:
-            topo_ok = True
-            if topological_check_fn is not None:
-                topo_ok = bool(topological_check_fn(alm_res.x)[0])
-            if topological_constraint_indices:
-                topo_ok = topo_ok and all(
-                    float(alm_res.hard_constraint_values[i]) <= 0.0
-                    for i in topological_constraint_indices
-                )
             return HybridALMSQPResult(
                 x=alm_res.x,
                 selected="alm",
-                success=bool(alm_res.success and topo_ok),
+                success=bool(alm_res.success and alm_margined_ok),
                 termination_reason=alm_res.termination_reason,
                 objective=float(alm_res.objective),
                 hard_max_violation=float(alm_res.hard_max_violation),
-                topological_ok=bool(topo_ok),
+                topological_ok=bool(alm_topo_ok),
                 n_physics_evals=int(alm_res.n_physics_evals),
                 alm_result=alm_res,
                 sqp_result=None,
@@ -1307,95 +1504,82 @@ def minimize_alm_sqp_hybrid(
         sqp_cfg = replace(sqp_cfg, max_physics_evals=sqp_budget)
 
     sqp_res = minimize_boxed_sqp(
-        alm_res.x,
-        constraint_names,
+        np.array(alm_res.x, dtype=float, copy=True),
+        names,
         evaluate_physics,
         sqp_cfg,
         variable_scales=variable_scales,
         base_bounds=base_bounds,
-        constraint_margins=constraint_margins,
-        topological_constraint_indices=topological_constraint_indices,
+        constraint_margins=None if constraint_margins is None else margins,
+        topological_constraint_indices=topological_indices,
         topological_check_fn=topological_check_fn,
+        inner_callback=inner_callback,
     )
 
-    alm_topo_ok = True
-    if topological_check_fn is not None:
-        alm_topo_ok = bool(topological_check_fn(alm_res.x)[0])
-    if topological_constraint_indices:
-        alm_topo_ok = alm_topo_ok and all(
-            float(alm_res.hard_constraint_values[i]) <= 0.0
-            for i in topological_constraint_indices
-        )
-    alm_certified = bool(
-        max(alm_res.hard_max_violation, alm_res.max_violation) <= sqp_cfg.feasibility_tol
-        and alm_topo_ok
+    sqp_hard_values = np.asarray(
+        sqp_res.hard_constraint_values, dtype=float
+    ).reshape(-1)
+    sqp_eff_viol = _margined_max_violation(
+        sqp_hard_values, margins, topological_indices
     )
-    sqp_certified = bool(
-        max(sqp_res.hard_max_violation, sqp_res.max_violation) <= sqp_cfg.feasibility_tol
-        and sqp_res.topological_ok
+    sqp_margined_ok = bool(
+        sqp_res.topological_ok
+        and sqp_eff_viol <= sqp_cfg.feasibility_tol
+        and sqp_res.hard_max_violation <= sqp_cfg.feasibility_tol
+    )
+    sqp_physical_ok = bool(
+        sqp_res.topological_ok
+        and sqp_res.hard_max_violation <= sqp_cfg.feasibility_tol
     )
 
-    sqp_wins_tie = (
-        sqp_res.objective == alm_res.objective
-        and sqp_res.success
-        and not alm_res.success
+    choose_sqp = _prefer_sqp_candidate(
+        alm_margined_ok=alm_margined_ok,
+        sqp_margined_ok=sqp_margined_ok,
+        alm_physical_ok=alm_physical_ok,
+        sqp_physical_ok=sqp_physical_ok,
+        alm_topo_ok=alm_topo_ok,
+        sqp_topo_ok=bool(sqp_res.topological_ok),
+        alm_objective=float(alm_res.objective),
+        sqp_objective=float(sqp_res.objective),
+        alm_success=bool(alm_res.success),
+        sqp_success=bool(sqp_res.success),
+        alm_hard_max_violation=float(alm_res.hard_max_violation),
+        sqp_hard_max_violation=float(sqp_res.hard_max_violation),
+        alm_eff_viol=alm_eff_viol,
+        sqp_eff_viol=sqp_eff_viol,
     )
-    if sqp_certified and (
-        not alm_certified
-        or sqp_res.objective < alm_res.objective
-        or sqp_wins_tie
-    ):
+
+    total_evals = int(alm_res.n_physics_evals + sqp_res.n_physics_evals)
+    if choose_sqp:
         same_point = np.array_equal(sqp_res.x, alm_res.x)
         return HybridALMSQPResult(
             x=sqp_res.x,
             selected="sqp",
-            success=bool(sqp_res.success or (same_point and alm_certified and alm_res.success)),
+            success=bool(
+                sqp_margined_ok
+                and (
+                    sqp_res.success
+                    or (same_point and alm_margined_ok and alm_res.success)
+                )
+            ),
             termination_reason=sqp_res.termination_reason,
             objective=float(sqp_res.objective),
             hard_max_violation=float(sqp_res.hard_max_violation),
             topological_ok=bool(sqp_res.topological_ok),
-            n_physics_evals=int(alm_res.n_physics_evals + sqp_res.n_physics_evals),
+            n_physics_evals=total_evals,
             alm_result=alm_res,
             sqp_result=sqp_res,
         )
 
-    if alm_certified:
-        return HybridALMSQPResult(
-            x=alm_res.x,
-            selected="alm",
-            success=bool(alm_res.success),
-            termination_reason=alm_res.termination_reason,
-            objective=float(alm_res.objective),
-            hard_max_violation=float(alm_res.hard_max_violation),
-            topological_ok=True,
-            n_physics_evals=int(alm_res.n_physics_evals + sqp_res.n_physics_evals),
-            alm_result=alm_res,
-            sqp_result=sqp_res,
-        )
-
-    # Neither phase certified hard-feasible + topologically valid: return lower violation.
-    if sqp_res.hard_max_violation <= alm_res.hard_max_violation:
-        return HybridALMSQPResult(
-            x=sqp_res.x,
-            selected="sqp",
-            success=False,
-            termination_reason=sqp_res.termination_reason,
-            objective=float(sqp_res.objective),
-            hard_max_violation=float(sqp_res.hard_max_violation),
-            topological_ok=bool(sqp_res.topological_ok),
-            n_physics_evals=int(alm_res.n_physics_evals + sqp_res.n_physics_evals),
-            alm_result=alm_res,
-            sqp_result=sqp_res,
-        )
     return HybridALMSQPResult(
         x=alm_res.x,
         selected="alm",
-        success=False,
+        success=bool(alm_margined_ok and alm_res.success),
         termination_reason=alm_res.termination_reason,
         objective=float(alm_res.objective),
         hard_max_violation=float(alm_res.hard_max_violation),
         topological_ok=bool(alm_topo_ok),
-        n_physics_evals=int(alm_res.n_physics_evals + sqp_res.n_physics_evals),
+        n_physics_evals=total_evals,
         alm_result=alm_res,
         sqp_result=sqp_res,
     )

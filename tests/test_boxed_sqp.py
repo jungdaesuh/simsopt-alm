@@ -14,6 +14,7 @@ from simsopt_alm.sqp import (
     HybridALMSQPResult,
     KKTWitness,
     SQPSettings,
+    _prefer_sqp_candidate,
     minimize_alm_sqp_hybrid,
     minimize_boxed_sqp,
     nonnegative_kkt_witness,
@@ -336,6 +337,103 @@ class BoxedSQPTests(unittest.TestCase):
         np.testing.assert_allclose(hybrid.x, [1.0, 1.0], atol=1e-4)
         self.assertIsNotNone(hybrid.sqp_result)
 
+    def test_hybrid_forwards_margins_topology_and_inner_callback(self) -> None:
+        def problem(x: np.ndarray) -> ALMPhysics:
+            value = float(x[0])
+            return ALMPhysics(
+                base_value=(value - 2.0) ** 2,
+                base_grad=np.array([2.0 * (value - 2.0)]),
+                constraint_values=np.array([value - 1.0, value - 0.8]),
+                constraint_grads=(np.array([1.0]), np.array([1.0])),
+            )
+
+        seen: List[np.ndarray] = []
+        hybrid = minimize_alm_sqp_hybrid(
+            np.array([0.0]),
+            ["smooth_cap", "topo_cap"],
+            problem,
+            alm_settings=AdaptiveALMSettings(
+                max_outer_iterations=6, inner_maxiter_per_outer=15
+            ),
+            sqp_settings=SQPSettings(
+                max_outer_steps=12,
+                slsqp_maxiter_per_step=20,
+                trust_radius_init=0.5,
+                trust_radius_max=2.0,
+                global_step_box=None,
+            ),
+            max_physics_evals=80,
+            alm_eval_fraction=0.5,
+            variable_scales=np.array([2.0]),
+            constraint_margins=np.array([0.1, 0.1]),
+            topological_constraint_indices=(1,),
+            inner_callback=seen.append,
+        )
+        self.assertIsNotNone(hybrid.sqp_result)
+        self.assertGreater(len(seen), 0)
+        self.assertTrue(all(np.all(np.isfinite(point)) for point in seen))
+        # Callback points are physical, not the scaled z-space iterates.
+        self.assertTrue(any(abs(float(point[0])) >= 0.6 for point in seen))
+        alm = hybrid.alm_result
+        sqp = hybrid.sqp_result
+        self.assertIsNotNone(sqp)
+        self.assertLessEqual(float(alm.hard_constraint_values[0]), -0.09)
+        self.assertLessEqual(float(alm.hard_constraint_values[1]), 1e-6)
+        self.assertLessEqual(float(sqp.hard_constraint_values[0]), -0.09)
+        self.assertLessEqual(float(sqp.hard_constraint_values[1]), 1e-6)
+        self.assertLessEqual(float(hybrid.x[0]), 0.8 + 1e-4)
+
+    def test_hybrid_fallback_prefers_topological_ok_over_smaller_violation(
+        self,
+    ) -> None:
+        def problem(x: np.ndarray) -> ALMPhysics:
+            value = float(x[0])
+            return ALMPhysics(
+                base_value=(value - 2.0) ** 2,
+                base_grad=np.array([2.0 * (value - 2.0)]),
+                constraint_values=np.array([value - 5.0]),
+                constraint_grads=(np.array([1.0]),),
+                extras={
+                    "hard_signed_constraint_values": np.array(
+                        [0.5 + 0.001 * (value + 1.0) ** 2]
+                    )
+                },
+            )
+
+        def topology(x: np.ndarray) -> Tuple[bool, str]:
+            return bool(x[0] >= 0.0), "x0 must stay nonnegative"
+
+        hybrid = minimize_alm_sqp_hybrid(
+            np.array([-1.0]),
+            ["hard"],
+            problem,
+            alm_settings=AdaptiveALMSettings(
+                max_outer_iterations=4, inner_maxiter_per_outer=5
+            ),
+            sqp_settings=SQPSettings(
+                max_outer_steps=15,
+                slsqp_maxiter_per_step=20,
+                trust_radius_init=2.0,
+                trust_radius_max=2.0,
+                global_step_box=None,
+                merit_penalty=0.0,
+            ),
+            max_physics_evals=40,
+            alm_eval_fraction=0.025,
+            topological_check_fn=topology,
+        )
+        self.assertEqual(hybrid.selected, "sqp")
+        self.assertTrue(hybrid.topological_ok)
+        self.assertFalse(hybrid.success)
+        self.assertIsNotNone(hybrid.sqp_result)
+        self.assertLess(
+            float(hybrid.alm_result.hard_max_violation),
+            float(hybrid.sqp_result.hard_max_violation),
+        )
+        self.assertLess(float(hybrid.alm_result.x[0]), 0.0)
+        self.assertGreaterEqual(float(hybrid.sqp_result.x[0]), 0.0)
+        self.assertLessEqual(hybrid.n_physics_evals, 40)
+
     def test_anisotropic_variable_scales_and_base_bounds_converge(self) -> None:
         # Regression for R1-01 (missing *scales on objective grad) and R1-02 (physical bounds in z-space).
         def scaled_problem(x: np.ndarray) -> ALMPhysics:
@@ -371,6 +469,246 @@ class BoxedSQPTests(unittest.TestCase):
         self.assertTrue(res.success, res.message)
         np.testing.assert_allclose(res.x, x_star, atol=1e-5)
         self.assertLessEqual(res.hard_max_violation, 1e-6)
+
+    def test_inner_callback_receives_physical_accepted_copies(self) -> None:
+        seen: List[np.ndarray] = []
+
+        def remember(x: np.ndarray) -> None:
+            seen.append(np.array(x, dtype=float, copy=True))
+            # A caller mutating its copy must not corrupt the solver state.
+            x[:] = 123456.0
+
+        def scaled_problem(x: np.ndarray) -> ALMPhysics:
+            f = float((x[0] - 0.8) ** 2 + 100.0 * (x[1] - 0.05) ** 2)
+            grad = np.array([2.0 * (x[0] - 0.8), 200.0 * (x[1] - 0.05)])
+            g = np.array([x[0] + 2.0 * x[1] - 0.8])
+            return ALMPhysics(
+                base_value=f,
+                base_grad=grad,
+                constraint_values=g,
+                constraint_grads=(np.array([1.0, 2.0]),),
+            )
+
+        res = minimize_boxed_sqp(
+            np.array([0.0, 0.0]),
+            ["lin"],
+            scaled_problem,
+            SQPSettings(
+                max_outer_steps=15,
+                trust_radius_init=2.0,
+                trust_radius_max=10.0,
+                global_step_box=None,
+            ),
+            variable_scales=np.array([1.0, 0.01]),
+            base_bounds=[(-1.0, 1.0), (-0.2, 0.2)],
+            inner_callback=remember,
+        )
+        self.assertTrue(res.success, res.message)
+        self.assertGreater(res.accepted_steps, 0)
+        self.assertEqual(len(seen), res.accepted_steps)
+        np.testing.assert_array_equal(seen[-1], res.last_x)
+        for point in seen:
+            self.assertLessEqual(abs(float(point[0])), 1.0 + 1e-12)
+            self.assertLessEqual(abs(float(point[1])), 0.2 + 1e-12)
+        lam_star = 0.1 / 0.52
+        np.testing.assert_allclose(
+            res.x,
+            [0.8 - 0.5 * lam_star, 0.05 - 0.01 * lam_star],
+            atol=1e-5,
+        )
+
+        with self.assertRaises(ValueError):
+            minimize_boxed_sqp(
+                np.array([0.0]),
+                [],
+                _quadratic_physics,
+                inner_callback=123,
+            )
+
+    def test_hybrid_candidate_selection_priorities(self) -> None:
+        def choose(
+            alm_margined: bool,
+            sqp_margined: bool,
+            alm_physical: bool = True,
+            sqp_physical: bool = True,
+            alm_topo: bool = True,
+            sqp_topo: bool = True,
+            alm_objective: float = 1.0,
+            sqp_objective: float = 2.0,
+            alm_success: bool = True,
+            sqp_success: bool = True,
+            alm_hard: float = 0.0,
+            sqp_hard: float = 0.0,
+            alm_eff: float = 0.0,
+            sqp_eff: float = 0.0,
+        ) -> bool:
+            return _prefer_sqp_candidate(
+                alm_margined_ok=alm_margined,
+                sqp_margined_ok=sqp_margined,
+                alm_physical_ok=alm_physical,
+                sqp_physical_ok=sqp_physical,
+                alm_topo_ok=alm_topo,
+                sqp_topo_ok=sqp_topo,
+                alm_objective=alm_objective,
+                sqp_objective=sqp_objective,
+                alm_success=alm_success,
+                sqp_success=sqp_success,
+                alm_hard_max_violation=alm_hard,
+                sqp_hard_max_violation=sqp_hard,
+                alm_eff_viol=alm_eff,
+                sqp_eff_viol=sqp_eff,
+            )
+
+        # Both margined-certified: lower objective wins, then successful SQP.
+        self.assertFalse(choose(True, True))
+        self.assertTrue(choose(True, True, alm_objective=2.0, sqp_objective=1.0))
+        self.assertTrue(
+            choose(
+                True,
+                True,
+                alm_objective=1.0,
+                sqp_objective=1.0,
+                alm_success=False,
+                sqp_success=True,
+            )
+        )
+        # Only one margined-certified: it wins even with a worse objective.
+        self.assertTrue(
+            choose(
+                False,
+                True,
+                alm_objective=0.1,
+                sqp_objective=10.0,
+            )
+        )
+        self.assertFalse(
+            choose(
+                True,
+                False,
+                alm_objective=10.0,
+                sqp_objective=0.1,
+            )
+        )
+        # Neither margined: lower objective among physically certified.
+        self.assertTrue(
+            choose(
+                False,
+                False,
+                alm_objective=2.0,
+                sqp_objective=1.0,
+            )
+        )
+        self.assertFalse(
+            choose(
+                False,
+                False,
+                alm_objective=1.0,
+                sqp_objective=2.0,
+            )
+        )
+        # Only one physically certified.
+        self.assertTrue(
+            choose(
+                False,
+                False,
+                alm_physical=False,
+                sqp_physical=True,
+                alm_objective=0.1,
+                sqp_objective=10.0,
+            )
+        )
+        self.assertFalse(
+            choose(
+                False,
+                False,
+                alm_physical=True,
+                sqp_physical=False,
+                alm_objective=10.0,
+                sqp_objective=0.1,
+            )
+        )
+        # Neither certified: topological validity beats a smaller violation.
+        self.assertTrue(
+            choose(
+                False,
+                False,
+                alm_physical=False,
+                sqp_physical=False,
+                alm_topo=False,
+                sqp_topo=True,
+                alm_objective=0.1,
+                sqp_objective=10.0,
+                alm_hard=0.1,
+                sqp_hard=1.0,
+                alm_eff=0.1,
+                sqp_eff=1.0,
+            )
+        )
+        self.assertFalse(
+            choose(
+                False,
+                False,
+                alm_physical=False,
+                sqp_physical=False,
+                alm_topo=True,
+                sqp_topo=False,
+                alm_objective=10.0,
+                sqp_objective=0.1,
+                alm_hard=1.0,
+                sqp_hard=0.1,
+                alm_eff=1.0,
+                sqp_eff=0.1,
+            )
+        )
+        # Same topological status: smaller effective violation, then hard violation.
+        self.assertTrue(
+            choose(
+                False,
+                False,
+                alm_physical=False,
+                sqp_physical=False,
+                alm_hard=0.1,
+                sqp_hard=1.0,
+                alm_eff=0.2,
+                sqp_eff=0.1,
+            )
+        )
+        self.assertFalse(
+            choose(
+                False,
+                False,
+                alm_physical=False,
+                sqp_physical=False,
+                alm_hard=0.1,
+                sqp_hard=1.0,
+                alm_eff=0.1,
+                sqp_eff=0.2,
+            )
+        )
+        self.assertTrue(
+            choose(
+                False,
+                False,
+                alm_physical=False,
+                sqp_physical=False,
+                alm_hard=0.3,
+                sqp_hard=0.1,
+                alm_eff=0.2,
+                sqp_eff=0.2,
+            )
+        )
+        self.assertFalse(
+            choose(
+                False,
+                False,
+                alm_physical=False,
+                sqp_physical=False,
+                alm_hard=0.3,
+                sqp_hard=0.3,
+                alm_eff=0.2,
+                sqp_eff=0.2,
+            )
+        )
 
     def test_tiny_objective_warm_start_does_not_stop_early(self) -> None:
         # Regression for R1-04: |f| ~ 1e-8 with ||grad|| ~ 1e-7 must not declare early convergence.
@@ -414,6 +752,202 @@ class BoxedSQPTests(unittest.TestCase):
         self.assertFalse(res.success)
         self.assertEqual(res.termination_reason, "topology_limited")
         self.assertGreaterEqual(float(res.x[0]), -1e-12)
+
+    def test_sqp_margins_in_convergence_merit_and_incumbent(self) -> None:
+        # Regression for R2-01: SQP must enforce constraint_margins in convergence,
+        # merit, and incumbent selection.
+        def prob_quad(x: np.ndarray) -> ALMPhysics:
+            return ALMPhysics(
+                base_value=float((x[0] - 2.0) ** 2),
+                base_grad=np.array([2.0 * (x[0] - 2.0)]),
+                constraint_values=np.array([x[0] - 1.0]),
+                constraint_grads=(np.array([1.0]),),
+            )
+
+        res = minimize_boxed_sqp(
+            np.array([0.95]),
+            ["g"],
+            prob_quad,
+            SQPSettings(max_outer_steps=15, global_step_box=None),
+            constraint_margins=[0.1],
+        )
+        self.assertTrue(res.success, res.message)
+        self.assertLessEqual(float(res.x[0]), 0.9 + 1e-5)
+
+        # Merit must allow moving from unmargined 0.95 to margined 0.90.
+        def prob_near(x: np.ndarray) -> ALMPhysics:
+            return ALMPhysics(
+                base_value=float((x[0] - 0.94) ** 2),
+                base_grad=np.array([2.0 * (x[0] - 0.94)]),
+                constraint_values=np.array([x[0] - 1.0]),
+                constraint_grads=(np.array([1.0]),),
+            )
+
+        res_near = minimize_boxed_sqp(
+            np.array([0.95]),
+            ["g"],
+            prob_near,
+            SQPSettings(max_outer_steps=15, global_step_box=None),
+            constraint_margins=[0.1],
+        )
+        self.assertTrue(res_near.success, res_near.message)
+        self.assertLessEqual(float(res_near.x[0]), 0.9 + 1e-5)
+
+        # Narrow trust radius requiring multiple partial-feasibility steps.
+        res_narrow = minimize_boxed_sqp(
+            np.array([0.95]),
+            ["g"],
+            prob_near,
+            SQPSettings(
+                max_outer_steps=15,
+                trust_radius_init=0.02,
+                trust_radius_max=0.02,
+                global_step_box=None,
+            ),
+            constraint_margins=[0.1],
+        )
+        self.assertTrue(res_narrow.success, res_narrow.message)
+        self.assertLessEqual(float(res_narrow.x[0]), 0.9 + 1e-5)
+
+    def test_sqp_honors_hard_violation_channel_and_excludes_topo_surrogate(self) -> None:
+        # Regression for R2-02 & R2-03.
+        def hard_viol_channel(x: np.ndarray) -> ALMPhysics:
+            return ALMPhysics(
+                base_value=float(x[0] ** 2),
+                base_grad=np.array([2.0 * x[0]]),
+                constraint_values=np.array([-0.1]),
+                constraint_grads=(np.zeros(1),),
+                extras={
+                    "hard_signed_constraint_values": np.array([-0.1]),
+                    "hard_violation_values": np.array([0.02]),
+                },
+            )
+
+        res_hv = minimize_boxed_sqp(
+            np.array([0.0]),
+            ["g"],
+            hard_viol_channel,
+            SQPSettings(max_outer_steps=2, global_step_box=None),
+        )
+        self.assertFalse(res_hv.success)
+        self.assertGreaterEqual(res_hv.hard_max_violation, 0.02 - 1e-12)
+
+        def topo_surrogate(x: np.ndarray) -> ALMPhysics:
+            return ALMPhysics(
+                base_value=float((x[0] - 1.0) ** 2),
+                base_grad=np.array([2.0 * (x[0] - 1.0)]),
+                constraint_values=np.array([float(x[0])]),
+                constraint_grads=(np.array([1.0]),),
+                extras={"hard_signed_constraint_values": np.array([-1.0])},
+            )
+
+        res_ts = minimize_boxed_sqp(
+            np.array([0.0]),
+            ["topo"],
+            topo_surrogate,
+            SQPSettings(max_outer_steps=10, global_step_box=None),
+            topological_constraint_indices=(0,),
+        )
+        self.assertTrue(res_ts.success, res_ts.message)
+        self.assertAlmostEqual(float(res_ts.x[0]), 1.0, places=4)
+        self.assertEqual(float(res_ts.kkt_witness.multipliers[0]), 0.0)
+
+    def test_sqp_and_hybrid_validation_dimension_clipping_and_unusable_flags(self) -> None:
+        # Regression for R2-05, R2-06, R2-07, R2-09, R2-10.
+        # R2-07: dimension 5001 (up to 10000) succeeds.
+        zeros_5001 = np.zeros(5001, dtype=float)
+        res_big = minimize_boxed_sqp(
+            zeros_5001,
+            [],
+            lambda x: ALMPhysics(
+                base_value=0.0,
+                base_grad=np.zeros_like(x),
+                constraint_values=np.zeros(0),
+                constraint_grads=(),
+            ),
+            SQPSettings(max_outer_steps=2, global_step_box=None),
+        )
+        self.assertTrue(res_big.success, res_big.message)
+
+        # R2-10: fixed coordinate round-trip stays strictly within physical bounds.
+        fixed = 0.9860894628834065
+        res_clip = minimize_boxed_sqp(
+            np.array([fixed]),
+            ["topo"],
+            lambda x: ALMPhysics(
+                base_value=0.0,
+                base_grad=np.zeros(1),
+                constraint_values=np.array([float(x[0] - fixed)]),
+                constraint_grads=(np.array([1.0]),),
+            ),
+            SQPSettings(max_outer_steps=2, global_step_box=None),
+            variable_scales=np.array([1.0 / 9.0]),
+            base_bounds=[(fixed, fixed)],
+            topological_constraint_indices=(0,),
+        )
+        self.assertTrue(res_clip.success, res_clip.message)
+        self.assertTrue(res_clip.topological_ok)
+        self.assertEqual(float(res_clip.x[0]), fixed)
+
+        # R2-06: hybrid enforces topological_check_fn during the ALM phase too.
+        res_hyb_topo = minimize_alm_sqp_hybrid(
+            np.array([0.0]),
+            [],
+            lambda x: ALMPhysics(
+                base_value=float((x[0] - 0.6) ** 2),
+                base_grad=np.array([2.0 * (x[0] - 0.6)]),
+                constraint_values=np.zeros(0),
+                constraint_grads=(),
+            ),
+            max_physics_evals=40,
+            topological_check_fn=lambda x: (bool(x[0] <= 0.5), "wall"),
+        )
+        self.assertTrue(res_hyb_topo.topological_ok)
+        self.assertLessEqual(float(res_hyb_topo.x[0]), 0.5 + 1e-12)
+
+        # R2-05: unusable flag (including np.bool_(False)) prevents SQP acceptance.
+        for bad_val in (False, np.bool_(False)):
+            with self.subTest(bad_val=bad_val):
+                res_flag = minimize_boxed_sqp(
+                    np.array([0.0]),
+                    [],
+                    lambda x, bv=bad_val: ALMPhysics(
+                        base_value=float((x[0] - 0.6) ** 2),
+                        base_grad=np.array([2.0 * (x[0] - 0.6)]),
+                        constraint_values=np.zeros(0),
+                        constraint_grads=(),
+                        extras={"search_step_success": bv} if float(x[0]) > 0.5 else {},
+                    ),
+                    SQPSettings(max_outer_steps=10, global_step_box=None),
+                )
+                self.assertLessEqual(float(res_flag.x[0]), 0.5 + 1e-12)
+
+        # R2-09: entry validation rejects str names, non-str names, 2D grads, bad topo return.
+        with self.assertRaises(ValueError):
+            minimize_boxed_sqp(np.array([0.0]), "g", _quadratic_physics)
+        with self.assertRaises(ValueError):
+            minimize_boxed_sqp(
+                np.array([0.0]),
+                [],
+                lambda x: ALMPhysics(0.0, np.zeros((1, 1)), np.zeros(0), ()),
+            )
+        calls = [0]
+
+        def count_phys(x):
+            calls[0] += 1
+            return _quadratic_physics(x)
+
+        with self.assertRaises(ValueError):
+            minimize_alm_sqp_hybrid(np.array([0.0]), [1], count_phys)
+        self.assertEqual(calls[0], 0)
+        with self.assertRaises(ValueError):
+            minimize_alm_sqp_hybrid(
+                np.array([0.0]),
+                [],
+                lambda x: ALMPhysics(0.0, np.zeros(1), np.zeros(0), ()),
+                max_physics_evals=1,
+                topological_check_fn=lambda x: ("bad", "bad"),
+            )
 
 
 if __name__ == "__main__":
