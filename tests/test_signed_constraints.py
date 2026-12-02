@@ -9,6 +9,9 @@ import numpy as np
 from scipy.special import logsumexp
 
 from simsopt._core import Optimizable
+from simsopt.field import Current, coils_via_symmetries
+from simsopt.geo import create_equally_spaced_curves
+from simsopt.geo.curve import RotatedCurve
 from simsopt.geo.curveobjectives import CurveCurveDistance
 from simsopt.geo.curvexyzfourier import CurveXYZFourier
 from simsopt.geo.surfacerzfourier import SurfaceRZFourier
@@ -1049,6 +1052,218 @@ class SampledGeometryTests(unittest.TestCase):
         self.assertEqual(cached[0], fresh[0])
 
 
+class PairWeightTests(unittest.TestCase):
+    def test_uniform_weights_shift_the_value_and_keep_the_gradient(self):
+        rng = np.random.default_rng(41)
+        left = rng.uniform(-1.0, 1.0, (9, 3))
+        right = rng.uniform(-1.0, 1.0, (7, 3)) + np.array([0.4, 0.0, 0.0])
+        points = [left, right]
+        pairs = [(0, 1)]
+        temperature = 0.05
+        hard, soft, gradients = signed_constraints._dense_pair_distance(
+            points, pairs, temperature
+        )
+        weighted_hard, weighted_soft, weighted_gradients = (
+            signed_constraints.soft_min_pair_distance(
+                points, pairs, temperature, pair_weights=[3.0]
+            )
+        )
+        self.assertEqual(weighted_hard, hard)
+        self.assertAlmostEqual(
+            weighted_soft, soft - temperature * np.log(3.0), places=15
+        )
+        for expected, actual in zip(gradients, weighted_gradients):
+            np.testing.assert_allclose(actual, expected, rtol=1e-14, atol=1e-16)
+
+    def test_nonuniform_weights_match_duplicated_point_sets(self):
+        rng = np.random.default_rng(42)
+        left = rng.uniform(-1.0, 1.0, (8, 3))
+        first = rng.uniform(-1.0, 1.0, (6, 3)) + np.array([0.3, 0.0, 0.0])
+        second = rng.uniform(-1.0, 1.0, (5, 3)) + np.array([0.0, 0.5, 0.0])
+        temperature = 0.05
+        hard, soft, gradients = signed_constraints.soft_min_pair_distance(
+            [left, first, second],
+            [(0, 1), (0, 2)],
+            temperature,
+            pair_weights=[2.0, 1.0],
+        )
+        reference_hard, reference_soft, reference_gradients = (
+            signed_constraints._dense_pair_distance(
+                [left, first, first.copy(), second],
+                [(0, 1), (0, 2), (0, 3)],
+                temperature,
+            )
+        )
+        self.assertEqual(hard, reference_hard)
+        self.assertAlmostEqual(soft, reference_soft, places=14)
+        np.testing.assert_allclose(gradients[0], reference_gradients[0],
+                                   rtol=1e-14, atol=1e-16)
+        np.testing.assert_allclose(
+            gradients[1],
+            reference_gradients[1] + reference_gradients[2],
+            rtol=1e-14,
+            atol=1e-16,
+        )
+        np.testing.assert_allclose(gradients[2], reference_gradients[3],
+                                   rtol=1e-14, atol=1e-16)
+
+    def test_sparse_weighted_row_matches_the_dense_reference(self):
+        rng = np.random.default_rng(43)
+        left = rng.uniform(-1.0, 1.0, (24, 3))
+        right = rng.uniform(-1.0, 1.0, (24, 3)) + np.array([2.0, 0.0, 0.0])
+        points = [left, right]
+        weights = [2.0, 0.5]
+        # Two set pairs (the second with the sets swapped) exercise weighted
+        # sparse accumulation into both sets.
+        set_pairs = [(0, 1), (1, 0)]
+        temperature = 0.005
+        expected = signed_constraints._dense_pair_distance(
+            points, set_pairs, temperature, weights
+        )
+        with mock.patch.object(signed_constraints, "_SPARSE_PAIR_BLOCK", 64):
+            actual = signed_constraints.soft_min_pair_distance(
+                points, set_pairs, temperature, pair_weights=weights
+            )
+        self.assertEqual(actual[0], expected[0])
+        self.assertAlmostEqual(actual[1], expected[1], places=14)
+        for expected_gradient, actual_gradient in zip(expected[2], actual[2]):
+            np.testing.assert_allclose(
+                actual_gradient, expected_gradient, rtol=1e-13, atol=1e-15
+            )
+
+    def test_invalid_pair_weights_are_rejected(self):
+        points = [np.zeros((2, 3)), np.ones((2, 3))]
+        for weights in ([], [1.0, 1.0], [[1.0]], 1.0, [0.0], [-1.0], [np.nan], [np.inf]):
+            with self.subTest(weights=weights):
+                with self.assertRaisesRegex(ValueError, "pair_weights"):
+                    signed_constraints.soft_min_pair_distance(
+                        points, [(0, 1)], 0.01, pair_weights=weights
+                    )
+
+
+def _symmetry_fixture():
+    def base_curve(radius, z, phase):
+        curve = CurveXYZFourier(24, 2)
+        curve.set("xc(0)", radius * np.cos(phase))
+        curve.set("yc(0)", radius * np.sin(phase))
+        curve.set("xc(1)", 0.35 * np.cos(phase))
+        curve.set("yc(1)", 0.35 * np.sin(phase))
+        curve.set("xs(1)", 0.12)
+        curve.set("ys(1)", -0.08)
+        curve.set("zc(0)", z)
+        curve.set("zc(1)", 0.03)
+        return curve
+
+    bases = [base_curve(1.1, 0.0, 0.3), base_curve(0.9, 0.4, 1.0)]
+    images = []
+    for period in range(2):
+        angle = np.pi * period
+        flips = (False, True)
+        for flip in flips:
+            for base in bases:
+                if period == 0 and not flip:
+                    continue
+                images.append(RotatedCurve(base, angle, flip))
+    return bases, bases + images
+
+
+class SymmetryPruningTests(unittest.TestCase):
+    def test_reduced_pairs_match_every_pair_to_machine_precision(self):
+        bases, curves = _symmetry_fixture()
+        self.assertEqual(len(curves), 4 * len(bases))
+        owner = _JointDofs(curves)
+        full = smooth_min_curve_curve_signed_constraint(
+            curves, 0.4, 0.01, owner
+        )
+        reduced = smooth_min_curve_curve_signed_constraint(
+            curves, 0.4, 0.01, owner, num_basecurves=len(bases)
+        )
+        self.assertLessEqual(abs(full[2] - reduced[2]), 1e-14)
+        self.assertLessEqual(abs(full[0] - reduced[0]), 1e-14)
+        np.testing.assert_allclose(reduced[1], full[1], rtol=1e-13, atol=1e-14)
+
+    def test_one_copy_falls_through_to_all_pairs(self):
+        curves = [_circle(1.0, 0.0), _circle(0.9, 0.3)]
+        owner = _JointDofs(curves)
+        full = smooth_min_curve_curve_signed_constraint(
+            curves, 0.4, 0.01, owner
+        )
+        explicit = smooth_min_curve_curve_signed_constraint(
+            curves, 0.4, 0.01, owner, num_basecurves=2
+        )
+        self.assertEqual(explicit[0], full[0])
+        self.assertEqual(explicit[2], full[2])
+        np.testing.assert_array_equal(explicit[1], full[1])
+
+    def test_invalid_num_basecurves_is_rejected(self):
+        _bases, curves = _symmetry_fixture()
+        owner = _JointDofs(curves)
+        for value in (0, 3, -1, len(curves) + 1, True, 2.5, 2.0):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "num_basecurves"):
+                    smooth_min_curve_curve_signed_constraint(
+                        curves, 0.4, 0.01, owner, num_basecurves=value
+                    )
+
+
+class DistanceKernelTelemetryTests(unittest.TestCase):
+    def test_small_uniform_weight_preserves_sparse_soft_min_and_gradient(self):
+        theta = np.linspace(0.0, 2.0 * np.pi, 256, endpoint=False)
+        left = np.stack([np.cos(theta), np.sin(theta), np.zeros_like(theta)], axis=1)
+        right = left + [0.0, 0.0, 4.0]
+        temperature = 0.0001
+        weight = 1e-6
+        expected = signed_constraints._dense_pair_distance(
+            [left, right], [(0, 1)], temperature
+        )
+        signed_constraints.reset_distance_kernel_stats()
+        hard, soft, gradients = signed_constraints.soft_min_pair_distance(
+            [left, right], [(0, 1)], temperature, pair_weights=[weight]
+        )
+        self.assertEqual(signed_constraints.distance_kernel_stats(), {"sparse": 1, "dense": 0})
+        self.assertEqual(hard, expected[0])
+        self.assertGreater(soft, hard)
+        self.assertAlmostEqual(soft, expected[1] - temperature * np.log(weight), places=14)
+        np.testing.assert_allclose(gradients, expected[2], rtol=0.0, atol=1e-14)
+
+    def test_the_sparse_tree_fires_on_the_qa_stage_two_geometry(self):
+        qa_input = Path(signed_constraints.__file__).parent / "data" / "input.LandremanPaul2021_QA"
+        surface = SurfaceRZFourier.from_vmec_input(
+            qa_input, range="half period", nphi=32, ntheta=32
+        )
+        bases = create_equally_spaced_curves(
+            4, surface.nfp, stellsym=True, R0=1.0, R1=0.5, order=5
+        )
+        currents = [Current(1e5) for _ in bases]
+        curves = [
+            coil.curve for coil in coils_via_symmetries(bases, currents, surface.nfp, True)
+        ]
+        owner = _JointDofs(curves)
+        signed_constraints.reset_distance_kernel_stats()
+        reduced = smooth_min_curve_curve_signed_constraint(
+            curves, 0.1, 0.005, owner, num_basecurves=len(bases)
+        )
+        smooth_min_curve_surface_signed_constraint(curves, surface, 0.3, 0.005, owner)
+        self.assertEqual(signed_constraints.distance_kernel_stats(), {"sparse": 2, "dense": 0})
+        full = smooth_min_curve_curve_signed_constraint(curves, 0.1, 0.005, owner)
+        self.assertAlmostEqual(reduced[0], full[0], delta=1e-14)
+        self.assertAlmostEqual(reduced[2], full[2], delta=1e-14)
+        np.testing.assert_allclose(reduced[1], full[1], rtol=0.0, atol=1e-14)
+
+    def test_the_dense_reference_fires_on_coincident_curves(self):
+        theta = np.linspace(0.0, 2.0 * np.pi, 256, endpoint=False)
+        circle = np.stack(
+            [np.cos(theta), np.sin(theta), np.zeros_like(theta)], axis=1
+        )
+        signed_constraints.reset_distance_kernel_stats()
+        signed_constraints.soft_min_pair_distance(
+            [circle, circle.copy()], [(0, 1)], 0.005
+        )
+        stats = signed_constraints.distance_kernel_stats()
+        self.assertEqual(stats["sparse"], 0)
+        self.assertGreater(stats["dense"], 0, stats)
+
+
 class SignedConstraintsImportBoundaryTests(unittest.TestCase):
     def test_the_rows_import_nothing_from_the_solver(self):
         # The geometry rows depend on geometry and numerical primitives.
@@ -1061,7 +1276,10 @@ class SignedConstraintsImportBoundaryTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 self.assertEqual(node.level, 0, "signed_constraints imports a solver module")
                 modules.add(node.module)
-        self.assertEqual(modules, {"numpy", "scipy.spatial", "simsopt._core.derivative"})
+        self.assertEqual(
+            modules,
+            {"numbers", "threading", "typing", "numpy", "scipy.spatial", "simsopt._core.derivative"},
+        )
 
 
 if __name__ == "__main__":

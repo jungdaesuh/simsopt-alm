@@ -1,0 +1,1269 @@
+"""Opt-in pure-JAX Stage-2 evaluator: coil physics, signed geometry rows, batching.
+
+This module is not imported by :mod:`simsopt_alm` itself. It depends only on
+NumPy, JAX and the multiplier-free :class:`~simsopt_alm.ALMPhysics` container,
+so it runs in a CUDA-JAX environment where the SIMSOPT C++ extension is absent.
+:func:`stage2_spec_from_simsopt` extracts the static problem from live SIMSOPT
+objects by duck typing (``.gamma()``, ``.x``, ``.quadpoints``, ``.normal()``,
+``.unitnormal()``, ``.nfp``, ``.stellsym``, ``.current``) without importing
+``simsopt``.
+
+Conventions match SIMSOPT's ``CurveXYZFourier``, ``coils_via_symmetries``,
+``BiotSavart``, ``SquaredFlux``, ``CurveLength`` and ``MeanSquaredCurvature``:
+
+* ``quadpoints`` are in ``[0, 1)`` and ``phi = 2 pi quadpoints``;
+* per-axis coefficients are ``[c0, s1, c1, ..., s_order, c_order]``;
+* ``gamma'`` and ``gamma''`` include the ``2 pi m`` factors;
+* symmetry images are ``R_z(2 pi k / nfp)`` applied to ``(x, -y, -z)`` for the
+  stellarator-symmetric copy, whose current is negated (the curve parameter is
+  not reversed);
+* ``B = 1e-7 / n_quad * sum_c I_c sum_q gamma'_q x (r - gamma_q) / |...|^3``;
+* lengths are ``mean(|gamma'|)`` and mean squared curvature is
+  ``mean(kappa^2 |gamma'|) / mean(|gamma'|)``.
+
+Smooth signed constraints mirror :mod:`simsopt_alm.signed_constraints`:
+log-sum-exp surrogates over every sampled curvature, coil-coil pair (with the
+exact symmetry-orbit weights) and coil-surface pair. The data domain is
+``n_base in [1, 64]``, ``order in [1, 32]``, ``n_quad in [8, 1024]``, a surface
+grid up to ``256 x 256``, finite coefficients/currents, and constraint
+temperatures in ``[1e-12, 1]``; anything else raises ``ValueError``.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Dict, Optional, Tuple
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from ._src.problem.physics import ALMPhysics
+
+jax.config.update("jax_enable_x64", True)
+
+__all__ = [
+    "Stage2JAXEvaluator",
+    "Stage2JAXSpec",
+    "stage2_spec_from_simsopt",
+]
+
+_TWO_PI = 2.0 * math.pi
+_TEMPERATURE_RANGE = (1.0e-100, 1.0e100)
+_BFIELD_FACTOR = 1.0e-7
+_MAX_SURFACE_SIDE = 256
+_FLUX_DEFINITIONS = {
+    "quadratic_flux": "quadratic_flux",
+    "quadratic flux": "quadratic_flux",
+    "normalized": "normalized",
+    "local": "local",
+}
+
+
+def _require_finite(name: str, value) -> np.ndarray:
+    array = np.asarray(value, dtype=float)
+    if not np.all(np.isfinite(array)):
+        raise ValueError(f"{name} must be finite")
+    return array
+
+
+def _require_temperature(name: str, value) -> float:
+    temperature = float(value)
+    lower, upper = _TEMPERATURE_RANGE
+    if not lower <= temperature <= upper:
+        raise ValueError(
+            f"{name} must lie in [{lower:g}, {upper:g}]; got {value!r}"
+        )
+    return temperature
+
+
+def _require_count(name: str, value, lower: int, upper: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer; got {value!r}")
+    count = int(value)
+    if not lower <= count <= upper:
+        raise ValueError(f"{name} must lie in [{lower}, {upper}]; got {value!r}")
+    return count
+
+
+def _require_threshold(name: str, value) -> Optional[float]:
+    if value is None:
+        return None
+    threshold = float(value)
+    if not np.isfinite(threshold):
+        raise ValueError(f"{name} must be finite or None; got {value!r}")
+    return threshold
+
+
+@dataclass(frozen=True)
+class Stage2JAXSpec:
+    """Static, NumPy-valued description of a Stage-2 problem.
+
+    ``fixed_currents`` holds the base currents in order; the entries selected
+    by ``free_current_mask`` are the initial values of the current dofs that
+    follow the base-curve dofs in ``x``. ``surface_gamma`` has shape
+    ``(n_phi, n_theta, 3)`` and ``surface_unitnormal`` / ``surface_normal_norm``
+    the matching unit normals and ``|normal|`` weights.
+    """
+
+    n_basecurves: int
+    order: int
+    n_quad: int
+    nfp: int
+    stellsym: bool
+    quadpoints: np.ndarray
+    surface_gamma: np.ndarray
+    surface_unitnormal: np.ndarray
+    surface_normal_norm: np.ndarray
+    free_current_mask: np.ndarray
+    fixed_currents: np.ndarray
+    length_weight: float
+    flux_definition: str
+    curvature_threshold: Optional[float]
+    curvature_temperature: float
+    msc_threshold: Optional[float]
+    cc_threshold: Optional[float]
+    cc_temperature: float
+    cs_threshold: Optional[float]
+    cs_temperature: float
+    total_length_threshold: Optional[float] = None
+    use_symmetry_cc: bool = True
+    current_scales: Optional[np.ndarray] = None
+
+    def __post_init__(self):
+        base_count = _require_count("n_basecurves", self.n_basecurves, 1, 64)
+        order = _require_count("order", self.order, 1, 32)
+        n_quad = _require_count("n_quad", self.n_quad, 8, 4096)
+        nfp = _require_count("nfp", self.nfp, 1, 64)
+        if not isinstance(self.stellsym, (bool, np.bool_)):
+            raise ValueError(f"stellsym must be a bool; got {self.stellsym!r}")
+        if not isinstance(self.use_symmetry_cc, (bool, np.bool_)):
+            raise ValueError(
+                f"use_symmetry_cc must be a bool; got {self.use_symmetry_cc!r}"
+            )
+        quadpoints = _require_finite("quadpoints", self.quadpoints).reshape(-1)
+        if quadpoints.shape != (n_quad,):
+            raise ValueError(
+                f"quadpoints must have shape ({n_quad},); got {quadpoints.shape}"
+            )
+        if np.any(quadpoints < 0.0) or np.any(quadpoints >= 1.0):
+            raise ValueError("quadpoints must lie in [0, 1)")
+        surface_gamma = _require_finite("surface_gamma", self.surface_gamma)
+        if surface_gamma.ndim != 3 or surface_gamma.shape[2] != 3:
+            raise ValueError("surface_gamma must have shape (n_phi, n_theta, 3)")
+        n_phi, n_theta = surface_gamma.shape[:2]
+        if not 1 <= n_phi <= _MAX_SURFACE_SIDE or not 1 <= n_theta <= _MAX_SURFACE_SIDE:
+            raise ValueError(
+                "surface grid sides must lie in [1, 256]; got "
+                f"({n_phi}, {n_theta})"
+            )
+        unitnormal = _require_finite("surface_unitnormal", self.surface_unitnormal)
+        normal_norm = _require_finite("surface_normal_norm", self.surface_normal_norm)
+        if unitnormal.shape != surface_gamma.shape:
+            raise ValueError("surface_unitnormal must match surface_gamma's shape")
+        if normal_norm.shape != (n_phi, n_theta):
+            raise ValueError(
+                "surface_normal_norm must have shape (n_phi, n_theta)"
+            )
+        if np.any(normal_norm <= 0.0):
+            raise ValueError("surface_normal_norm must be positive")
+        mask = np.asarray(self.free_current_mask)
+        if mask.shape != (base_count,):
+            raise ValueError(
+                f"free_current_mask must have shape ({base_count},); got {mask.shape}"
+            )
+        if mask.dtype != np.bool_:
+            if not np.all((mask == 0) | (mask == 1)):
+                raise ValueError("free_current_mask must be boolean")
+            mask = mask.astype(bool)
+        currents = _require_finite("fixed_currents", self.fixed_currents).reshape(-1)
+        if currents.shape != (base_count,):
+            raise ValueError(
+                f"fixed_currents must have shape ({base_count},); got {currents.shape}"
+            )
+        length_weight = float(self.length_weight)
+        if not (np.isfinite(length_weight) and length_weight >= 0.0):
+            raise ValueError(
+                f"length_weight must be finite and nonnegative; got {self.length_weight!r}"
+            )
+        definition = _FLUX_DEFINITIONS.get(str(self.flux_definition))
+        if definition is None:
+            raise ValueError(
+                "flux_definition must be 'quadratic_flux', 'normalized' or "
+                f"'local'; got {self.flux_definition!r}"
+            )
+        def _ro_copy(arr, dtype=float):
+            out = np.array(arr, dtype=dtype, copy=True)
+            out.setflags(write=False)
+            return out
+
+        object.__setattr__(self, "n_basecurves", base_count)
+        object.__setattr__(self, "order", order)
+        object.__setattr__(self, "n_quad", n_quad)
+        object.__setattr__(self, "nfp", nfp)
+        object.__setattr__(self, "stellsym", bool(self.stellsym))
+        object.__setattr__(self, "use_symmetry_cc", bool(self.use_symmetry_cc))
+        object.__setattr__(self, "quadpoints", _ro_copy(quadpoints))
+        object.__setattr__(self, "surface_gamma", _ro_copy(surface_gamma))
+        object.__setattr__(self, "surface_unitnormal", _ro_copy(unitnormal))
+        object.__setattr__(self, "surface_normal_norm", _ro_copy(normal_norm))
+        object.__setattr__(self, "free_current_mask", _ro_copy(mask, dtype=bool))
+        object.__setattr__(self, "fixed_currents", _ro_copy(currents))
+        if self.current_scales is None:
+            scales_arr = np.ones((base_count,), dtype=float)
+        else:
+            scales_arr = _require_finite("current_scales", self.current_scales).reshape(-1)
+            if scales_arr.shape != (base_count,):
+                raise ValueError(
+                    f"current_scales must have shape ({base_count},); got {scales_arr.shape}"
+                )
+        object.__setattr__(self, "current_scales", _ro_copy(scales_arr))
+        object.__setattr__(self, "length_weight", length_weight)
+        object.__setattr__(self, "flux_definition", definition)
+        object.__setattr__(
+            self,
+            "curvature_threshold",
+            _require_threshold("curvature_threshold", self.curvature_threshold),
+        )
+        object.__setattr__(
+            self,
+            "curvature_temperature",
+            _require_temperature(
+                "curvature_temperature", self.curvature_temperature
+            ),
+        )
+        object.__setattr__(
+            self,
+            "msc_threshold",
+            _require_threshold("msc_threshold", self.msc_threshold),
+        )
+        object.__setattr__(
+            self,
+            "cc_threshold",
+            _require_threshold("cc_threshold", self.cc_threshold),
+        )
+        object.__setattr__(
+            self,
+            "cc_temperature",
+            _require_temperature("cc_temperature", self.cc_temperature),
+        )
+        object.__setattr__(
+            self,
+            "cs_threshold",
+            _require_threshold("cs_threshold", self.cs_threshold),
+        )
+        object.__setattr__(
+            self,
+            "cs_temperature",
+            _require_temperature("cs_temperature", self.cs_temperature),
+        )
+        object.__setattr__(
+            self,
+            "total_length_threshold",
+            _require_threshold(
+                "total_length_threshold", self.total_length_threshold
+            ),
+        )
+
+    @property
+    def n_dof(self) -> int:
+        """Length of the flat optimization vector ``x``."""
+        return (
+            self.n_basecurves * 3 * (2 * self.order + 1)
+            + int(np.count_nonzero(self.free_current_mask))
+        )
+
+    @property
+    def n_constraints(self) -> int:
+        """Number of signed constraint rows the evaluator returns."""
+        return (
+            (1 if self.cc_threshold is not None else 0)
+            + (1 if self.cs_threshold is not None else 0)
+            + (self.n_basecurves if self.curvature_threshold is not None else 0)
+            + (self.n_basecurves if self.msc_threshold is not None else 0)
+            + (1 if self.total_length_threshold is not None else 0)
+        )
+
+    def constraint_names(self) -> Tuple[str, ...]:
+        """Row names, in evaluator order."""
+        names = []
+        if self.cc_threshold is not None:
+            names.append("coil_coil_distance")
+        if self.cs_threshold is not None:
+            names.append("coil_surface_distance")
+        if self.curvature_threshold is not None:
+            names.extend(
+                "max_curvature_{}".format(index)
+                for index in range(self.n_basecurves)
+            )
+        if self.msc_threshold is not None:
+            names.extend(
+                "mean_squared_curvature_{}".format(index)
+                for index in range(self.n_basecurves)
+            )
+        if self.total_length_threshold is not None:
+            names.append("total_length")
+        return tuple(names)
+
+
+def _curve_order(curve, dof_size: int) -> int:
+    order = getattr(curve, "order", None)
+    if order is not None:
+        return int(order)
+    if dof_size % 3:
+        raise ValueError(
+            f"curve dof count {dof_size} is not divisible by three"
+        )
+    return (dof_size // 3 - 1) // 2
+
+
+def _current_value(current) -> float:
+    value = getattr(current, "current", None)
+    if value is None:
+        getter = getattr(current, "get_value", None)
+        if getter is None:
+            raise ValueError("current must expose .current or .get_value()")
+        value = getter()
+    return float(value)
+
+
+def _current_is_free(current) -> bool:
+    x = getattr(current, "x", None)
+    if x is None:
+        return True
+    return int(np.size(np.asarray(x))) > 0
+
+
+def _unwrap_scaled_current(current):
+    """Walk nested ``ScaledCurrent`` wrappers, returning ``(root, total_scale)``."""
+    total_scale = 1.0
+    node = current
+    seen = set()
+    while id(node) not in seen:
+        seen.add(id(node))
+        inner = getattr(node, "current_to_scale", None)
+        scale_attr = getattr(node, "scale", None)
+        if inner is not None and scale_attr is not None:
+            scale_f = float(scale_attr)
+            if not np.isfinite(scale_f):
+                raise ValueError(f"current scale must be finite; got {scale_attr!r}")
+            total_scale *= scale_f
+            node = inner
+        else:
+            break
+    return node, total_scale
+
+
+def _current_dof_and_scale(current) -> Tuple[float, float, object]:
+    """Return ``(native_dof_or_value, scale, root_current)`` so
+    ``native * scale == physical_current`` (including nested ``ScaledCurrent``
+    wrappers and zero scales)."""
+    root, total_scale = _unwrap_scaled_current(current)
+    physical = _current_value(current)
+    if root is not current:
+        x = getattr(root, "x", None)
+        if x is not None and np.size(np.asarray(x)) == 1:
+            return float(np.asarray(x, dtype=float).reshape(-1)[0]), total_scale, root
+        root_val = _current_value(root)
+        return root_val, total_scale, root
+    scale_attr = getattr(current, "scale", None)
+    if scale_attr is not None:
+        scale_f = float(scale_attr)
+        if not np.isfinite(scale_f):
+            raise ValueError(f"current scale must be finite; got {scale_attr!r}")
+        x = getattr(current, "x", None)
+        if x is not None and np.size(np.asarray(x)) == 1:
+            return float(np.asarray(x, dtype=float).reshape(-1)[0]), scale_f, root
+        return (0.0 if scale_f == 0.0 else physical / scale_f), scale_f, root
+    x = getattr(current, "x", None)
+    if x is not None and np.size(np.asarray(x)) == 1:
+        x_val = float(np.asarray(x, dtype=float).reshape(-1)[0])
+        if x_val != 0.0 and not np.isclose(x_val, physical, rtol=1e-12, atol=1e-15):
+            return x_val, physical / x_val, root
+    return physical, 1.0, root
+
+
+def stage2_spec_from_simsopt(
+    base_curves,
+    currents,
+    surface,
+    *,
+    length_weight=0.0,
+    flux_definition="quadratic_flux",
+    curvature_threshold=None,
+    curvature_temperature=1.0e-2,
+    msc_threshold=None,
+    cc_threshold=None,
+    cc_temperature=1.0e-2,
+    cs_threshold=None,
+    cs_temperature=1.0e-2,
+    total_length_threshold=None,
+    use_symmetry_cc=True,
+    coils=None,
+) -> Tuple[Stage2JAXSpec, np.ndarray, Tuple[str, ...]]:
+    """Extract a :class:`Stage2JAXSpec`, its ``x0`` and constraint names from
+    live SIMSOPT objects, without importing ``simsopt``.
+
+    ``x0`` concatenates the base curves' dofs and the free base currents'
+    values. If ``coils`` is supplied its length must equal
+    ``len(base_curves) * nfp * (1 + int(stellsym))``, the image count
+    ``coils_via_symmetries`` produces.
+    """
+    base_curves = list(base_curves)
+    currents = list(currents)
+    if not base_curves:
+        raise ValueError("base_curves must contain at least one curve")
+    if len(currents) != len(base_curves):
+        raise ValueError(
+            "currents must have one entry per base curve: got "
+            f"{len(currents)} currents for {len(base_curves)} curves"
+        )
+    n_basecurves = len(base_curves)
+    dof_sizes = {int(np.size(np.asarray(curve.x))) for curve in base_curves}
+    if len(dof_sizes) != 1:
+        raise ValueError("every base curve must have the same number of dofs")
+    dof_size = dof_sizes.pop()
+    order = _curve_order(base_curves[0], dof_size)
+    if dof_size != 3 * (2 * order + 1):
+        raise ValueError(
+            f"curve dof count {dof_size} does not match order {order}"
+        )
+    quadpoints = None
+    for curve in base_curves:
+        points = getattr(curve, "quadpoints", None)
+        if points is None:
+            points = np.linspace(0.0, 1.0, int(np.asarray(curve.gamma()).shape[0]), endpoint=False)
+        points = _require_finite("curve quadpoints", points).reshape(-1)
+        if quadpoints is None:
+            quadpoints = points
+        elif points.shape != quadpoints.shape or not np.allclose(
+            points, quadpoints, rtol=0.0, atol=0.0
+        ):
+            raise ValueError("every base curve must share the same quadpoints")
+    n_quad = int(quadpoints.size)
+    nfp = int(getattr(surface, "nfp"))
+    stellsym = bool(getattr(surface, "stellsym"))
+    if coils is not None:
+        expected = n_basecurves * nfp * (1 + int(stellsym))
+        if len(coils) != expected:
+            raise ValueError(
+                f"coils has {len(coils)} entries; the symmetry expansion of "
+                f"{n_basecurves} base curves gives {expected}"
+            )
+    surface_gamma = _require_finite("surface_gamma", surface.gamma())
+    if surface_gamma.ndim != 3 or surface_gamma.shape[2] != 3:
+        raise ValueError("surface.gamma() must have shape (n_phi, n_theta, 3)")
+    normal = _require_finite("surface normal", surface.normal())
+    normal_norm = np.linalg.norm(normal, axis=2)
+    if np.any(normal_norm <= 0.0):
+        raise ValueError("surface normal must be nonzero")
+    unitnormal_getter = getattr(surface, "unitnormal", None)
+    if unitnormal_getter is not None:
+        unitnormal = _require_finite(
+            "surface unitnormal", unitnormal_getter()
+        )
+    else:
+        unitnormal = normal / normal_norm[:, :, None]
+    curve_dofs = [
+        _require_finite("curve dofs", curve.x).reshape(-1) for curve in base_curves
+    ]
+    current_triples = [_current_dof_and_scale(current) for current in currents]
+    current_dofs = np.array([item[0] for item in current_triples], dtype=float)
+    current_scales = np.array([item[1] for item in current_triples], dtype=float)
+    if not (np.all(np.isfinite(current_dofs)) and np.all(np.isfinite(current_scales))):
+        raise ValueError("currents must be finite")
+    free_current_mask = np.array(
+        [_current_is_free(current) for current in currents], dtype=bool
+    )
+    seen_free_roots = set()
+    for index, (is_free, item) in enumerate(zip(free_current_mask, current_triples)):
+        if is_free:
+            root_obj = item[2]
+            storage_key = id(getattr(root_obj, "dofs", root_obj))
+            if storage_key in seen_free_roots:
+                raise ValueError(
+                    f"currents[{index}] shares an underlying free Current with "
+                    "another base coil; Stage2JAXSpec requires independent base currents"
+                )
+            seen_free_roots.add(storage_key)
+    x0 = np.concatenate(
+        curve_dofs + [current_dofs[free_current_mask]]
+    )
+    spec = Stage2JAXSpec(
+        n_basecurves=n_basecurves,
+        order=order,
+        n_quad=n_quad,
+        nfp=nfp,
+        stellsym=stellsym,
+        quadpoints=quadpoints,
+        surface_gamma=surface_gamma,
+        surface_unitnormal=unitnormal,
+        surface_normal_norm=normal_norm,
+        free_current_mask=free_current_mask,
+        fixed_currents=current_dofs,
+        current_scales=current_scales,
+        length_weight=length_weight,
+        flux_definition=flux_definition,
+        curvature_threshold=curvature_threshold,
+        curvature_temperature=curvature_temperature,
+        msc_threshold=msc_threshold,
+        cc_threshold=cc_threshold,
+        cc_temperature=cc_temperature,
+        cs_threshold=cs_threshold,
+        cs_temperature=cs_temperature,
+        total_length_threshold=total_length_threshold,
+        use_symmetry_cc=use_symmetry_cc,
+    )
+    return spec, x0, spec.constraint_names()
+
+
+def _smooth_distance(distance, temperature):
+    """``s = d (d / r) / (1 + T / r)`` with ``r = hypot(d, T)``."""
+    root = jnp.hypot(distance, temperature)
+    return distance * ((distance / root) / (1.0 + temperature / root))
+
+
+def _pair_distances(left, right):
+    """Return sampled distances with a zero derivative at coincident points."""
+    difference = left[:, None, :] - right[None, :, :]
+    squared = jnp.sum(difference * difference, axis=-1)
+    positive = squared > 0.0
+    return jnp.where(positive, jnp.sqrt(jnp.where(positive, squared, 1.0)), 0.0)
+
+
+def _weighted_soft_min(distance_blocks, weights, temperature):
+    """Streaming weighted log-sum-exp and hard minimum over distance blocks."""
+    first = distance_blocks[0]
+    smooth = _smooth_distance(first, temperature)
+    shift = jnp.min(smooth)
+    total = weights[0] * jnp.sum(jnp.exp((shift - smooth) / temperature))
+    hard = jnp.min(first)
+    for block, weight in zip(distance_blocks[1:], weights[1:]):
+        smooth = _smooth_distance(block, temperature)
+        block_min = jnp.min(smooth)
+        new_shift = jnp.minimum(shift, block_min)
+        total = total * jnp.exp((new_shift - shift) / temperature)
+        total = total + weight * jnp.sum(
+            jnp.exp((new_shift - smooth) / temperature)
+        )
+        shift = new_shift
+        hard = jnp.minimum(hard, jnp.min(block))
+    soft = shift - temperature * jnp.log(total)
+    return hard, soft
+
+
+class Stage2JAXEvaluator:
+    """A JIT-compiled Stage-2 evaluator returning :class:`ALMPhysics`.
+
+    ``__call__(x)`` synchronously evaluates the objective, every signed
+    constraint and their Jacobians, with the hybrid quartet in ``extras``.
+    ``evaluate_batch(xs)`` maps the same computation over a batch with
+    ``jax.vmap``. ``solve_batch_adaptive_alm`` runs a fully on-device batched
+    PHR solver: no host-device synchronization occurs inside its loops.
+    """
+
+    def __init__(self, spec: Stage2JAXSpec):
+        if not isinstance(spec, Stage2JAXSpec):
+            raise ValueError("spec must be a Stage2JAXSpec")
+        self.spec = spec
+        self._quadpoints = jnp.asarray(spec.quadpoints)
+        self._surface_gamma = jnp.asarray(spec.surface_gamma)
+        self._surface_points = self._surface_gamma.reshape((-1, 3))
+        self._surface_unitnormal = jnp.asarray(
+            spec.surface_unitnormal
+        ).reshape((-1, 3))
+        self._surface_normal_norm = jnp.asarray(
+            spec.surface_normal_norm
+        ).reshape(-1)
+        self._surface_count = int(self._surface_points.shape[0])
+        self._base_currents = jnp.asarray(spec.fixed_currents)
+        self._current_scales = jnp.asarray(spec.current_scales)
+        self._free_current_mask = jnp.asarray(spec.free_current_mask)
+        self._pair_indices = (
+            self._build_pair_indices()
+            if spec.cc_threshold is not None
+            else ((), ())
+        )
+        self.jit_compile_count = 0
+        self.batch_eval_count = 0
+        self._full_physics_jit = jax.jit(self._full_physics)
+        self._batch_jit = jax.jit(jax.vmap(self._full_physics))
+        self._batch_step_jit = None
+
+    # ------------------------------------------------------------------ geometry
+    def _base_geometry(self, x):
+        spec = self.spec
+        base_count = spec.n_basecurves
+        order = spec.order
+        dof = 3 * (2 * order + 1)
+        coefficients = x[: base_count * dof].reshape(
+            base_count, 3, 2 * order + 1
+        )
+        n_quad = spec.n_quad
+        gamma = jnp.broadcast_to(
+            coefficients[:, :, 0][:, None, :], (base_count, n_quad, 3)
+        )
+        gammadash = jnp.zeros_like(gamma)
+        gammadashdash = jnp.zeros_like(gamma)
+        for mode in range(1, order + 1):
+            angle = (_TWO_PI * mode) * self._quadpoints
+            sine = jnp.sin(angle)[None, :, None]
+            cosine = jnp.cos(angle)[None, :, None]
+            sin_coefficients = coefficients[:, :, 2 * mode - 1][:, None, :]
+            cos_coefficients = coefficients[:, :, 2 * mode][:, None, :]
+            gamma = gamma + sin_coefficients * sine + cos_coefficients * cosine
+            frequency = _TWO_PI * mode
+            gammadash = gammadash + frequency * (
+                sin_coefficients * cosine - cos_coefficients * sine
+            )
+            gammadashdash = gammadashdash - frequency * frequency * (
+                sin_coefficients * sine + cos_coefficients * cosine
+            )
+        tail = x[base_count * dof :]
+        raw_currents = self._base_currents.at[
+            self._free_current_mask
+        ].set(tail)
+        currents = raw_currents * self._current_scales
+        return gamma, gammadash, gammadashdash, currents
+
+    def _symmetry_matrices(self):
+        spec = self.spec
+        flip_matrix = np.diag([1.0, -1.0, -1.0])
+        matrices = []
+        signs = []
+        for period in range(spec.nfp):
+            angle = _TWO_PI * period / spec.nfp
+            rotation = np.array(
+                [
+                    [math.cos(angle), -math.sin(angle), 0.0],
+                    [math.sin(angle), math.cos(angle), 0.0],
+                    [0.0, 0.0, 1.0],
+                ]
+            )
+            for flip in ((False, True) if spec.stellsym else (False,)):
+                matrix = rotation.T
+                if flip:
+                    matrix = matrix @ flip_matrix
+                matrices.append(jnp.asarray(matrix))
+                signs.append(-1.0 if flip else 1.0)
+        return matrices, signs
+
+    def _expand_symmetries(self, gamma, gammadash, currents):
+        spec = self.spec
+        matrices, signs = self._symmetry_matrices()
+        gammas = []
+        dashes = []
+        expanded_currents = []
+        index = 0
+        for period in range(spec.nfp):
+            flips = (False, True) if spec.stellsym else (False,)
+            for flip in flips:
+                matrix = matrices[index]
+                sign = signs[index]
+                for base in range(spec.n_basecurves):
+                    if period == 0 and not flip:
+                        gammas.append(gamma[base])
+                        dashes.append(gammadash[base])
+                    else:
+                        gammas.append(gamma[base] @ matrix)
+                        dashes.append(gammadash[base] @ matrix)
+                    expanded_currents.append(sign * currents[base])
+                index += 1
+        return (
+            jnp.stack(gammas),
+            jnp.stack(dashes),
+            jnp.stack(expanded_currents),
+        )
+
+    def _build_pair_indices(self):
+        spec = self.spec
+        curve_count = spec.n_basecurves * spec.nfp * (1 + int(spec.stellsym))
+        if spec.use_symmetry_cc and spec.nfp * (1 + int(spec.stellsym)) > 1:
+            base = spec.n_basecurves
+            copies = curve_count // base
+            pairs = [
+                (first, second)
+                for first in range(base)
+                for second in range(first)
+            ]
+            weights = [float(copies)] * len(pairs)
+            image_pairs = [
+                (generator, image)
+                for generator in range(base)
+                for image in range(base, curve_count)
+            ]
+            pairs.extend(image_pairs)
+            weights.extend([0.5 * float(copies)] * len(image_pairs))
+            return tuple(pairs), tuple(weights)
+        return (
+            tuple(
+                (first, second)
+                for first in range(curve_count)
+                for second in range(first)
+            ),
+            tuple(1.0 for _ in range(curve_count * (curve_count - 1) // 2)),
+        )
+
+    # ------------------------------------------------------------------- physics
+    def _biot_savart(self, gammas, dashes, currents):
+        spec = self.spec
+        n_quad = spec.n_quad
+        points = self._surface_points
+        point_count = self._surface_count
+        coil_count = int(gammas.shape[0])
+        if coil_count * n_quad * point_count <= 2_000_000:
+            difference = points[None, None, :, :] - gammas[:, :, None, :]
+            squared = jnp.sum(difference * difference, axis=-1)
+            inverse_cube = squared ** (-1.5)
+            cross = jnp.cross(dashes[:, :, None, :], difference)
+            contributions = (
+                (_BFIELD_FACTOR / n_quad)
+                * currents[:, None, None, None]
+                * (cross * inverse_cube[..., None])
+            )
+            return jnp.sum(contributions, axis=(0, 1))
+        def _coil_accum(acc, coil_data):
+            gamma_c, dash_c, current_c = coil_data
+            difference = points[None, :, :] - gamma_c[:, None, :]
+            squared = jnp.sum(difference * difference, axis=-1)
+            inverse_cube = squared ** (-1.5)
+            cross = jnp.cross(dash_c[:, None, :], difference)
+            contribution = jnp.sum(cross * inverse_cube[..., None], axis=0)
+            return acc + (_BFIELD_FACTOR / n_quad) * current_c * contribution, None
+
+        total, _ = jax.lax.scan(
+            _coil_accum,
+            jnp.zeros_like(points),
+            (gammas, dashes, currents),
+        )
+        return total
+
+    def _flux(self, b_field):
+        spec = self.spec
+        b_normal = jnp.sum(b_field * self._surface_unitnormal, axis=-1)
+        normal_norm = self._surface_normal_norm
+        point_count = normal_norm.size
+        if spec.flux_definition == "normalized":
+            numerator = jnp.sum(b_normal * b_normal * normal_norm)
+            denominator = jnp.sum(
+                jnp.sum(b_field * b_field, axis=-1) * normal_norm
+            )
+            return 0.5 * numerator / denominator
+        if spec.flux_definition == "local":
+            b_squared = jnp.sum(b_field * b_field, axis=-1)
+            return 0.5 * jnp.sum(
+                (b_normal * b_normal / b_squared) * normal_norm
+            ) / point_count
+        return 0.5 * jnp.sum(b_normal * b_normal * normal_norm) / point_count
+
+    def _base_terms(self, x):
+        gamma, gammadash, gammadashdash, currents = self._base_geometry(x)
+        gammas, dashes, expanded_currents = self._expand_symmetries(
+            gamma, gammadash, currents
+        )
+        b_field = self._biot_savart(gammas, dashes, expanded_currents)
+        lengths = jnp.mean(
+            jnp.linalg.norm(gammadash, axis=-1), axis=-1
+        )
+        cross = jnp.cross(gammadash, gammadashdash)
+        speed_sq = jnp.sum(gammadash * gammadash, axis=-1)
+        arc_length = jnp.sqrt(speed_sq)
+        # Scale cross by speed_sq before squaring so large-radius curves never
+        # overflow speed_sq**3 while keeping inflection derivatives finite.
+        cross_over_speed_sq = cross / speed_sq[..., None]
+        cross_ratio_sq = jnp.sum(
+            cross_over_speed_sq * cross_over_speed_sq, axis=-1
+        )
+        curvature_sq = cross_ratio_sq / speed_sq
+        curvature = jnp.sqrt(jnp.maximum(cross_ratio_sq, 0.0)) / arc_length
+        mean_squared_curvature = jnp.mean(
+            curvature_sq * arc_length, axis=-1
+        ) / jnp.mean(arc_length, axis=-1)
+        return (
+            gamma,
+            gammadash,
+            gammadashdash,
+            currents,
+            gammas,
+            dashes,
+            lengths,
+            curvature,
+            mean_squared_curvature,
+            b_field,
+        )
+
+    def _base_objective(self, x):
+        spec = self.spec
+        (
+            _gamma,
+            _gammadash,
+            _gammadashdash,
+            _currents,
+            _gammas,
+            _dashes,
+            lengths,
+            _curvature,
+            _msc,
+            b_field,
+        ) = self._base_terms(x)
+        return self._flux(b_field) + spec.length_weight * jnp.sum(lengths)
+
+    def _coil_pair_distances(self, gammas, pair_indices):
+        return [_pair_distances(gammas[first], gammas[second])
+                for first, second in pair_indices]
+
+    def _coil_surface_distances(self, gammas):
+        return [_pair_distances(gamma, self._surface_points) for gamma in gammas]
+
+    def _constraint_bundle(self, x):
+        spec = self.spec
+        (
+            _gamma,
+            _gammadash,
+            _gammadashdash,
+            _currents,
+            gammas,
+            _dashes,
+            lengths,
+            curvature,
+            mean_squared_curvature,
+            _b_field,
+        ) = self._base_terms(x)
+        smooth_rows = []
+        hard_rows = []
+        if spec.cc_threshold is not None:
+            pairs, weights = self._pair_indices
+            if not pairs:
+                # As in signed_constraints: no pair has the full clearance.
+                no_pair_value = -float(spec.cc_threshold)
+                smooth_rows.append(no_pair_value)
+                hard_rows.append(no_pair_value)
+            else:
+                blocks = self._coil_pair_distances(gammas, pairs)
+                hard, soft = _weighted_soft_min(
+                    blocks, weights, spec.cc_temperature
+                )
+                smooth_rows.append(float(spec.cc_threshold) - soft)
+                hard_rows.append(float(spec.cc_threshold) - hard)
+        if spec.cs_threshold is not None:
+            blocks = self._coil_surface_distances(gammas)
+            hard, soft = _weighted_soft_min(
+                blocks,
+                tuple(1.0 for _ in blocks),
+                spec.cs_temperature,
+            )
+            smooth_rows.append(float(spec.cs_threshold) - soft)
+            hard_rows.append(float(spec.cs_threshold) - hard)
+        if spec.curvature_threshold is not None:
+            temperature = spec.curvature_temperature
+            threshold = float(spec.curvature_threshold)
+            for index in range(spec.n_basecurves):
+                values = curvature[index]
+                hard_max = jnp.max(values)
+                smooth_max = hard_max + temperature * jnp.log(
+                    jnp.sum(jnp.exp((values - hard_max) / temperature))
+                )
+                smooth_rows.append(smooth_max - threshold)
+                hard_rows.append(hard_max - threshold)
+        if spec.msc_threshold is not None:
+            threshold = float(spec.msc_threshold)
+            for index in range(spec.n_basecurves):
+                smooth_rows.append(mean_squared_curvature[index] - threshold)
+                hard_rows.append(mean_squared_curvature[index] - threshold)
+        if spec.total_length_threshold is not None:
+            row = jnp.sum(lengths) - float(spec.total_length_threshold)
+            smooth_rows.append(row)
+            hard_rows.append(row)
+        if not smooth_rows:
+            return jnp.zeros(0), jnp.zeros(0)
+        return jnp.stack(smooth_rows), jnp.stack(hard_rows)
+
+    def _constraint_values(self, x):
+        smooth, _hard = self._constraint_bundle(x)
+        return smooth
+
+    def _constraint_hard_values(self, x):
+        _smooth, hard = self._constraint_bundle(x)
+        return hard
+
+    def _full_physics(self, x):
+        # Runs on JIT cache misses when tracing, rather than on cached calls.
+        self.jit_compile_count += 1
+        base_value, base_grad = jax.value_and_grad(self._base_objective)(x)
+        constraint_values = self._constraint_values(x)
+        constraint_jacobian = jax.jacrev(self._constraint_values)(x)
+        hard_values = self._constraint_hard_values(x)
+        return (
+            base_value,
+            base_grad,
+            constraint_values,
+            constraint_jacobian,
+            hard_values,
+        )
+
+    # -------------------------------------------------------------------- public
+    def _validate_x(self, x) -> np.ndarray:
+        array = np.asarray(x, dtype=float)
+        if array.ndim != 1 or array.shape[0] != self.spec.n_dof:
+            raise ValueError(
+                f"x must have shape ({self.spec.n_dof},); got {array.shape}"
+            )
+        if not np.all(np.isfinite(array)):
+            raise ValueError("x must be finite")
+        return array
+
+    def __call__(self, x) -> ALMPhysics:
+        array = self._validate_x(x)
+        (
+            base_value,
+            base_grad,
+            constraint_values,
+            constraint_jacobian,
+            hard_values,
+        ) = self._full_physics_jit(jnp.asarray(array))
+        base_value = float(np.asarray(base_value))
+        base_grad = np.asarray(base_grad)
+        constraint_values = np.asarray(constraint_values)
+        constraint_jacobian = np.asarray(constraint_jacobian)
+        hard_values = np.asarray(hard_values)
+        if not (
+            np.isfinite(base_value)
+            and np.all(np.isfinite(base_grad))
+            and np.all(np.isfinite(constraint_values))
+            and np.all(np.isfinite(constraint_jacobian))
+            and np.all(np.isfinite(hard_values))
+        ):
+            raise ValueError("the JAX Stage-2 evaluation is not finite at x")
+        hard_violation = np.maximum(hard_values, 0.0)
+        max_violation = (
+            float(np.max(hard_violation)) if hard_violation.size else 0.0
+        )
+        return ALMPhysics(
+            base_value=base_value,
+            base_grad=base_grad,
+            constraint_values=constraint_values,
+            constraint_grads=tuple(constraint_jacobian),
+            extras={
+                "dual_update_values": hard_values,
+                "feasibility_values": hard_violation,
+                "max_feasibility_violation": max_violation,
+                "hard_signed_constraint_values": hard_values,
+                "hard_violation_values": hard_violation,
+                "surrogate_signed_constraint_values": constraint_values,
+                "hard_dual_update_values": hard_values,
+            },
+        )
+
+    def evaluate_batch(self, xs) -> Dict[str, np.ndarray]:
+        """Evaluate a ``(B, n_dof)`` batch, returning NumPy arrays."""
+        array = np.asarray(xs, dtype=float)
+        if array.ndim == 1:
+            array = array[None, :]
+        if array.ndim != 2 or array.shape[1] != self.spec.n_dof:
+            raise ValueError(
+                f"xs must have shape (B, {self.spec.n_dof}); got {array.shape}"
+            )
+        if not np.all(np.isfinite(array)):
+            raise ValueError("xs must be finite")
+        (
+            base_value,
+            base_grad,
+            constraint_values,
+            constraint_jacobian,
+            hard_values,
+        ) = self._batch_jit(jnp.asarray(array))
+        self.batch_eval_count += 1
+        return {
+            "base_value": np.asarray(base_value),
+            "base_grad": np.asarray(base_grad),
+            "constraint_values": np.asarray(constraint_values),
+            "constraint_grads": np.asarray(constraint_jacobian),
+            "hard_constraint_values": np.asarray(hard_values),
+        }
+
+    # ------------------------------------------------------------------- solver
+    def _scaled_phr_value(self, z, scales, multipliers, penalty, reference):
+        x = z * scales
+        base = self._base_objective(x)
+        constraints = self._constraint_values(x)
+        lam = multipliers / reference
+        rho = penalty / reference
+        active = jnp.maximum(0.0, lam + rho * constraints)
+        return base / reference + (
+            jnp.sum(active * active) - jnp.sum(lam * lam)
+        ) / (2.0 * rho)
+
+    def _build_batch_step(self):
+        if self._batch_step_jit is not None:
+            return self._batch_step_jit
+
+        def inner_step(carry, _index):
+            z, prev_z, prev_grad, has_prev, scales, multipliers, penalty, reference = carry
+            value, grad = jax.value_and_grad(self._scaled_phr_value)(
+                z, scales, multipliers, penalty, reference
+            )
+            grad_norm_sq = jnp.sum(grad * grad)
+            dz = z - prev_z
+            dg = grad - prev_grad
+            sy = jnp.sum(dz * dg)
+            ss = jnp.sum(dz * dz)
+            bb_raw = jnp.where(sy > 1e-20, ss / jnp.maximum(sy, 1e-30), 1.0)
+            bb_step = jnp.clip(bb_raw, 1.0e-6, 1.0e3)
+            init_step = jnp.where(
+                has_prev,
+                bb_step,
+                jnp.minimum(1.0, 1.0 / jnp.maximum(jnp.sqrt(grad_norm_sq), 1.0)),
+            )
+            slope = -grad_norm_sq
+
+            def body(state):
+                iteration, step, accepted = state
+                trial = z - step * grad
+                trial_value = self._scaled_phr_value(
+                    trial, scales, multipliers, penalty, reference
+                )
+                sufficient = jnp.isfinite(trial_value) & (
+                    trial_value <= value + 1.0e-4 * step * slope
+                )
+                return (
+                    iteration + 1,
+                    jnp.where(sufficient, step, 0.5 * step),
+                    sufficient,
+                )
+
+            def condition(state):
+                return (state[0] < 20) & jnp.logical_not(state[2]) & (grad_norm_sq > 1e-30)
+
+            _iteration, step, accepted = jax.lax.while_loop(
+                condition, body, (0, init_step, False)
+            )
+            next_z = jnp.where(accepted, z - step * grad, z)
+            return (
+                next_z,
+                z,
+                grad,
+                accepted,
+                scales,
+                multipliers,
+                penalty,
+                reference,
+            ), None
+
+        def one_start(
+            x0,
+            scales,
+            max_outer,
+            inner_steps,
+            penalty_factor,
+            penalty_relax,
+            relative_penalty_min,
+            relative_penalty_max,
+            feasibility_tol,
+            reference_floor,
+        ):
+            self.jit_compile_count += 1
+            multipliers = jnp.zeros(
+                (self.spec.n_constraints,), dtype=jnp.float64
+            )
+            initial_obj = self._base_objective(x0)
+            initial_constraints = self._constraint_values(x0)
+            initial_violation = jnp.max(initial_constraints, initial=0.0)
+            relative_penalty = jnp.asarray(relative_penalty_min, dtype=jnp.float64)
+            z0 = x0 / scales
+
+            def outer_step(carry, _index):
+                (
+                    z,
+                    multipliers,
+                    relative_penalty,
+                    previous_violation,
+                    best_x,
+                    best_violation,
+                    best_objective,
+                ) = carry
+                x_start = z * scales
+                reference = jnp.maximum(
+                    jnp.abs(self._base_objective(x_start)), reference_floor
+                )
+                penalty = relative_penalty * reference
+                zero_z = jnp.zeros_like(z)
+                (z, _, _, _, _, _, _, _), _ = jax.lax.scan(
+                    inner_step,
+                    (z, zero_z, zero_z, False, scales, multipliers, penalty, reference),
+                    None,
+                    length=inner_steps,
+                )
+                x = z * scales
+                obj = self._base_objective(x)
+                constraints = self._constraint_values(x)
+                violation = jnp.max(constraints, initial=0.0)
+                shifted_violation = (
+                    jnp.max(
+                        jnp.abs(jnp.maximum(constraints, -multipliers / penalty)),
+                        initial=0.0,
+                    )
+                    if self.spec.n_constraints > 0
+                    else jnp.asarray(0.0, dtype=jnp.float64)
+                )
+                multipliers = jnp.maximum(
+                    0.0, multipliers + penalty * constraints
+                )
+                poor = (shifted_violation > feasibility_tol) & (
+                    shifted_violation > 0.5 * previous_violation
+                )
+                relative_penalty = jnp.where(
+                    poor,
+                    jnp.minimum(relative_penalty * penalty_factor, relative_penalty_max),
+                    jnp.where(
+                        shifted_violation <= 1.0e-4,
+                        jnp.maximum(
+                            relative_penalty_min, relative_penalty * penalty_relax
+                        ),
+                        relative_penalty,
+                    ),
+                )
+                now_feasible = violation <= feasibility_tol
+                best_was_feasible = best_violation <= feasibility_tol
+                better = (
+                    (now_feasible & jnp.logical_not(best_was_feasible))
+                    | (now_feasible & best_was_feasible & (obj < best_objective))
+                    | (
+                        jnp.logical_not(now_feasible)
+                        & jnp.logical_not(best_was_feasible)
+                        & (violation < best_violation)
+                    )
+                )
+                return (
+                    z,
+                    multipliers,
+                    relative_penalty,
+                    shifted_violation,
+                    jnp.where(better, x, best_x),
+                    jnp.where(better, violation, best_violation),
+                    jnp.where(better, obj, best_objective),
+                ), None
+
+            (
+                z,
+                multipliers,
+                relative_penalty,
+                _shifted,
+                best_x,
+                best_violation,
+                best_objective,
+            ), _ = jax.lax.scan(
+                outer_step,
+                (
+                    z0,
+                    multipliers,
+                    relative_penalty,
+                    initial_violation,
+                    x0,
+                    initial_violation,
+                    initial_obj,
+                ),
+                None,
+                length=max_outer,
+            )
+            x = z * scales
+            objective = self._base_objective(x)
+            constraints = self._constraint_values(x)
+            violation = jnp.max(constraints, initial=0.0)
+            final_ref = jnp.maximum(jnp.abs(objective), reference_floor)
+            penalty = relative_penalty * final_ref
+            return (
+                x,
+                multipliers,
+                penalty,
+                objective,
+                constraints,
+                violation,
+                best_x,
+                best_violation,
+                best_objective,
+            )
+
+        batched = jax.jit(
+            jax.vmap(
+                one_start,
+                in_axes=(0, None, None, None, None, None, None, None, None, None),
+            ),
+            static_argnums=(2, 3),
+        )
+        self._batch_step_jit = batched
+        return batched
+
+    def solve_batch_adaptive_alm(
+        self,
+        xs0,
+        *,
+        max_outer=15,
+        inner_steps=40,
+        penalty_factor=4.0,
+        penalty_cap=1.0e6,
+        penalty_relax=0.5,
+        relative_penalty_min=1.0,
+        feasibility_tol=1.0e-6,
+        reference_floor=1.0e-12,
+        variable_scales=None,
+    ) -> Dict[str, np.ndarray]:
+        """Run a batched, fully on-device adaptive dynamic-scale PHR solve with
+        Barzilai-Borwein step sizing and Armijo backtracking from ``(B, n_dof)``
+        starts. Returns one NumPy array per result field after a single host
+        transfer at the end."""
+        array = np.asarray(xs0, dtype=float)
+        if array.ndim != 2 or array.shape[1] != self.spec.n_dof:
+            raise ValueError(
+                f"xs0 must have shape (B, {self.spec.n_dof}); got {array.shape}"
+            )
+        if not np.all(np.isfinite(array)):
+            raise ValueError("xs0 must be finite")
+        if variable_scales is None:
+            scales_arr = np.ones((self.spec.n_dof,), dtype=float)
+        else:
+            scales_arr = np.asarray(variable_scales, dtype=float).reshape(-1)
+            if scales_arr.shape != (self.spec.n_dof,):
+                raise ValueError(
+                    f"variable_scales must have length {self.spec.n_dof}; got {scales_arr.shape}"
+                )
+            if not np.all(np.isfinite(scales_arr)) or np.any(scales_arr <= 0.0):
+                raise ValueError("variable_scales must be finite and positive")
+        max_outer = int(max_outer)
+        inner_steps = int(inner_steps)
+        if max_outer < 1 or inner_steps < 1:
+            raise ValueError("max_outer and inner_steps must be positive")
+        batched = self._build_batch_step()
+        (
+            x,
+            multipliers,
+            penalty,
+            objective,
+            constraints,
+            violation,
+            best_x,
+            best_violation,
+            best_objective,
+        ) = batched(
+            jnp.asarray(array),
+            jnp.asarray(scales_arr),
+            max_outer,
+            inner_steps,
+            float(penalty_factor),
+            float(penalty_relax),
+            float(relative_penalty_min),
+            float(penalty_cap),
+            float(feasibility_tol),
+            float(reference_floor),
+        )
+        return {
+            "x": np.asarray(x),
+            "multipliers": np.asarray(multipliers),
+            "penalty": np.asarray(penalty),
+            "objective": np.asarray(objective),
+            "constraint_values": np.asarray(constraints),
+            "max_violation": np.asarray(violation),
+            "best_x": np.asarray(best_x),
+            "best_max_violation": np.asarray(best_violation),
+            "best_objective": np.asarray(best_objective),
+        }

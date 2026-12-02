@@ -198,9 +198,15 @@ PROVENANCE_SCRIPTS = (
 )
 
 
-# The package module the solver never imports: simsopt geometry rows for
-# evaluators, which no golden scenario uses.
-EVALUATOR_SIDE_MODULES = ("signed_constraints.py",)
+# Opt-in package modules that ``minimize_alm`` never imports and no golden
+# scenario exercises (evaluator backends and opt-in sibling solvers).
+EVALUATOR_SIDE_MODULES = (
+    "signed_constraints.py",
+    "jax_evaluator.py",
+    "adaptive.py",
+    "sqp.py",
+    "continuation.py",
+)
 
 
 def alm_source_blob_ids() -> dict[str, str]:

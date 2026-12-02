@@ -1,0 +1,535 @@
+"""Pure-JAX Stage-2 evaluator: exact parity with native SIMSOPT and fast paths.
+
+The parity fixture is the QA stage-two geometry of the package's example. All
+values and gradients are compared with the native C++/SIMSOPT objects, and the
+symmetry-reduced coil-coil row is checked against the full all-pairs row of
+:mod:`simsopt_alm.signed_constraints` to ``1e-14``. The remaining tests check
+that the JIT/vmap/solve fast paths actually run and increment their counters.
+"""
+
+import unittest
+from pathlib import Path
+
+import jax.numpy as jnp
+import numpy as np
+
+import simsopt_alm
+from simsopt._core import Optimizable
+from simsopt.field import BiotSavart, Current, ScaledCurrent, coils_via_symmetries
+from simsopt.geo import (
+    CurveLength,
+    MeanSquaredCurvature,
+    SurfaceRZFourier,
+    create_equally_spaced_curves,
+)
+from simsopt.objectives import SquaredFlux
+
+from simsopt_alm import cached_alm_evaluator
+from simsopt_alm import signed_constraints
+from simsopt_alm.jax_evaluator import (
+    Stage2JAXEvaluator,
+    Stage2JAXSpec,
+    stage2_spec_from_simsopt,
+)
+
+QA_INPUT = Path(simsopt_alm.__file__).parent / "data" / "input.LandremanPaul2021_QA"
+
+
+class _JointDofs(Optimizable):
+    """Owns no dofs; its free dofs are the union of its parents'."""
+
+    def __init__(self, parents):
+        super().__init__(depends_on=parents)
+
+
+def _qa_fixture():
+    surface = SurfaceRZFourier.from_vmec_input(
+        str(QA_INPUT), range="half period", nphi=12, ntheta=8
+    )
+    base_curves = create_equally_spaced_curves(
+        4,
+        surface.nfp,
+        stellsym=True,
+        R0=1.0,
+        R1=0.4,
+        order=3,
+        numquadpoints=12,
+    )
+    rng = np.random.default_rng(20261202)
+    for curve in base_curves:
+        curve.x = curve.x + 0.004 * rng.standard_normal(curve.x.size)
+    base_currents = [Current(1.0e5) for _ in base_curves]
+    base_currents[0].fix_all()
+    coils = coils_via_symmetries(
+        base_curves, base_currents, surface.nfp, True
+    )
+    bs = BiotSavart(coils)
+    bs.set_points(surface.gamma().reshape((-1, 3)))
+    flux = SquaredFlux(surface, bs)
+    lengths = [CurveLength(curve) for curve in base_curves]
+    owner = _JointDofs([*base_curves, *base_currents])
+    native_indices = np.concatenate([
+        np.arange(*owner.dof_indices[obj])
+        for obj in base_curves + base_currents
+    ])
+    curves = [coil.curve for coil in coils]
+    return {
+        "surface": surface,
+        "base_curves": base_curves,
+        "base_currents": base_currents,
+        "coils": coils,
+        "curves": curves,
+        "bs": bs,
+        "flux": flux,
+        "lengths": lengths,
+        "owner": owner,
+        "native_indices": native_indices,
+    }
+
+
+def _make_evaluator(fixture, **overrides):
+    options = {
+        "length_weight": 1.0e-6,
+        "flux_definition": "quadratic_flux",
+        "curvature_threshold": 5.0,
+        "curvature_temperature": 0.05,
+        "msc_threshold": 5.0,
+        "cc_threshold": 0.1,
+        "cc_temperature": 0.005,
+        "cs_threshold": 0.3,
+        "cs_temperature": 0.005,
+        "total_length_threshold": 20.0,
+    }
+    options.update(overrides)
+    spec, x0, names = stage2_spec_from_simsopt(
+        fixture["base_curves"],
+        fixture["base_currents"],
+        fixture["surface"],
+        coils=fixture["coils"],
+        **options
+    )
+    return Stage2JAXEvaluator(spec), spec, x0, names
+
+
+class Stage2JAXParityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture = _qa_fixture()
+        cls.evaluator, cls.spec, cls.x0, cls.names = _make_evaluator(cls.fixture)
+        cls.physics = cls.evaluator(cls.x0)
+
+    def test_the_extractor_packs_curves_then_free_currents(self):
+        self.assertEqual(self.x0.shape, self.fixture["owner"].x.shape)
+        np.testing.assert_array_equal(
+            self.x0, self.fixture["owner"].x[self.fixture["native_indices"]]
+        )
+        self.assertEqual(
+            self.names,
+            (
+                "coil_coil_distance",
+                "coil_surface_distance",
+                "max_curvature_0",
+                "max_curvature_1",
+                "max_curvature_2",
+                "max_curvature_3",
+                "mean_squared_curvature_0",
+                "mean_squared_curvature_1",
+                "mean_squared_curvature_2",
+                "mean_squared_curvature_3",
+                "total_length",
+            ),
+        )
+
+    def test_biot_savart_matches_the_native_field_including_symmetry_signs(self):
+        self.fixture["bs"].set_points(
+            self.fixture["surface"].gamma().reshape((-1, 3))
+        )
+        native = np.asarray(self.fixture["bs"].B())
+        jax_field = np.asarray(
+            self.evaluator._base_terms(jnp.asarray(self.x0))[9]
+        )
+        np.testing.assert_allclose(jax_field, native, rtol=1e-12, atol=1e-14)
+
+    def test_objective_and_gradient_match_native_simsopt(self):
+        fixture = self.fixture
+        lengths = [length.J() for length in fixture["lengths"]]
+        native_value = fixture["flux"].J() + 1.0e-6 * sum(lengths)
+        native_grad = fixture["flux"].dJ(partials=True)(fixture["owner"])
+        for length in fixture["lengths"]:
+            native_grad = native_grad + 1.0e-6 * np.asarray(
+                length.dJ(partials=True)(fixture["owner"])
+            )
+        self.assertAlmostEqual(
+            self.physics.base_value,
+            native_value,
+            delta=1.0e-12,
+        )
+        np.testing.assert_allclose(
+            self.physics.base_grad, native_grad[fixture["native_indices"]],
+            rtol=0.0, atol=1e-12,
+        )
+
+    def test_curvature_and_mean_squared_curvature_rows_match_native(self):
+        fixture = self.fixture
+        owner = fixture["owner"]
+        row = 2
+        for index, curve in enumerate(fixture["base_curves"]):
+            native = signed_constraints.smooth_max_curvature_signed_constraint(
+                curve, 5.0, 0.05, owner
+            )
+            self.assertAlmostEqual(
+                self.physics.constraint_values[row + index],
+                native[0],
+                delta=1.0e-12,
+            )
+            self.assertAlmostEqual(
+                self.physics.extras["hard_signed_constraint_values"][row + index],
+                native[2],
+                delta=1.0e-12,
+            )
+            np.testing.assert_allclose(
+                self.physics.constraint_grads[row + index],
+                native[1][fixture["native_indices"]],
+                rtol=0.0,
+                atol=1e-12,
+            )
+        row += len(fixture["base_curves"])
+        for index, curve in enumerate(fixture["base_curves"]):
+            native = MeanSquaredCurvature(curve)
+            expected = native.J() - 5.0
+            self.assertAlmostEqual(
+                self.physics.constraint_values[row + index],
+                expected,
+                delta=1.0e-12,
+            )
+            np.testing.assert_allclose(
+                self.physics.constraint_grads[row + index],
+                native.dJ(partials=True)(owner)[fixture["native_indices"]],
+                rtol=0.0,
+                atol=1e-12,
+            )
+
+    def test_curve_curve_row_matches_native_and_symmetry_reduction(self):
+        fixture = self.fixture
+        owner = fixture["owner"]
+        full = signed_constraints.smooth_min_curve_curve_signed_constraint(
+            fixture["curves"], 0.1, 0.005, owner
+        )
+        reduced = signed_constraints.smooth_min_curve_curve_signed_constraint(
+            fixture["curves"],
+            0.1,
+            0.005,
+            owner,
+            num_basecurves=len(fixture["base_curves"]),
+        )
+        self.assertLessEqual(abs(full[2] - reduced[2]), 1.0e-14)
+        self.assertLessEqual(abs(full[0] - reduced[0]), 1.0e-14)
+        np.testing.assert_allclose(reduced[1], full[1], rtol=0.0, atol=1e-14)
+        self.assertAlmostEqual(
+            self.physics.constraint_values[0],
+            reduced[0],
+            delta=1.0e-14,
+        )
+        self.assertAlmostEqual(
+            self.physics.extras["hard_signed_constraint_values"][0],
+            reduced[2],
+            delta=1.0e-14,
+        )
+        np.testing.assert_allclose(
+            self.physics.constraint_grads[0],
+            reduced[1][fixture["native_indices"]],
+            rtol=0.0,
+            atol=1e-14,
+        )
+
+    def test_coincident_coil_samples_keep_the_smooth_gradient_finite(self):
+        x = self.x0.copy()
+        curve_dofs = self.fixture["base_curves"][0].x.size
+        x[curve_dofs:2 * curve_dofs] = x[:curve_dofs]
+        physics = self.evaluator(x)
+        self.assertEqual(physics.extras["hard_signed_constraint_values"][0], 0.1)
+        self.assertTrue(np.all(np.isfinite(physics.constraint_grads[0])))
+
+    def test_curve_surface_row_matches_native(self):
+        fixture = self.fixture
+        native = signed_constraints.smooth_min_curve_surface_signed_constraint(
+            fixture["curves"], fixture["surface"], 0.3, 0.005, fixture["owner"]
+        )
+        self.assertAlmostEqual(
+            self.physics.constraint_values[1],
+            native[0],
+            delta=1.0e-12,
+        )
+        self.assertAlmostEqual(
+            self.physics.extras["hard_signed_constraint_values"][1],
+            native[2],
+            delta=1.0e-12,
+        )
+        np.testing.assert_allclose(
+            self.physics.constraint_grads[1],
+            native[1][fixture["native_indices"]],
+            rtol=0.0,
+            atol=1e-12,
+        )
+
+    def test_total_length_row_matches_native(self):
+        fixture = self.fixture
+        total = sum(length.J() for length in fixture["lengths"])
+        expected = total - 20.0
+        self.assertAlmostEqual(
+            self.physics.constraint_values[-1],
+            expected,
+            delta=1.0e-12,
+        )
+        native_grad = sum(
+            length.dJ(partials=True)(fixture["owner"])
+            for length in fixture["lengths"]
+        )
+        np.testing.assert_allclose(
+            self.physics.constraint_grads[-1],
+            native_grad[fixture["native_indices"]],
+            rtol=0.0,
+            atol=1e-12,
+        )
+
+    def test_all_flux_definitions_match_native_simsopt(self):
+        fixture = self.fixture
+        for definition in ("quadratic flux", "normalized", "local"):
+            with self.subTest(definition=definition):
+                native = SquaredFlux(fixture["surface"], fixture["bs"], definition=definition)
+                spec, x0, _names = stage2_spec_from_simsopt(
+                    fixture["base_curves"],
+                    fixture["base_currents"],
+                    fixture["surface"],
+                    flux_definition=definition,
+                )
+                physics = Stage2JAXEvaluator(spec)(x0)
+                self.assertAlmostEqual(physics.base_value, native.J(), delta=1.0e-12)
+                np.testing.assert_allclose(
+                    physics.base_grad,
+                    native.dJ(partials=True)(fixture["owner"])[fixture["native_indices"]],
+                    rtol=0.0,
+                    atol=1e-12,
+                )
+
+
+class Stage2JAXFastPathTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture = _qa_fixture()
+        cls.evaluator, cls.spec, cls.x0, _names = _make_evaluator(cls.fixture)
+
+    def test_the_hybrid_quartet_matches_the_surrogate_and_hard_rows(self):
+        physics = self.evaluator(self.x0)
+        hard = physics.extras["hard_signed_constraint_values"]
+        violation = physics.extras["hard_violation_values"]
+        surrogate = physics.extras["surrogate_signed_constraint_values"]
+        np.testing.assert_array_equal(
+            hard, physics.extras["hard_dual_update_values"]
+        )
+        np.testing.assert_array_equal(violation, np.maximum(hard, 0.0))
+        np.testing.assert_array_equal(
+            surrogate, physics.constraint_values
+        )
+        self.assertEqual(
+            physics.extras["max_feasibility_violation"],
+            float(np.max(violation)),
+        )
+
+    def test_the_physics_feeds_the_cached_alm_evaluator(self):
+        physics = self.evaluator(self.x0)
+        evaluation = cached_alm_evaluator(self.evaluator)(
+            self.x0,
+            np.zeros(physics.constraint_values.size),
+            1.0,
+        )
+        self.assertTrue(np.isfinite(evaluation["total"]))
+        self.assertEqual(
+            evaluation["grad"].shape, (self.evaluator.spec.n_dof,)
+        )
+
+    def test_vmap_batch_matches_single_evaluations_and_counts(self):
+        starts = np.stack(
+            [self.x0, self.x0 + 1.0e-5, self.x0 - 2.0e-5]
+        )
+        before = self.evaluator.batch_eval_count
+        before_jit = self.evaluator.jit_compile_count
+        batch = self.evaluator.evaluate_batch(starts)
+        self.assertEqual(self.evaluator.batch_eval_count, before + 1)
+        self.assertEqual(self.evaluator.jit_compile_count, before_jit + 1)
+        repeat = self.evaluator.evaluate_batch(starts)
+        self.assertEqual(self.evaluator.batch_eval_count, before + 2)
+        self.assertEqual(self.evaluator.jit_compile_count, before_jit + 1)
+        for name in batch:
+            np.testing.assert_array_equal(repeat[name], batch[name])
+        self.assertEqual(batch["base_value"].shape, (3,))
+        self.assertEqual(
+            batch["base_grad"].shape, (3, self.evaluator.spec.n_dof)
+        )
+        self.assertEqual(
+            batch["constraint_grads"].shape,
+            (3, len(self.evaluator.spec.constraint_names()),
+             self.evaluator.spec.n_dof),
+        )
+        for index in range(3):
+            physics = self.evaluator(starts[index])
+            self.assertAlmostEqual(
+                batch["base_value"][index],
+                physics.base_value,
+                delta=1.0e-12 * max(1.0, abs(physics.base_value)),
+            )
+            np.testing.assert_allclose(
+                batch["constraint_values"][index],
+                physics.constraint_values,
+                rtol=1.0e-12,
+                atol=1.0e-14,
+            )
+            np.testing.assert_allclose(
+                batch["constraint_grads"][index],
+                np.asarray(physics.constraint_grads),
+                rtol=1.0e-11,
+                atol=1.0e-13,
+            )
+
+    def test_the_batched_phr_solver_runs_fully_on_device(self):
+        phi = np.linspace(0.0, 1.0, 6, endpoint=False)
+        theta = np.linspace(0.0, 1.0, 5, endpoint=False)
+        surface = SurfaceRZFourier(
+            nfp=1,
+            stellsym=False,
+            mpol=1,
+            ntor=0,
+            quadpoints_phi=phi,
+            quadpoints_theta=theta,
+        )
+        surface.set("rc(0,0)", 1.0)
+        surface.set("rc(1,0)", 0.4)
+        gamma = surface.gamma()
+        normal = surface.normal()
+        normal_norm = np.linalg.norm(normal, axis=2)
+        curve = create_equally_spaced_curves(
+            1, 1, stellsym=False, R0=1.0, R1=0.35, order=1,
+            numquadpoints=8,
+        )[0]
+        spec = Stage2JAXSpec(
+            n_basecurves=1,
+            order=1,
+            n_quad=8,
+            nfp=1,
+            stellsym=False,
+            quadpoints=curve.quadpoints,
+            surface_gamma=gamma,
+            surface_unitnormal=normal / normal_norm[:, :, None],
+            surface_normal_norm=normal_norm,
+            free_current_mask=np.array([True]),
+            fixed_currents=np.array([1.0e4]),
+            length_weight=1.0e-6,
+            flux_definition="quadratic_flux",
+            curvature_threshold=None,
+            curvature_temperature=0.05,
+            msc_threshold=None,
+            cc_threshold=None,
+            cc_temperature=0.005,
+            cs_threshold=0.05,
+            cs_temperature=0.005,
+            total_length_threshold=None,
+        )
+        x0 = np.concatenate([curve.x, np.array([1.0e4])])
+        starts = np.stack([x0, x0 + 5.0e-4, x0 - 5.0e-4, x0 + 1.0e-3])
+        evaluator = Stage2JAXEvaluator(spec)
+        initial = evaluator.evaluate_batch(starts)
+        before_jit = evaluator.jit_compile_count
+        result = evaluator.solve_batch_adaptive_alm(
+            starts, max_outer=3, inner_steps=4
+        )
+        self.assertEqual(evaluator.jit_compile_count, before_jit + 1)
+        self.assertEqual(result["x"].shape, starts.shape)
+        self.assertEqual(result["multipliers"].shape, (4, 1))
+        self.assertEqual(result["constraint_values"].shape, (4, 1))
+        self.assertEqual(result["max_violation"].shape, (4,))
+        for value in result.values():
+            self.assertTrue(np.all(np.isfinite(value)))
+        self.assertTrue(np.any(result["x"] != starts))
+        self.assertTrue(np.any(result["objective"] < initial["base_value"]))
+        self.assertIn("best_objective", result)
+        # Regression for R1-09: feasible starts must improve best_objective / best_x, not freeze at x0.
+        self.assertTrue(np.any(result["best_objective"] < initial["base_value"]))
+        np.testing.assert_array_less(
+            result["best_max_violation"],
+            np.maximum(initial["constraint_values"][:, 0], 0.0) + 1.0e-14,
+        )
+
+    def test_scaled_current_extractor_matches_native_dof_and_gradient(self):
+        # Regression for R1-13: ScaledCurrent packs native dof and scales gradient cleanly.
+        surface = SurfaceRZFourier(
+            nfp=2, stellsym=True, mpol=1, ntor=1,
+            quadpoints_phi=np.linspace(0.0, 0.25, 4, endpoint=False),
+            quadpoints_theta=np.linspace(0.0, 1.0, 4, endpoint=False),
+        )
+        surface.set("rc(0,0)", 1.0)
+        surface.set("rc(1,0)", 0.15)
+        surface.set("zs(1,0)", 0.15)
+        base_curves = create_equally_spaced_curves(
+            2, 2, stellsym=True, R0=1.0, R1=0.4, order=1, numquadpoints=12
+        )
+        raw_currents = [Current(1.0), Current(1.2)]
+        raw_currents[0].fix_all()
+        scaled_currents = [ScaledCurrent(c, 1.0e5) for c in raw_currents]
+        coils = coils_via_symmetries(base_curves, scaled_currents, 2, True)
+        bs = BiotSavart(coils)
+        flux = SquaredFlux(surface, bs)
+
+        spec, x0, _names = stage2_spec_from_simsopt(
+            base_curves, scaled_currents, surface, coils=coils
+        )
+        # Free current dof is the native unscaled value ~1.2, NOT 1.2e5
+        self.assertAlmostEqual(float(x0[-1]), 1.2, places=12)
+        evaluator = Stage2JAXEvaluator(spec)
+        physics = evaluator(x0)
+        self.assertAlmostEqual(physics.base_value, float(flux.J()), places=14)
+        # Check gradient w.r.t. the free ScaledCurrent dof
+        native_cur_grad = float(flux.dJ(partials=True)(raw_currents[1])[0])
+        self.assertAlmostEqual(float(physics.base_grad[-1]), native_cur_grad, places=12)
+
+    def test_invalid_specs_and_points_are_rejected(self):
+        base = dict(
+            n_basecurves=1,
+            order=1,
+            n_quad=8,
+            nfp=1,
+            stellsym=False,
+            quadpoints=np.linspace(0.0, 1.0, 8, endpoint=False),
+            surface_gamma=np.zeros((2, 2, 3)),
+            surface_unitnormal=np.array(
+                [[[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+                 [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]]
+            ),
+            surface_normal_norm=np.ones((2, 2)),
+            free_current_mask=np.array([True]),
+            fixed_currents=np.array([1.0]),
+            length_weight=0.0,
+            flux_definition="quadratic_flux",
+            curvature_threshold=None,
+            curvature_temperature=0.05,
+            msc_threshold=None,
+            cc_threshold=None,
+            cc_temperature=0.005,
+            cs_threshold=None,
+            cs_temperature=0.005,
+        )
+        with self.assertRaisesRegex(ValueError, "n_basecurves"):
+            Stage2JAXSpec(**dict(base, n_basecurves=0))
+        with self.assertRaisesRegex(ValueError, "cc_temperature"):
+            Stage2JAXSpec(**dict(base, cc_temperature=0.0))
+        with self.assertRaisesRegex(ValueError, "flux_definition"):
+            Stage2JAXSpec(**dict(base, flux_definition="unknown"))
+        spec = Stage2JAXSpec(**base)
+        evaluator = Stage2JAXEvaluator(spec)
+        with self.assertRaisesRegex(ValueError, "finite"):
+            evaluator(np.array([np.nan] * spec.n_dof))
+        with self.assertRaisesRegex(ValueError, "shape"):
+            evaluator(np.zeros(spec.n_dof + 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

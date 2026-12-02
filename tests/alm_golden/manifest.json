@@ -40,7 +40,7 @@
   "simsopt_alm/history.py": "405fbff4d635a553651a10f5669651bfdc5b8bf2",
   "simsopt_alm/policy.py": "b1c46ea4082e8a4df3258d40b0f4c13ffe03cc37",
   "alm_golden_scenarios.py": "429485e4e0c7a894b4bb6cb2b08e6ff391783c3c",
-  "generate_alm_golden.py": "c1b8f5215a49fef047c4bd627726995351cf89be",
+  "generate_alm_golden.py": "286e0dc9cd71189a1577ae18afaec833fc145145",
   "measure_alm_golden_sensitivity.py": "b2215ccbbdaae8f2689d569806d871f8ccdbdc39"
  },
  "outcome_union": [

@@ -18,11 +18,14 @@ from simsopt_alm._src.settings import settings as alm_settings
 
 
 PACKAGE_ROOT = Path(alm.__file__).resolve().parent
-# The one module that imports simsopt (for its ``Derivative``); importing
-# ``simsopt_alm`` does not load it.
-SIMSOPT_MODULE_FILE = "signed_constraints.py"
+# Opt-in evaluator modules that import optional third-party backends
+# (simsopt for signed_constraints.py, jax for jax_evaluator.py); importing
+# ``simsopt_alm`` loads neither.
+OPTIONAL_BACKEND_MODULE_FILES = frozenset(("signed_constraints.py", "jax_evaluator.py"))
 SOLVER_MODULE_PATHS = tuple(
-    path for path in sorted(PACKAGE_ROOT.rglob("*.py")) if path.name != SIMSOPT_MODULE_FILE
+    path
+    for path in sorted(PACKAGE_ROOT.rglob("*.py"))
+    if path.name not in OPTIONAL_BACKEND_MODULE_FILES
 )
 # The implementation (``simsopt_alm._src``), by path below the package; the
 # public facades (``__init__``, ``policy``, ``checkpoint``, ``history``) only
@@ -59,6 +62,8 @@ ALLOWED_IMPORT_ROOTS = frozenset(
         "functools",
         "numbers",
         "pickle",
+        "re",
+        "time",
         "types",
         "typing",
         "warnings",
@@ -107,8 +112,10 @@ class AlmPackageImportTests(unittest.TestCase):
         probe = (
             "import json, sys\n"
             "import simsopt_alm, simsopt_alm.checkpoint, simsopt_alm.history, simsopt_alm.policy\n"
+            "import simsopt_alm.adaptive, simsopt_alm.sqp, simsopt_alm.continuation\n"
             "print(json.dumps(sorted(name for name in sys.modules\n"
-            "                        if name == 'simsopt' or name.startswith('simsopt.'))))\n"
+            "                        if name in ('simsopt', 'jax')\n"
+            "                        or name.startswith(('simsopt.', 'jax.')))))\n"
         )
         completed = subprocess.run(
             [sys.executable, "-c", probe],

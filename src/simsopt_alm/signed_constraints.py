@@ -35,12 +35,18 @@ curvature or curvature derivative from them raises ``ValueError`` naming the
 curve, so no nonfinite gradient is returned.
 """
 
+import threading
+from numbers import Integral
+from typing import Dict, Optional
+
 import numpy as np
 from scipy.spatial import cKDTree
 
 from simsopt._core.derivative import Derivative
 
 __all__ = [
+    "distance_kernel_stats",
+    "reset_distance_kernel_stats",
     "smooth_max_curvature_signed_constraint",
     "smooth_min_curve_curve_signed_constraint",
     "smooth_min_curve_surface_signed_constraint",
@@ -53,6 +59,25 @@ __all__ = [
 # point counts.
 _PAIR_BLOCK = 1 << 16
 _SPARSE_PAIR_BLOCK = 1 << 15
+
+# Process-wide fast-path telemetry: which distance kernel produced a row.
+# Exposed only through read-only copies via ``distance_kernel_stats()``.
+_DISTANCE_KERNEL_STATS = {"sparse": 0, "dense": 0}
+_DISTANCE_KERNEL_STATS_LOCK = threading.Lock()
+
+
+def distance_kernel_stats() -> Dict[str, int]:
+    """Return a copy of the process-wide distance-kernel dispatch counts:
+    ``{"sparse": n, "dense": m}``."""
+    with _DISTANCE_KERNEL_STATS_LOCK:
+        return dict(_DISTANCE_KERNEL_STATS)
+
+
+def reset_distance_kernel_stats() -> None:
+    """Reset the process-wide distance-kernel dispatch counts to zero."""
+    with _DISTANCE_KERNEL_STATS_LOCK:
+        for key in _DISTANCE_KERNEL_STATS:
+            _DISTANCE_KERNEL_STATS[key] = 0
 
 # The kernels' domain (module docstring).
 TEMPERATURE_RANGE = (1.0e-100, 1.0e100)
@@ -83,7 +108,21 @@ def require_sample_coordinates(points) -> np.ndarray:
     return array
 
 
-def soft_min_pair_distance(point_sets, set_pairs, temperature: float):
+def _validated_pair_weights(set_pairs, pair_weights):
+    """``pair_weights`` as a tuple of positive finite floats, or ``None``."""
+    if pair_weights is None:
+        return None
+    array = np.asarray(pair_weights, dtype=float)
+    if array.shape != (len(set_pairs),):
+        raise ValueError(
+            f"pair_weights must have shape ({len(set_pairs)},); got {array.shape}"
+        )
+    if not np.all(np.isfinite(array) & (array > 0.0)):
+        raise ValueError("pair_weights must be finite and positive")
+    return tuple(float(weight) for weight in array)
+
+
+def soft_min_pair_distance(point_sets, set_pairs, temperature: float, *, pair_weights=None):
     """Soft minimum of the distances between every point pair of the listed sets.
 
     ``point_sets`` are ``(n_k, 3)`` arrays; ``set_pairs`` lists ``(a, b)``
@@ -95,23 +134,35 @@ def soft_min_pair_distance(point_sets, set_pairs, temperature: float):
     in the module's domain (``ValueError`` otherwise); no square or quotient
     of d or T is formed unscaled, so d underflows gracefully near contact.
     Both implementations bound temporary storage by visiting pairs in blocks.
+
+    ``pair_weights`` optionally gives one positive finite weight per entry of
+    ``set_pairs``. Pair ``p`` then enters the sum with multiplicities scaled by
+    ``w_p``: ``soft_min = shift - T log(sum_p w_p sum_{u,v} exp((shift - s)/T))``
+    and the gradient is the corresponding weighted average. Identical weights
+    shift the value by ``-T log(w)`` and leave the gradient unchanged.
     """
     temperature = require_smoothing_temperature(temperature)
     point_sets = [require_sample_coordinates(points) for points in point_sets]
     set_pairs = tuple(set_pairs)
-    sparse = _sparse_pair_distance(point_sets, set_pairs, temperature)
+    pair_weights = _validated_pair_weights(set_pairs, pair_weights)
+    sparse = _sparse_pair_distance(point_sets, set_pairs, temperature, pair_weights)
     if sparse is not None:
+        with _DISTANCE_KERNEL_STATS_LOCK:
+            _DISTANCE_KERNEL_STATS["sparse"] += 1
         return sparse
-    return _dense_pair_distance(point_sets, set_pairs, temperature)
+    with _DISTANCE_KERNEL_STATS_LOCK:
+        _DISTANCE_KERNEL_STATS["dense"] += 1
+    return _dense_pair_distance(point_sets, set_pairs, temperature, pair_weights)
 
 
-def _dense_pair_distance(point_sets, set_pairs, temperature):
+def _dense_pair_distance(point_sets, set_pairs, temperature, pair_weights=None):
     gradients = [np.zeros_like(points) for points in point_sets]
     shift = np.inf
     hard_min = np.inf
     weight_sum = 0.0
-    for left_index, right_index in set_pairs:
+    for pair_index, (left_index, right_index) in enumerate(set_pairs):
         left, right = point_sets[left_index], point_sets[right_index]
+        pair_weight = 1.0 if pair_weights is None else pair_weights[pair_index]
         column_step = min(len(right), _PAIR_BLOCK)
         row_step = max(1, _PAIR_BLOCK // column_step)
         for row_start in range(0, len(left), row_step):
@@ -147,6 +198,8 @@ def _dense_pair_distance(point_sets, set_pairs, temperature):
                 weights = np.subtract(shift, distances)
                 weights /= temperature
                 np.exp(weights, out=weights)
+                if pair_weights is not None:
+                    weights *= pair_weight
                 weight_sum += float(np.sum(weights))
                 # d(s_ij)/d(left_i) = (left_i - right_j) / r_ij, a vector no
                 # longer than 1, summed with the weights directly (the matmul
@@ -173,7 +226,7 @@ def _pair_tiles(tree, step):
             yield window, cKDTree(tree.data[window])
 
 
-def _sparse_pair_distance(point_sets, set_pairs, temperature):
+def _sparse_pair_distance(point_sets, set_pairs, temperature, pair_weights=None):
     """Use a bounded tree search, or return None for the dense reference."""
     if not 1e-6 <= temperature <= 0.01 or any(
         points.ndim != 2 or points.shape[1] != 3 or not len(points)
@@ -192,7 +245,12 @@ def _sparse_pair_distance(point_sets, set_pairs, temperature):
     # s(d) >= d - T and s(d_min) <= d_min. Beyond d_min + 65*T, each pair
     # contributes < exp(-64) relative to the nearest. The extra width covers
     # rounding in tree distances; pair_count bounds the total omitted weight.
-    cutoff = nearest + 66.0 * temperature
+    min_weight = 1.0 if pair_weights is None else min(pair_weights)
+    tail_width = 66.0
+    if pair_weights is not None:
+        # A discarded pair can carry more weight than the nearest one.
+        tail_width += np.log(max(pair_weights)) - np.log(min_weight)
+    cutoff = nearest + tail_width * temperature
     if sum(trees[i].count_neighbors(trees[j], cutoff) for i, j in set_pairs) > pair_count // 8:
         return None
 
@@ -201,8 +259,9 @@ def _sparse_pair_distance(point_sets, set_pairs, temperature):
     gradients = [np.zeros_like(points) for points in point_sets]
     weight_sum = 0.0
     hard_min = np.inf
-    for i, j in set_pairs:
+    for pair_index, (i, j) in enumerate(set_pairs):
         first, second = trees[i], trees[j]
+        pair_weight = 1.0 if pair_weights is None else pair_weights[pair_index]
         column_step = min(second.n, _SPARSE_PAIR_BLOCK)
         row_step = max(1, _SPARSE_PAIR_BLOCK // column_step)
         # The wider column index is shared by every row tile. Build it once
@@ -219,16 +278,20 @@ def _sparse_pair_distance(point_sets, set_pairs, temperature):
                 roots = np.hypot(distances, temperature)
                 smooth_distances = distances * ((distances / roots) / (1.0 + temperature / roots))
                 weights = np.exp((shift - smooth_distances) / temperature)
+                if pair_weights is not None:
+                    weights *= pair_weight
                 weight_sum += float(weights.sum())
                 weighted_directions = (differences / roots[:, None]) * weights[:, None]
                 for axis, direction in enumerate(weighted_directions.T):
                     gradients[i][rows, axis] += np.bincount(left, direction, minlength=left_tree.n)
                     gradients[j][columns, axis] -= np.bincount(right, direction, minlength=right_tree.n)
-    if weight_sum < 0.5:
+    if weight_sum < 0.5 * min_weight:
         return None
     for gradient in gradients:
         gradient /= weight_sum
-    soft_min = min(hard_min, shift - temperature * float(np.log(weight_sum)))
+    soft_min = shift - temperature * float(np.log(weight_sum))
+    if pair_weights is None:
+        soft_min = min(hard_min, soft_min)
     return hard_min, soft_min, gradients
 
 
@@ -312,26 +375,91 @@ def smooth_max_curvature_signed_constraint(
     return signed_value, grad, hard_signed_value
 
 
+def _symmetry_reduced_pairs(curve_count, num_basecurves):
+    """The exact orbit-counting pair list and weights for ``M``-fold symmetry.
+
+    ``curves[0:B]`` are the generators and every later curve is an isometric
+    image of one of them. The full sum over unordered pairs equals ``M`` copies
+    of each generator-generator pair plus ``M / 2`` copies of each
+    generator-image pair, so only those ``B (B - 1) / 2 + B (N - B)`` pairs are
+    visited. Returns ``(set_pairs, pair_weights, B, M)``.
+    """
+    if isinstance(num_basecurves, bool) or not isinstance(num_basecurves, Integral):
+        raise ValueError(
+            f"num_basecurves must be an integer; got {num_basecurves!r}"
+        )
+    base_count = int(num_basecurves)
+    curve_count = int(curve_count)
+    if not 1 <= base_count <= curve_count:
+        raise ValueError(
+            f"num_basecurves must lie in [1, {curve_count}]; got {num_basecurves!r}"
+        )
+    if curve_count % base_count:
+        raise ValueError(
+            f"num_basecurves must divide the curve count {curve_count}; "
+            f"got {num_basecurves!r}"
+        )
+    copies = curve_count // base_count
+    if copies == 1:
+        return (
+            [(i, j) for i in range(curve_count) for j in range(i)],
+            None,
+            base_count,
+            copies,
+        )
+    pairs = [(b1, b2) for b1 in range(base_count) for b2 in range(b1)]
+    weights = [float(copies)] * len(pairs)
+    image_pairs = [
+        (base, image)
+        for base in range(base_count)
+        for image in range(base_count, curve_count)
+    ]
+    pairs.extend(image_pairs)
+    weights.extend([0.5 * float(copies)] * len(image_pairs))
+    return pairs, weights, base_count, copies
+
+
 def smooth_min_curve_curve_signed_constraint(
     curves,
     minimum_distance,
     temperature,
     objective_optimizable,
+    *,
+    num_basecurves: Optional[int] = None,
 ):
     """Signed ``minimum_distance - min_{i<j} dist(curve_i, curve_j)`` over the
     curves' quadrature points.
 
     Fewer than two curves has no pair, so it returns ``-minimum_distance`` and a
     zero gradient.
+
+    ``num_basecurves`` optionally states that ``curves[0:B]`` generate an exact
+    ``M = len(curves) / B``-fold isometric symmetry group and the remaining
+    curves are its images. The same log-sum-exp value and gradient are then
+    obtained from the symmetry-reduced pair list (``B (B - 1) / 2`` pairs at
+    weight ``M`` and ``B (N - B)`` pairs at weight ``M / 2``), differentiating
+    through the image curves' base-curve dependencies as before. ``None`` keeps
+    the all-pairs behavior unchanged.
     """
     temperature = require_smoothing_temperature(temperature)
     curve_points = [require_sample_coordinates(curve.gamma()) for curve in curves]
-    if len(curves) < 2:
-        return _no_pair_result(minimum_distance, objective_optimizable)
+    pair_weights = None
+    set_pairs = None
+    if num_basecurves is not None:
+        set_pairs, pair_weights, _base_count, copies = _symmetry_reduced_pairs(
+            len(curves), num_basecurves
+        )
+        if copies == 1:
+            set_pairs = None
+    if set_pairs is None:
+        if len(curves) < 2:
+            return _no_pair_result(minimum_distance, objective_optimizable)
+        set_pairs = [(i, j) for i in range(len(curve_points)) for j in range(i)]
     hard_min, smooth_min, point_gradients = soft_min_pair_distance(
         curve_points,
-        [(i, j) for i in range(len(curve_points)) for j in range(i)],
+        set_pairs,
         temperature,
+        pair_weights=pair_weights,
     )
     grad = _gradient_over_free_dofs(
         _curve_derivative(curves, point_gradients), objective_optimizable
