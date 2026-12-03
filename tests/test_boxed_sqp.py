@@ -275,6 +275,18 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
             )
             self.assertTrue(np.all(np.isfinite(w_milp_ov.multipliers)))
             self.assertTrue(np.isfinite(w_milp_ov.stationarity_norm))
+            # Opposite-sign extreme bounds (x=1e308, bounds=(-1e308, 1e308)) must not warn.
+            for cv, cg in (([0.0], [[1.0]]), ([], [])):
+                w_bnd_hi = nonnegative_kkt_witness(
+                    [1.0], cv, cg, x=[1e308], base_bounds=[(-1e308, 1e308)]
+                )
+                self.assertTrue(np.isfinite(w_bnd_hi.stationarity_norm))
+            r_bnd_hi = minimize_boxed_sqp(
+                [1e308], [], lambda x: ALMPhysics(1.0, [1e-308], [], []),
+                SQPSettings(max_outer_steps=1, max_physics_evals=2),
+                base_bounds=[(-1e308, 1e308)],
+            )
+            self.assertTrue(np.all(np.isfinite(r_bnd_hi.x)))
 
     def test_settings_inputs_and_result_dataclass_validation(self) -> None:
         for kwargs in (

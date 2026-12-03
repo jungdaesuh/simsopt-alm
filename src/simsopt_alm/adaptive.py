@@ -1239,6 +1239,16 @@ def _complementarity_dot(shift_vec: np.ndarray, slack_vec: np.ndarray) -> float:
     return _exact_dot(s_arr[pos], k_arr[pos], 0.0)
 
 
+def _safe_bound_projected_gradient(
+    gradient,
+    x,
+    bounds: Optional[Sequence[Tuple[Optional[float], Optional[float]]]],
+) -> np.ndarray:
+    """Overflow-safe wrapper around ``_bound_projected_gradient``."""
+    with np.errstate(over="ignore", under="ignore"):
+        return _bound_projected_gradient(gradient, x, bounds)
+
+
 def _safe_l2_norm(vec: np.ndarray) -> float:
     """Overflow- and underflow-safe Euclidean norm of a 1D real vector."""
     arr = np.asarray(vec, dtype=float).reshape(-1)
@@ -1412,7 +1422,7 @@ def _measure(
             axis=0,
         )
         grad = _exact_linear_residual(grad, grads.T, shift[active])
-    projected = _bound_projected_gradient(grad, x_phys, base_bounds)
+    projected = _safe_bound_projected_gradient(grad, x_phys, base_bounds)
     complementarity = _complementarity_dot(
         shift[active], np.maximum(0.0, -solver_smooth[active])
     )
@@ -2054,7 +2064,7 @@ def minimize_adaptive_alm(
                 )
             if physical_bounds is not None:
                 stat_scaled = _safe_l2_norm(
-                    _bound_projected_gradient(
+                    _safe_bound_projected_gradient(
                         norm_grad, measure_dict["x_phys"], physical_bounds
                     )
                 )
@@ -2576,7 +2586,7 @@ def minimize_adaptive_alm(
                         )
                     if physical_bounds is not None:
                         stationarity_for_gate = _safe_l2_norm(
-                            _bound_projected_gradient(
+                            _safe_bound_projected_gradient(
                                 norm_grad, x_trial, physical_bounds
                             )
                         )

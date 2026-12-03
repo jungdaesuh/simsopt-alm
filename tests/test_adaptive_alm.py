@@ -282,6 +282,13 @@ class AdaptiveALMTests(unittest.TestCase):
             )
             self.assertTrue(np.isfinite(r_pen.complementarity_gap))
             self.assertTrue(np.isfinite(r_pen.stationarity_norm))
+            # Opposite-sign extreme bounds must not warn on projected gradient.
+            r_bnd_hi = minimize_adaptive_alm(
+                [1e308], [], lambda x: ALMPhysics(1.0, [1e-308], [], []),
+                AdaptiveALMSettings(max_outer_iterations=1, max_physics_evals=2),
+                base_bounds=[(-1e308, 1e308)],
+            )
+            self.assertTrue(np.all(np.isfinite(r_bnd_hi.x)))
 
     def test_settings_inputs_and_result_dataclass_validation(self):
         for kwargs in (

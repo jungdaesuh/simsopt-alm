@@ -33,7 +33,6 @@ from scipy.optimize import (
 )
 from scipy.sparse import csc_matrix
 
-from ._src.alm_math import _bound_projected_gradient
 from ._src.problem.physics import ALMPhysics
 from ._src.public_api import set_module
 from .adaptive import (
@@ -50,6 +49,7 @@ from .adaptive import (
     _normalize_base_bounds,
     _real_array,
     _run_topological_check,
+    _safe_bound_projected_gradient,
     _safe_col_norms,
     _safe_l2_norm,
     _validate_constraint_margins as _validate_margins,
@@ -1283,10 +1283,12 @@ def _polish_clip_pattern(
         f_res = _safe_l2_norm(r_full[free_rows])
         viol = 0.0
         if np.any(hi_con):
-            hi_gap = hi_diff[hi_con] - r_full[hi_con]
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                hi_gap = hi_diff[hi_con] - r_full[hi_con]
             viol = max(viol, float(np.max(np.maximum(0.0, hi_gap))))
         if np.any(lo_con):
-            lo_gap = r_full[lo_con] - lo_diff[lo_con]
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                lo_gap = r_full[lo_con] - lo_diff[lo_con]
             viol = max(viol, float(np.max(np.maximum(0.0, lo_gap))))
         comp_v = _exact_dot(constraint_slack, u_vec, 0.0)
         comp_ok = complementarity_tol is None or comp_v <= complementarity_tol
@@ -1410,27 +1412,33 @@ def _polish_clip_pattern(
                 viol_scale = 0.0
                 hi_rems: List[Tuple[int, float]] = []
                 for idx in np.flatnonzero(hi_con):
-                    rem_i = float(
-                        _exact_dot(
-                            active_constraint_matrix[idx],
-                            u_anchor,
-                            float(grad[idx]),
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        rem_i = float(
+                            _exact_dot(
+                                active_constraint_matrix[idx],
+                                u_anchor,
+                                float(grad[idx]),
+                            )
+                            - float(hi_diff[idx])
                         )
-                        - hi_diff[idx]
-                    )
+                    if not np.isfinite(rem_i):
+                        return None
                     hi_rems.append((int(idx), rem_i))
                     if rem_i < 0.0:
                         viol_scale = max(viol_scale, -rem_i)
                 lo_rems: List[Tuple[int, float]] = []
                 for idx in np.flatnonzero(lo_con):
-                    rem_i = float(
-                        lo_diff[idx]
-                        - _exact_dot(
-                            active_constraint_matrix[idx],
-                            u_anchor,
-                            float(grad[idx]),
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        rem_i = float(
+                            float(lo_diff[idx])
+                            - _exact_dot(
+                                active_constraint_matrix[idx],
+                                u_anchor,
+                                float(grad[idx]),
+                            )
                         )
-                    )
+                    if not np.isfinite(rem_i):
+                        return None
                     lo_rems.append((int(idx), rem_i))
                     if rem_i < 0.0:
                         viol_scale = max(viol_scale, -rem_i)
@@ -2186,13 +2194,13 @@ def _fit_nonnegative_kkt_witness(
         if scale_r == 1.0:
             scaled_r = residual
         else:
-            with np.errstate(over="ignore"):
+            with np.errstate(over="ignore", under="ignore", divide="ignore"):
                 scaled_r = residual / scale_r
         if checked_bounds is None:
             return _safe_l2_norm(scaled_r)
         x_array, bounds = checked_bounds
         return _safe_l2_norm(
-            _bound_projected_gradient(scaled_r, x_array, bounds)
+            _safe_bound_projected_gradient(scaled_r, x_array, bounds)
         )
 
     # Fast path: without active rows (or in zero dimensions) every multiplier is
@@ -2252,19 +2260,20 @@ def _fit_nonnegative_kkt_witness(
     bound_columns: List[np.ndarray] = []
     if checked_bounds is not None:
         x_array, bounds = checked_bounds
-        for i, (lo_i, hi_i) in enumerate(bounds):
-            if lo_i is not None and np.isfinite(lo_i):
-                lo_tol = 1e-12 * max(1.0, abs(float(lo_i)))
-                if x_array[i] <= lo_i + lo_tol:
-                    col = np.zeros(dimension, dtype=float)
-                    col[i] = -1.0
-                    bound_columns.append(col)
-            if hi_i is not None and np.isfinite(hi_i):
-                hi_tol = 1e-12 * max(1.0, abs(float(hi_i)))
-                if x_array[i] >= hi_i - hi_tol:
-                    col = np.zeros(dimension, dtype=float)
-                    col[i] = 1.0
-                    bound_columns.append(col)
+        with np.errstate(over="ignore", under="ignore"):
+            for i, (lo_i, hi_i) in enumerate(bounds):
+                if lo_i is not None and np.isfinite(lo_i):
+                    lo_tol = 1e-12 * max(1.0, abs(float(lo_i)))
+                    if x_array[i] <= lo_i + lo_tol:
+                        col = np.zeros(dimension, dtype=float)
+                        col[i] = -1.0
+                        bound_columns.append(col)
+                if hi_i is not None and np.isfinite(hi_i):
+                    hi_tol = 1e-12 * max(1.0, abs(float(hi_i)))
+                    if x_array[i] >= hi_i - hi_tol:
+                        col = np.zeros(dimension, dtype=float)
+                        col[i] = 1.0
+                        bound_columns.append(col)
 
     active_constraint_matrix = np.column_stack(
         [rows[index] for index in active_indices]
@@ -2304,20 +2313,21 @@ def _fit_nonnegative_kkt_witness(
         free_ref_fit = np.ones(dimension, dtype=bool)
     else:
         x_rf, bounds_rf = checked_bounds
-        lo_ref_fit = np.array(
-            [
-                -np.inf if ub_i is None else x_rf[i] - ub_i
-                for i, (_lb_i, ub_i) in enumerate(bounds_rf)
-            ],
-            dtype=float,
-        )
-        hi_ref_fit = np.array(
-            [
-                np.inf if lb_i is None else x_rf[i] - lb_i
-                for i, (lb_i, _ub_i) in enumerate(bounds_rf)
-            ],
-            dtype=float,
-        )
+        with np.errstate(over="ignore", under="ignore"):
+            lo_ref_fit = np.array(
+                [
+                    -np.inf if ub_i is None else float(x_rf[i]) - float(ub_i)
+                    for i, (_lb_i, ub_i) in enumerate(bounds_rf)
+                ],
+                dtype=float,
+            )
+            hi_ref_fit = np.array(
+                [
+                    np.inf if lb_i is None else float(x_rf[i]) - float(lb_i)
+                    for i, (lb_i, _ub_i) in enumerate(bounds_rf)
+                ],
+                dtype=float,
+            )
         free_ref_fit = (lo_ref_fit < 0.0) & (hi_ref_fit > 0.0)
 
     def _is_better_metrics(
@@ -3216,20 +3226,21 @@ def _fit_nonnegative_kkt_witness(
                 free_ref = np.ones(grad.size, dtype=bool)
             else:
                 x_ref, bounds_ref = checked_bounds
-                lo_ref = np.array(
-                    [
-                        -np.inf if ub_i is None else x_ref[i] - ub_i
-                        for i, (_lb_i, ub_i) in enumerate(bounds_ref)
-                    ],
-                    dtype=float,
-                )
-                hi_ref = np.array(
-                    [
-                        np.inf if lb_i is None else x_ref[i] - lb_i
-                        for i, (lb_i, _ub_i) in enumerate(bounds_ref)
-                    ],
-                    dtype=float,
-                )
+                with np.errstate(over="ignore", under="ignore"):
+                    lo_ref = np.array(
+                        [
+                            -np.inf if ub_i is None else float(x_ref[i]) - float(ub_i)
+                            for i, (_lb_i, ub_i) in enumerate(bounds_ref)
+                        ],
+                        dtype=float,
+                    )
+                    hi_ref = np.array(
+                        [
+                            np.inf if lb_i is None else float(x_ref[i]) - float(lb_i)
+                            for i, (lb_i, _ub_i) in enumerate(bounds_ref)
+                        ],
+                        dtype=float,
+                    )
                 r_cur = _exact_linear_residual(
                     grad, active_constraint_matrix, u_best_active
                 )
