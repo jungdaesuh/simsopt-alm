@@ -736,14 +736,19 @@ def nonnegative_kkt_witness(
             return u_cand, s_c, c_c
 
         u_proj, stat_proj, comp_proj = _run_proj_from(v_start)
-        if stat_proj > (0.0 if stationarity_tol is None else stationarity_tol):
-            r_cur = g_scaled + a_scaled @ np.where(
-                v_scale > 0.0, u_proj / v_scale, 0.0
-            )
-            clipped_hi = np.flatnonzero(r_cur > hi_scaled)
-            clipped_lo = np.flatnonzero(r_cur < lo_scaled)
-            escape_seeds: List[np.ndarray] = []
-            for j in range(min(n_active, 8)):
+        stat_target = 0.0 if stationarity_tol is None else stationarity_tol
+        for _sweep in range(2):
+            if stat_proj <= stat_target and (
+                complementarity_tol is None or comp_proj <= complementarity_tol
+            ):
+                break
+            improved_in_sweep = False
+            for j in range(n_active):
+                r_cur = g_scaled + a_scaled @ np.where(
+                    v_scale > 0.0, u_proj / v_scale, 0.0
+                )
+                clipped_hi = np.flatnonzero(r_cur > hi_scaled)
+                clipped_lo = np.flatnonzero(r_cur < lo_scaled)
                 col_j = a_scaled[:, j]
                 cand_steps = []
                 for idx in clipped_hi:
@@ -752,11 +757,10 @@ def nonnegative_kkt_witness(
                 for idx in clipped_lo:
                     if col_j[idx] > 1e-15:
                         cand_steps.append(-r_cur[idx] / col_j[idx])
-                if cand_steps:
-                    seed_v = np.where(v_scale > 0.0, u_proj / v_scale, 0.0)
-                    seed_v[j] += float(min(cand_steps))
-                    escape_seeds.append(seed_v)
-            for seed_v in escape_seeds:
+                if not cand_steps:
+                    continue
+                seed_v = np.where(v_scale > 0.0, u_proj / v_scale, 0.0)
+                seed_v[j] += float(min(cand_steps))
                 u_esc, stat_esc, comp_esc = _run_proj_from(seed_v)
                 esc_ok = (
                     (stationarity_tol is None or stat_esc <= stationarity_tol)
@@ -777,6 +781,11 @@ def nonnegative_kkt_witness(
                     and (stat_esc, comp_esc) < (stat_proj, comp_proj)
                 ):
                     u_proj, stat_proj, comp_proj = u_esc, stat_esc, comp_esc
+                    improved_in_sweep = True
+                    if esc_ok:
+                        break
+            if not improved_in_sweep:
+                break
         proj_ok = (
             (stationarity_tol is None or stat_proj <= stationarity_tol)
             and (

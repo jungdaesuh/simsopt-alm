@@ -1462,6 +1462,60 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
             self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
             self.assertLessEqual(res.kkt_witness.complementarity_gap, 1e-6)
 
+        # R7-F01: >8 identical rows before the useful row (both orders).
+        for rows_list in (
+            [np.array([1.0, 1.0])] * 8 + [np.array([1.0, -1.0])],
+            [np.array([1.0, -1.0])] + [np.array([1.0, 1.0])] * 8,
+        ):
+            x0_arr = np.array([8e-7, 8e-7])
+            grad_arr = np.array([10.0, 10.0])
+            res = minimize_boxed_sqp(
+                x0_arr,
+                [f"c{i}" for i in range(9)],
+                lambda x, r_tuple=tuple(rows_list), g0=grad_arr, x_ref=x0_arr: ALMPhysics(
+                    base_value=float(1.0 + np.dot(g0, x - x_ref)),
+                    base_grad=g0.copy(),
+                    constraint_values=np.array([float(np.dot(r, x - x_ref)) for r in r_tuple]),
+                    constraint_grads=r_tuple,
+                ),
+                SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+                base_bounds=[(0.0, None), (0.0, None)],
+            )
+            self.assertTrue(res.success, res.message)
+            self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
+
+        # R7-F02: accumulating escape directions across multiple constraints (lower & upper).
+        for bound_pair, x_init, grad_vec, rows_tuple in (
+            (
+                [(0.0, None)] * 3,
+                [8e-7] * 3,
+                [10.0] * 3,
+                (np.array([1.0, -1.0, 0.0]), np.array([1.0, 0.0, -1.0])),
+            ),
+            (
+                [(None, 0.0)] * 3,
+                [-8e-7] * 3,
+                [-10.0] * 3,
+                (np.array([-1.0, 1.0, 0.0]), np.array([-1.0, 0.0, 1.0])),
+            ),
+        ):
+            x0_arr = np.array(x_init)
+            grad_arr = np.array(grad_vec)
+            res = minimize_boxed_sqp(
+                x0_arr,
+                ["c0", "c1"],
+                lambda x, r_tuple=rows_tuple, g0=grad_arr, x_ref=x0_arr: ALMPhysics(
+                    base_value=float(1.0 + np.dot(g0, x - x_ref)),
+                    base_grad=g0.copy(),
+                    constraint_values=np.array([float(np.dot(r, x - x_ref)) for r in r_tuple]),
+                    constraint_grads=r_tuple,
+                ),
+                SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+                base_bounds=bound_pair,
+            )
+            self.assertTrue(res.success, res.message)
+            self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()
