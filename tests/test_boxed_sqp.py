@@ -1388,6 +1388,56 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
             self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
             self.assertLessEqual(res.kkt_witness.complementarity_gap, 1e-6)
 
+        # R5-F01: exact bound-projected KKT tradeoff across multiple near-bound coordinates.
+        for bound_pair, x_init, grad_vec, row_vec in (
+            (
+                [(None, None), (0.0, None), (0.0, None)],
+                [0.0, 8e-7, 8e-7],
+                [-1.0, 10.0, -1.0 + 7e-7],
+                [1.0, -1.0, 1.0],
+            ),
+            (
+                [(None, None), (None, 0.0), (None, 0.0)],
+                [0.0, -8e-7, -8e-7],
+                [-1.0, -10.0, -1.0 + 7e-7],
+                [1.0, 1.0, 1.0],
+            ),
+        ):
+            x0_arr = np.array(x_init)
+            grad_arr = np.array(grad_vec)
+            row_arr = np.array(row_vec)
+            res = minimize_boxed_sqp(
+                x0_arr,
+                ["g"],
+                lambda x, g0=grad_arr, r0=row_arr, x_ref=x0_arr: ALMPhysics(
+                    base_value=float(1.0 + np.dot(g0, x - x_ref)),
+                    base_grad=g0.copy(),
+                    constraint_values=np.array([float(np.dot(r0, x - x_ref))]),
+                    constraint_grads=(r0.copy(),),
+                ),
+                SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+                base_bounds=bound_pair,
+            )
+            self.assertTrue(res.success, res.message)
+            self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
+            self.assertLessEqual(res.kkt_witness.complementarity_gap, 1e-6)
+
+        # R5-F02: large objective scale must not report success while physical
+        # complementarity exceeds feasibility_tol.
+        r5_2 = minimize_boxed_sqp(
+            np.array([0.0]),
+            ["g"],
+            lambda x: ALMPhysics(
+                base_value=float(100.0 * (1.0 - x[0])),
+                base_grad=np.array([-100.0]),
+                constraint_values=np.array([float(x[0] - 1e-7)]),
+                constraint_grads=(np.array([1.0]),),
+            ),
+            SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+        )
+        self.assertFalse(r5_2.success)
+        self.assertGreater(r5_2.kkt_witness.complementarity_gap, 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

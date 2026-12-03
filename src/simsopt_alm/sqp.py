@@ -628,43 +628,123 @@ def nonnegative_kkt_witness(
         stat_best > (0.0 if stationarity_tol is None else stationarity_tol)
         or (complementarity_tol is not None and comp_best > complementarity_tol)
     ):
-        band = active_tol_f if stationarity_tol is None else stationarity_tol
-        near_columns: List[np.ndarray] = []
         x_array, bounds = checked_bounds
-        for i, (lo_i, hi_i) in enumerate(bounds):
-            if lo_i is not None and np.isfinite(lo_i):
-                lo_tol = max(1e-12 * max(1.0, abs(float(lo_i))), band)
-                if x_array[i] <= lo_i + lo_tol:
-                    col = np.zeros(dimension, dtype=float)
-                    col[i] = -1.0
-                    near_columns.append(col)
-            if hi_i is not None and np.isfinite(hi_i):
-                hi_tol = max(1e-12 * max(1.0, abs(float(hi_i))), band)
-                if x_array[i] >= hi_i - hi_tol:
-                    col = np.zeros(dimension, dtype=float)
-                    col[i] = 1.0
-                    near_columns.append(col)
-        if len(near_columns) > len(bound_columns):
-            u_near, stat_near, comp_near = _solve_fit(near_columns)
-            near_ok = (
-                (stationarity_tol is None or stat_near <= stationarity_tol)
-                and (
-                    complementarity_tol is None
-                    or comp_near <= complementarity_tol
-                )
+        lo_diff = np.array(
+            [
+                -np.inf if hi_i is None else float(x_array[i]) - float(hi_i)
+                for i, (_, hi_i) in enumerate(bounds)
+            ],
+            dtype=float,
+        )
+        hi_diff = np.array(
+            [
+                np.inf if lo_i is None else float(x_array[i]) - float(lo_i)
+                for i, (lo_i, _) in enumerate(bounds)
+            ],
+            dtype=float,
+        )
+        grad_norm_val = float(np.linalg.norm(grad))
+        g_scale = grad_norm_val if grad_norm_val > 1e-30 else 1.0
+        row_norms = np.linalg.norm(active_constraint_matrix, axis=0)
+        row_scale = np.where(row_norms > 1e-30, row_norms, 1.0)
+        v_scale = g_scale / row_scale
+        a_scaled = active_constraint_matrix / row_scale[np.newaxis, :]
+        g_scaled = grad / g_scale
+        lo_scaled = lo_diff / g_scale
+        hi_scaled = hi_diff / g_scale
+
+        v_start = np.where(
+            v_scale > 0.0, u_best[:n_active] / v_scale, 0.0
+        )
+        if complementarity_tol is not None:
+            pos_c_slack = constraint_slack > 0.0
+            slack_scaled = constraint_slack * v_scale
+            s_dot = float(np.dot(slack_scaled, v_start))
+            if s_dot > complementarity_tol and s_dot > 0.0:
+                v_start[pos_c_slack] *= complementarity_tol / s_dot
+            c_scale = (
+                complementarity_tol if complementarity_tol > 1e-30 else 1.0
             )
-            best_ok = (
-                (stationarity_tol is None or stat_best <= stationarity_tol)
-                and (
-                    complementarity_tol is None
-                    or comp_best <= complementarity_tol
-                )
+            ub_v = np.full(n_active, np.inf, dtype=float)
+            ub_v[pos_c_slack] = complementarity_tol / slack_scaled[pos_c_slack]
+            proj_bounds = [
+                (0.0, None if not np.isfinite(ub_i) else float(ub_i))
+                for ub_i in ub_v
+            ]
+            proj_constraints = (
+                {
+                    "type": "ineq",
+                    "fun": lambda v_vec: (
+                        complementarity_tol
+                        - float(np.dot(slack_scaled, v_vec))
+                    )
+                    / c_scale,
+                    "jac": lambda _v_vec: -slack_scaled / c_scale,
+                },
             )
-            if (near_ok and not best_ok) or (
-                near_ok == best_ok
-                and (stat_near, comp_near) < (stat_best, comp_best)
-            ):
-                u_best = u_near
+        else:
+            proj_bounds = [(0.0, None)] * n_active
+            proj_constraints = ()
+
+        def _proj_obj(v_vec):
+            r_vec = g_scaled + a_scaled @ v_vec
+            clipped = np.clip(r_vec, lo_scaled, hi_scaled)
+            return 0.5 * float(np.dot(clipped, clipped))
+
+        def _proj_grad(v_vec):
+            r_vec = g_scaled + a_scaled @ v_vec
+            clipped = np.clip(r_vec, lo_scaled, hi_scaled)
+            interior = (r_vec > lo_scaled) & (r_vec < hi_scaled)
+            return a_scaled.T @ np.where(interior, clipped, 0.0)
+
+        try:
+            proj_res = minimize(
+                _proj_obj,
+                v_start,
+                jac=_proj_grad,
+                bounds=proj_bounds,
+                constraints=proj_constraints,
+                method="SLSQP",
+                options={"maxiter": 200, "ftol": 1e-15},
+            )
+            if proj_res.x is not None:
+                u_proj = np.maximum(
+                    0.0, np.asarray(proj_res.x, dtype=float) * v_scale
+                )
+            else:
+                u_proj = np.maximum(0.0, v_start * v_scale)
+        except (RuntimeError, ValueError):
+            u_proj = np.maximum(0.0, v_start * v_scale)
+
+        if complementarity_tol is not None:
+            pos_c_slack = constraint_slack > 0.0
+            s_dot = float(np.dot(constraint_slack, u_proj))
+            if s_dot > complementarity_tol and s_dot > 0.0:
+                scale = np.nextafter(complementarity_tol / s_dot, 0.0)
+                u_proj[pos_c_slack] *= max(0.0, float(scale))
+                if float(np.dot(constraint_slack, u_proj)) > complementarity_tol:
+                    u_proj[pos_c_slack] *= 1.0 - 1e-14
+
+        stat_proj, comp_proj = _metrics(u_proj)
+        proj_ok = (
+            (stationarity_tol is None or stat_proj <= stationarity_tol)
+            and (
+                complementarity_tol is None
+                or comp_proj <= complementarity_tol
+            )
+        )
+        best_ok = (
+            (stationarity_tol is None or stat_best <= stationarity_tol)
+            and (
+                complementarity_tol is None
+                or comp_best <= complementarity_tol
+            )
+        )
+        if (proj_ok and not best_ok) or (
+            proj_ok == best_ok
+            and (stat_proj, comp_proj) < (stat_best, comp_best)
+        ):
+            u_best = u_proj
 
     return _witness(u_best)
 
@@ -1116,6 +1196,7 @@ def minimize_boxed_sqp(
     )
     eff_stationarity_tol = float(settings.stationarity_tol)
     eff_comp_tol = float(settings.feasibility_tol)
+    shifted_comp_tol = eff_comp_tol / max(1.0, initial_reference)
     if settings.max_objective_drift is not None:
         drift_limit[0] = initial_objective + abs(initial_objective) * float(
             settings.max_objective_drift
@@ -1170,7 +1251,9 @@ def minimize_boxed_sqp(
                 if apply_margins
                 else eff_stationarity_tol * initial_reference
             ),
-            complementarity_tol=eff_comp_tol,
+            complementarity_tol=(
+                shifted_comp_tol if apply_margins else eff_comp_tol
+            ),
         )
         full_multipliers = np.zeros(count, dtype=float)
         if smooth_idx_arr.size > 0:
@@ -1222,7 +1305,7 @@ def minimize_boxed_sqp(
         if (
             feasible_now
             and current_witness.stationarity_norm <= eff_stationarity_tol
-            and current_witness.complementarity_gap <= eff_comp_tol
+            and current_witness.complementarity_gap <= shifted_comp_tol
         ):
             termination_reason = "converged"
             termination_message = "hard-feasible, topologically valid KKT point"
@@ -1523,7 +1606,7 @@ def minimize_boxed_sqp(
                 )
                 if (
                     step_witness.stationarity_norm <= eff_stationarity_tol
-                    and step_witness.complementarity_gap <= eff_comp_tol
+                    and step_witness.complementarity_gap <= shifted_comp_tol
                 ):
                     termination_reason = "converged"
                     termination_message = (
@@ -1559,7 +1642,7 @@ def minimize_boxed_sqp(
                     <= settings.feasibility_tol
                     and current_topological_ok
                     and floor_witness.stationarity_norm <= eff_stationarity_tol
-                    and floor_witness.complementarity_gap <= eff_comp_tol
+                    and floor_witness.complementarity_gap <= shifted_comp_tol
                 ):
                     termination_reason = "converged"
                     termination_message = (
@@ -1628,7 +1711,8 @@ def minimize_boxed_sqp(
         and max(ret_solver_hard, ret_solver_smooth) <= settings.feasibility_tol
         and returned_entry["topological_ok"]
         and shifted_returned_witness.stationarity_norm <= eff_stationarity_tol
-        and shifted_returned_witness.complementarity_gap <= eff_comp_tol
+        and shifted_returned_witness.complementarity_gap <= shifted_comp_tol
+        and witness.complementarity_gap <= eff_comp_tol
     )
 
     return SQPResult(
