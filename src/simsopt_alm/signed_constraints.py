@@ -36,8 +36,8 @@ curve, so no nonfinite gradient is returned.
 """
 
 import threading
-from numbers import Integral
-from typing import Dict, Optional
+from numbers import Integral, Real
+from typing import Dict, Mapping, Optional
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -108,10 +108,51 @@ def require_smoothing_temperature(temperature) -> float:
     return value
 
 
+def _is_real_scalar(item) -> bool:
+    if isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        return False
+    return isinstance(item, (Real, np.floating, np.integer))
+
+
+def _ordered_iterable(name: str, value) -> list:
+    """Materialize an ordered iterable, rejecting strings, bytes, mappings, and sets."""
+    if isinstance(value, (str, bytes, Mapping, set, frozenset)):
+        raise ValueError(f"{name} must be an ordered sequence")
+    try:
+        return list(value)
+    except TypeError as exc:
+        raise ValueError(f"{name} must be an ordered sequence") from exc
+
+
+def _require_real_float_array(name: str, values) -> np.ndarray:
+    """Convert numeric array-like to float64, rejecting strings, mappings, sets, and bools."""
+    if isinstance(values, (str, bytes, bool, np.bool_, Mapping, set, frozenset)):
+        raise ValueError(f"{name} must be a real numeric array")
+    if isinstance(values, np.ndarray):
+        raw = values
+    else:
+        try:
+            raw = np.asarray(values, dtype=object)
+        except Exception as exc:
+            raise ValueError(f"{name} must be a real numeric array") from exc
+    if raw.dtype.kind == "O":
+        flat = [item for item in raw.reshape(-1)]
+        for item in flat:
+            if not _is_real_scalar(item):
+                raise ValueError(f"{name} must contain real numbers")
+        try:
+            return np.array([float(item) for item in flat], dtype=float).reshape(raw.shape)
+        except OverflowError as exc:
+            raise ValueError(f"{name} must be finite") from exc
+    if raw.dtype.kind in ("f", "i", "u"):
+        return np.array(raw, dtype=float, copy=False)
+    raise ValueError(f"{name} must be a real numeric array")
+
+
 def require_sample_coordinates(points) -> np.ndarray:
     """``points`` as a float array; ``ValueError`` unless every coordinate is
     finite with ``|x| <= COORDINATE_BOUND``."""
-    array = np.asarray(points, dtype=float)
+    array = _require_real_float_array("sample coordinates", points)
     largest = float(np.max(np.abs(array), initial=0.0))
     if not largest <= COORDINATE_BOUND:
         raise ValueError(
@@ -125,10 +166,7 @@ def _validated_pair_weights(set_pairs, pair_weights):
     """``pair_weights`` as a tuple of positive finite floats, or ``None``."""
     if pair_weights is None:
         return None
-    raw = np.asarray(pair_weights)
-    if raw.dtype == np.bool_ or np.iscomplexobj(raw):
-        raise ValueError("pair_weights must be real finite positive numbers")
-    array = np.asarray(raw, dtype=float)
+    array = _require_real_float_array("pair_weights", pair_weights)
     if array.shape != (len(set_pairs),):
         raise ValueError(
             f"pair_weights must have shape ({len(set_pairs)},); got {array.shape}"
@@ -158,20 +196,30 @@ def soft_min_pair_distance(point_sets, set_pairs, temperature: float, *, pair_we
     shift the value by ``-T log(w)`` and leave the gradient unchanged.
     """
     temperature = require_smoothing_temperature(temperature)
-    point_sets = [require_sample_coordinates(points) for points in point_sets]
+    raw_point_sets = _ordered_iterable("point_sets", point_sets)
+    point_sets = [require_sample_coordinates(points) for points in raw_point_sets]
     for index, points in enumerate(point_sets):
         if points.ndim != 2 or points.shape[1] != 3 or len(points) == 0:
             raise ValueError(
                 f"point_sets[{index}] must have shape (n, 3) with n >= 1; got {points.shape}"
             )
-    set_pairs = tuple(set_pairs)
-    if not set_pairs:
+    raw_pairs = _ordered_iterable("set_pairs", set_pairs)
+    if not raw_pairs:
         raise ValueError("set_pairs must contain at least one index pair")
     n_sets = len(point_sets)
-    for index, pair in enumerate(set_pairs):
-        if len(pair) != 2:
+    normalized_pairs = []
+    for index, pair in enumerate(raw_pairs):
+        if isinstance(pair, (str, bytes, Mapping, set, frozenset)):
             raise ValueError(f"set_pairs[{index}] must be a (left, right) pair")
-        left_idx, right_idx = pair
+        try:
+            pair_items = tuple(pair)
+        except TypeError as exc:
+            raise ValueError(
+                f"set_pairs[{index}] must be a (left, right) pair"
+            ) from exc
+        if len(pair_items) != 2:
+            raise ValueError(f"set_pairs[{index}] must be a (left, right) pair")
+        left_idx, right_idx = pair_items
         if (
             isinstance(left_idx, (bool, np.bool_))
             or isinstance(right_idx, (bool, np.bool_))
@@ -180,6 +228,8 @@ def soft_min_pair_distance(point_sets, set_pairs, temperature: float, *, pair_we
             or not (0 <= int(left_idx) < n_sets and 0 <= int(right_idx) < n_sets)
         ):
             raise ValueError(f"set_pairs[{index}] indices out of range for {n_sets} point sets")
+        normalized_pairs.append((int(left_idx), int(right_idx)))
+    set_pairs = tuple(normalized_pairs)
     pair_weights = _validated_pair_weights(set_pairs, pair_weights)
     sparse = _sparse_pair_distance(point_sets, set_pairs, temperature, pair_weights)
     if sparse is not None:
@@ -424,7 +474,9 @@ def smooth_max_curvature_signed_constraint(
     temperature = require_smoothing_temperature(temperature)
     gamma = require_sample_coordinates(curve.gamma())
     kappa = _finite_curvature_output(
-        curve, "curvature", np.asarray(curve.kappa() if kappa is None else kappa, dtype=float)
+        curve,
+        "curvature",
+        _require_real_float_array("kappa", curve.kappa() if kappa is None else kappa),
     )
     if kappa.shape != (len(gamma),) or kappa.size == 0:
         raise ValueError(
@@ -514,7 +566,7 @@ def smooth_min_curve_curve_signed_constraint(
     """
     minimum_distance_f = _require_finite_scalar("minimum_distance", minimum_distance)
     temperature = require_smoothing_temperature(temperature)
-    curves = list(curves)
+    curves = _ordered_iterable("curves", curves)
     curve_points = [require_sample_coordinates(curve.gamma()) for curve in curves]
     pair_weights = None
     set_pairs = None
@@ -559,7 +611,7 @@ def smooth_min_curve_surface_signed_constraint(
     """
     minimum_distance_f = _require_finite_scalar("minimum_distance", minimum_distance)
     temperature = require_smoothing_temperature(temperature)
-    curves = list(curves)
+    curves = _ordered_iterable("curves", curves)
     surface_gamma = require_sample_coordinates(surface.gamma())
     point_sets = [require_sample_coordinates(curve.gamma()) for curve in curves]
     if not curves:

@@ -110,12 +110,25 @@ def _require_temperature(value):
     return temperature
 
 
+def _ordered_iterable(name: str, value) -> list:
+    """Materialize an ordered iterable, rejecting strings, bytes, mappings, and sets."""
+    if isinstance(value, (str, bytes, Mapping, set, frozenset)):
+        raise ValueError(f"{name} must be an ordered sequence")
+    try:
+        return list(value)
+    except TypeError as exc:
+        raise ValueError(f"{name} must be an ordered sequence") from exc
+
+
 def _require_finite_array(values, name, ndim=None):
     """``values`` as a finite float ``ndarray``; ``ValueError`` otherwise."""
-    if isinstance(values, (str, bytes, bool, np.bool_)):
+    if isinstance(values, (str, bytes, bool, np.bool_, Mapping, set, frozenset)):
         raise ValueError(f"{name} must be a real float array")
     try:
-        raw = np.asarray(values)
+        if isinstance(values, np.ndarray):
+            raw = values
+        else:
+            raw = np.asarray(values, dtype=object)
         if raw.dtype.kind == "O":
             flat = [item for item in raw.reshape(-1)]
             for item in flat:
@@ -247,15 +260,15 @@ def transfer_curve_and_current_dofs(
     coefficient or current shapes, or non-finite coefficients or currents.
     All vectors are checked before writing any destination.
     """
-    sources = list(src_curves)
-    destinations = list(dst_curves)
+    sources = _ordered_iterable("src_curves", src_curves)
+    destinations = _ordered_iterable("dst_curves", dst_curves)
     if len(sources) != len(destinations):
         raise ValueError(
             "src_curves and dst_curves must have the same length; got "
             f"{len(sources)} and {len(destinations)}"
         )
-    source_currents = list(src_currents)
-    destination_currents = list(dst_currents)
+    source_currents = _ordered_iterable("src_currents", src_currents)
+    destination_currents = _ordered_iterable("dst_currents", dst_currents)
     if len(source_currents) != len(destination_currents):
         raise ValueError(
             "src_currents and dst_currents must have the same length; got "
@@ -660,7 +673,7 @@ class ContinuationResult:
             self, "total_elapsed_s",
             _require_finite_float(self.total_elapsed_s, "total_elapsed_s", minimum=0),
         )
-        stages = tuple(self.stages)
+        stages = tuple(_ordered_iterable("stages", self.stages))
         for result in stages:
             if not isinstance(result, StageResult):
                 raise ValueError(
@@ -765,10 +778,7 @@ def run_continuation(
         raise ValueError("prolongate_x must be callable or None")
     if not isinstance(stop_on_stage_failure, (bool, np.bool_)):
         raise ValueError("stop_on_stage_failure must be a bool")
-    try:
-        stage_list = tuple(stages)
-    except TypeError:
-        raise ValueError("stages must be an iterable of ContinuationStage entries") from None
+    stage_list = tuple(_ordered_iterable("stages", stages))
     if not stage_list:
         raise ValueError("stages must contain at least one ContinuationStage")
     for stage in stage_list:

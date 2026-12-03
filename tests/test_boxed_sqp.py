@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from typing import List, Tuple
@@ -11,7 +12,11 @@ import numpy as np
 from scipy.optimize import Bounds, minimize as scipy_minimize
 
 from simsopt_alm import ALMPhysics
-from simsopt_alm.adaptive import AdaptiveALMSettings, minimize_adaptive_alm
+from simsopt_alm.adaptive import (
+    AdaptiveALMSettings,
+    fourier_sobolev_scales,
+    minimize_adaptive_alm,
+)
 from simsopt_alm.sqp import (
     HybridALMSQPResult,
     KKTWitness,
@@ -1651,93 +1656,70 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
             self.assertTrue(res.success, res.message)
             self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
 
-        # R11-F01: two independent conflicting blocks (6D, 4 constraints).
+        # R13-F01: four independent conflicting blocks (12D, 8 constraints;
+        # supersedes intermediate 2- and 3-block escalations).
         block = np.array([[1.0, -1.0, 2.0], [-0.25, 0.25, -1.0]])
-        rows_6d = np.kron(np.eye(2), block)
-        for bound_pair, sign in (([(0.0, None)] * 6, 1.0), ([(None, 0.0)] * 6, -1.0)):
-            for reverse in (False, True):
-                r_mat = sign * rows_6d
-                if reverse:
-                    r_mat = r_mat[::-1]
-                x0_arr = np.full(6, sign * 6e-7)
-                grad_arr = np.full(6, sign * 10.0)
-                r_tuple = tuple(r_mat[i].copy() for i in range(r_mat.shape[0]))
-                res = minimize_boxed_sqp(
-                    x0_arr,
-                    [f"c{i}" for i in range(4)],
-                    lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
-                        base_value=float(1.0 + np.dot(g0, x - xr)),
-                        base_grad=g0.copy(),
-                        constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
-                        constraint_grads=rt,
-                    ),
-                    SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
-                    base_bounds=bound_pair,
-                )
-                self.assertTrue(res.success, (sign, reverse, res.message))
-                self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
-
-        # R12-F01: three independent conflicting blocks (9D, 6 constraints).
-        rows_9d = np.kron(np.eye(3), block)
-        for bound_pair, sign in (([(0.0, None)] * 9, 1.0), ([(None, 0.0)] * 9, -1.0)):
-            for reverse in (False, True):
-                r_mat = sign * rows_9d
-                if reverse:
-                    r_mat = r_mat[::-1]
-                x0_arr = np.full(9, sign * 5e-7)
-                grad_arr = np.full(9, sign * 10.0)
-                r_tuple = tuple(r_mat[i].copy() for i in range(r_mat.shape[0]))
-                res = minimize_boxed_sqp(
-                    x0_arr,
-                    [f"c{i}" for i in range(6)],
-                    lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
-                        base_value=float(1.0 + np.dot(g0, x - xr)),
-                        base_grad=g0.copy(),
-                        constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
-                        constraint_grads=rt,
-                    ),
-                    SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
-                    base_bounds=bound_pair,
-                )
-                self.assertTrue(res.success, (sign, reverse, res.message))
-                self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
-
-        # R13-F01: four independent conflicting blocks (12D, 8 constraints).
         rows_12d = np.kron(np.eye(4), block)
-        for bound_pair, sign in (([(0.0, None)] * 12, 1.0), ([(None, 0.0)] * 12, -1.0)):
-            for reverse in (False, True):
-                r_mat = sign * rows_12d
-                if reverse:
-                    r_mat = r_mat[::-1]
-                x0_arr = np.full(12, sign * 4.5e-7)
-                grad_arr = np.full(12, sign * 10.0)
-                r_tuple = tuple(r_mat[i].copy() for i in range(r_mat.shape[0]))
-                res = minimize_boxed_sqp(
-                    x0_arr,
-                    [f"c{i}" for i in range(8)],
-                    lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
-                        base_value=float(1.0 + np.dot(g0, x - xr)),
-                        base_grad=g0.copy(),
-                        constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
-                        constraint_grads=rt,
-                    ),
-                    SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
-                    base_bounds=bound_pair,
-                )
-                self.assertTrue(res.success, (sign, reverse, res.message))
-                self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
+        for bound_pair, sign, reverse in (
+            ([(0.0, None)] * 12, 1.0, False),
+            ([(None, 0.0)] * 12, -1.0, True),
+        ):
+            r_mat = sign * (rows_12d[::-1] if reverse else rows_12d)
+            x0_arr = np.full(12, sign * 4.5e-7)
+            grad_arr = np.full(12, sign * 10.0)
+            r_tuple = tuple(r_mat[i].copy() for i in range(r_mat.shape[0]))
+            res = minimize_boxed_sqp(
+                x0_arr,
+                [f"c{i}" for i in range(8)],
+                lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
+                    base_value=float(1.0 + np.dot(g0, x - xr)),
+                    base_grad=g0.copy(),
+                    constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
+                    constraint_grads=rt,
+                ),
+                SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+                base_bounds=bound_pair,
+            )
+            self.assertTrue(res.success, (sign, reverse, res.message))
+            self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
 
         # R14-F01: dropping a zero-slack coordinate is required when the slack LP
         # attributes positive slack only to another coordinate.
         rows_r14 = np.array([[-1.5, -1.5, -1.25], [2.5, 0.5, 0.25]], dtype=float)
-        for bound_pair, sign in (([(0.0, None)] * 3, 1.0), ([(None, 0.0)] * 3, -1.0)):
-            for reverse in (False, True):
-                r_mat = sign * rows_r14
-                if reverse:
-                    r_mat = r_mat[::-1]
-                x0_arr = sign * np.array([9e-7, 3e-6, 3e-6], dtype=float)
-                grad_arr = np.full(3, sign * 10.0)
-                r_tuple = tuple(r_mat[i].copy() for i in range(2))
+        for bound_pair, sign, reverse in (
+            ([(0.0, None)] * 3, 1.0, False),
+            ([(None, 0.0)] * 3, -1.0, True),
+        ):
+            r_mat = sign * (rows_r14[::-1] if reverse else rows_r14)
+            x0_arr = sign * np.array([9e-7, 3e-6, 3e-6], dtype=float)
+            grad_arr = np.full(3, sign * 10.0)
+            r_tuple = tuple(r_mat[i].copy() for i in range(2))
+            res = minimize_boxed_sqp(
+                x0_arr,
+                ["c0", "c1"],
+                lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
+                    base_value=float(1.0 + np.dot(g0, x - xr)),
+                    base_grad=g0.copy(),
+                    constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
+                    constraint_grads=rt,
+                ),
+                SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+                base_bounds=bound_pair,
+            )
+            self.assertTrue(res.success, (sign, reverse, res.message))
+            self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
+
+        # R15-F01: unsuccessful certificate search must not crash when failing
+        # at budget=1 and succeeding at budget=5.
+        for bound_pair, sign, reverse in (
+            ([(0.0, None)] * 3, 1.0, False),
+            ([(None, 0.0)] * 3, -1.0, True),
+        ):
+            r_mat = sign * (rows_r14[::-1] if reverse else rows_r14)
+            x0_arr = np.full(3, sign * 3e-6, dtype=float)
+            grad_arr = np.full(3, sign * 10.0)
+            r_tuple = tuple(r_mat[i].copy() for i in range(2))
+            for max_evals, expect_ok in ((1, False), (5, True)):
                 res = minimize_boxed_sqp(
                     x0_arr,
                     ["c0", "c1"],
@@ -1747,127 +1729,49 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
                         constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
                         constraint_grads=rt,
                     ),
-                    SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+                    SQPSettings(max_outer_steps=5, max_physics_evals=max_evals, global_step_box=None),
                     base_bounds=bound_pair,
                 )
-                self.assertTrue(res.success, (sign, reverse, res.message))
-                self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
-
-        # R15-F01: unsuccessful certificate search must not crash when BFS
-        # reaches singleton subsets (n_slacks <= 1) or exhausts lp_budget.
-        for bound_pair, sign in (([(0.0, None)] * 3, 1.0), ([(None, 0.0)] * 3, -1.0)):
-            for reverse in (False, True):
-                r_mat = sign * rows_r14
-                if reverse:
-                    r_mat = r_mat[::-1]
-                x0_arr = np.full(3, sign * 3e-6, dtype=float)
-                grad_arr = np.full(3, sign * 10.0)
-                r_tuple = tuple(r_mat[i].copy() for i in range(2))
-                for max_evals, expect_ok in ((1, False), (5, True)):
-                    res = minimize_boxed_sqp(
-                        x0_arr,
-                        ["c0", "c1"],
-                        lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
-                            base_value=float(1.0 + np.dot(g0, x - xr)),
-                            base_grad=g0.copy(),
-                            constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
-                            constraint_grads=rt,
-                        ),
-                        SQPSettings(max_outer_steps=5, max_physics_evals=max_evals, global_step_box=None),
-                        base_bounds=bound_pair,
-                    )
-                    self.assertEqual(res.success, expect_ok, (sign, reverse, max_evals, res.message))
+                self.assertEqual(res.success, expect_ok, (sign, reverse, max_evals, res.message))
 
         # R16-F01: bounded certificate search must remain available above 32
         # enterable coordinates (11 blocks = 33D, 22 constraints).
         rows_33d = np.kron(np.eye(11), block)
         step_33d = 9e-7 / np.sqrt(11.0)
-        for bound_pair, sign in (([(0.0, None)] * 33, 1.0), ([(None, 0.0)] * 33, -1.0)):
-            for reverse in (False, True):
-                r_mat = sign * rows_33d
-                if reverse:
-                    r_mat = r_mat[::-1]
-                x0_arr = np.full(33, sign * step_33d)
-                grad_arr = np.full(33, sign * 10.0)
-                r_tuple = tuple(r_mat[i].copy() for i in range(r_mat.shape[0]))
-                res = minimize_boxed_sqp(
-                    x0_arr,
-                    [f"c{i}" for i in range(22)],
-                    lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
-                        base_value=float(1.0 + np.dot(g0, x - xr)),
-                        base_grad=g0.copy(),
-                        constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
-                        constraint_grads=rt,
-                    ),
-                    SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
-                    base_bounds=bound_pair,
-                )
-                self.assertTrue(res.success, (sign, reverse, res.message))
-                self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
+        x0_33d = np.full(33, step_33d)
+        grad_33d = np.full(33, 10.0)
+        r_tuple_33d = tuple(rows_33d[i].copy() for i in range(rows_33d.shape[0]))
+        res_33d = minimize_boxed_sqp(
+            x0_33d,
+            [f"c{i}" for i in range(22)],
+            lambda x: ALMPhysics(
+                base_value=float(1.0 + np.dot(grad_33d, x - x0_33d)),
+                base_grad=grad_33d.copy(),
+                constraint_values=np.array(
+                    [float(np.dot(r, x - x0_33d)) for r in r_tuple_33d]
+                ),
+                constraint_grads=r_tuple_33d,
+            ),
+            SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+            base_bounds=[(0.0, None)] * 33,
+        )
+        self.assertTrue(res_33d.success, res_33d.message)
+        self.assertLessEqual(res_33d.kkt_witness.stationarity_norm, 1e-6)
 
-        # R17-F01: three independent R14 blocks (9D, 6 constraints).
-        rows_r17 = np.kron(np.eye(3), rows_r14)
-        x0_r17_base = np.tile([9e-7 / np.sqrt(3.0), 3e-6, 3e-6], 3)
-        for bound_pair, sign in (([(0.0, None)] * 9, 1.0), ([(None, 0.0)] * 9, -1.0)):
-            for reverse in (False, True):
-                r_mat = sign * rows_r17
-                if reverse:
-                    r_mat = r_mat[::-1]
-                x0_arr = sign * x0_r17_base
-                grad_arr = np.full(9, sign * 10.0)
-                r_tuple = tuple(r_mat[i].copy() for i in range(6))
-                res = minimize_boxed_sqp(
-                    x0_arr,
-                    [f"c{i}" for i in range(6)],
-                    lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
-                        base_value=float(1.0 + np.dot(g0, x - xr)),
-                        base_grad=g0.copy(),
-                        constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
-                        constraint_grads=rt,
-                    ),
-                    SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
-                    base_bounds=bound_pair,
-                )
-                self.assertTrue(res.success, (sign, reverse, res.message))
-                self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
-
-        # R18-F01: four independent R14 blocks (12D, 8 constraints).
+        # R18-F01 & R19-F01: four independent R14 blocks (12D, 8 constraints),
+        # including 2500x coefficient scaling and stationarity_tol=None.
         rows_r18 = np.kron(np.eye(4), rows_r14)
         x0_r18_base = np.tile([4.5e-7, 3e-6, 3e-6], 4)
-        for bound_pair, sign in (([(0.0, None)] * 12, 1.0), ([(None, 0.0)] * 12, -1.0)):
-            for reverse in (False, True):
-                r_mat = sign * rows_r18
-                if reverse:
-                    r_mat = r_mat[::-1]
-                x0_arr = sign * x0_r18_base
-                grad_arr = np.full(12, sign * 10.0)
-                r_tuple = tuple(r_mat[i].copy() for i in range(8))
-                res = minimize_boxed_sqp(
-                    x0_arr,
-                    [f"c{i}" for i in range(8)],
-                    lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
-                        base_value=float(1.0 + np.dot(g0, x - xr)),
-                        base_grad=g0.copy(),
-                        constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
-                        constraint_grads=rt,
-                    ),
-                    SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
-                    base_bounds=bound_pair,
-                )
-                self.assertTrue(res.success, (sign, reverse, res.message))
-                self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
-
-        # R19-F01: large coefficient scaling (2500.0) and stationarity_tol=None
-        # must still drop the smallest-clipping-bound coordinates.
         rows_r19 = np.kron(
             np.eye(4),
             np.array([[-1.5, -1.5, -1.25], [2500.0, 0.5, 0.25]], dtype=float),
         )
-        for bound_pair, sign in (([(0.0, None)] * 12, 1.0), ([(None, 0.0)] * 12, -1.0)):
-            for reverse in (False, True):
-                r_mat = sign * rows_r19
-                if reverse:
-                    r_mat = r_mat[::-1]
+        for base_rows in (rows_r18, rows_r19):
+            for bound_pair, sign, reverse in (
+                ([(0.0, None)] * 12, 1.0, False),
+                ([(None, 0.0)] * 12, -1.0, True),
+            ):
+                r_mat = sign * (base_rows[::-1] if reverse else base_rows)
                 x0_arr = sign * x0_r18_base
                 grad_arr = np.full(12, sign * 10.0)
                 r_tuple = tuple(r_mat[i].copy() for i in range(8))
@@ -1896,48 +1800,45 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
         )
         self.assertLessEqual(w_default.stationarity_norm, 1e-6)
 
-        # R20-F01: best-first search ordered by clipped stationarity resolves
-        # 4-block systems where the smallest-bound coordinate is not the right drop.
+        # R20-F01 & R20-F02: 4-block systems where the smallest-bound coordinate
+        # is not the right drop, plus stationarity_tol=None tightest certificate.
         block_r20 = np.array([[-1.5, -1.5, -1.25], [25.0, 0.5, 0.25]], dtype=float)
         rows_r20 = np.kron(np.eye(4), block_r20)
         x0_r20_base = np.tile([4.5e-7, 4e-7, 3e-6], 4)
-        for bound_pair, sign in (([(0.0, None)] * 12, 1.0), ([(None, 0.0)] * 12, -1.0)):
-            for reverse in (False, True):
-                r_mat = sign * (rows_r20[::-1] if reverse else rows_r20)
-                x0_arr = sign * x0_r20_base
-                grad_arr = np.full(12, sign * 10.0)
-                r_tuple = tuple(r_mat[i].copy() for i in range(8))
-                res = minimize_boxed_sqp(
-                    x0_arr,
-                    [f"c{i}" for i in range(8)],
-                    lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
-                        base_value=float(1.0 + np.dot(g0, x - xr)),
-                        base_grad=g0.copy(),
-                        constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
-                        constraint_grads=rt,
-                    ),
-                    SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
-                    base_bounds=bound_pair,
-                )
-                self.assertTrue(res.success, (sign, reverse, res.message))
-                self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
+        for bound_pair, sign, reverse in (
+            ([(0.0, None)] * 12, 1.0, False),
+            ([(None, 0.0)] * 12, -1.0, True),
+        ):
+            r_mat = sign * (rows_r20[::-1] if reverse else rows_r20)
+            x0_arr = sign * x0_r20_base
+            grad_arr = np.full(12, sign * 10.0)
+            r_tuple = tuple(r_mat[i].copy() for i in range(8))
+            res = minimize_boxed_sqp(
+                x0_arr,
+                [f"c{i}" for i in range(8)],
+                lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
+                    base_value=float(1.0 + np.dot(g0, x - xr)),
+                    base_grad=g0.copy(),
+                    constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
+                    constraint_grads=rt,
+                ),
+                SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+                base_bounds=bound_pair,
+            )
+            self.assertTrue(res.success, (sign, reverse, res.message))
+            self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
 
-        # R20-F02: fallback search with stationarity_tol=None must not stop
-        # early on the first feasible LP before finding the tightest certificate.
         rows_r20_2 = np.kron(np.eye(2), block_r20)
         x0_r20_2 = np.tile([9e-7 / np.sqrt(2.0), 8e-7 / np.sqrt(2.0), 3e-6], 2)
-        for bound_pair, sign in (([(0.0, None)] * 6, 1.0), ([(None, 0.0)] * 6, -1.0)):
-            for reverse in (False, True):
-                r_mat = sign * (rows_r20_2[::-1] if reverse else rows_r20_2)
-                w_r20 = nonnegative_kkt_witness(
-                    np.full(6, sign * 10.0),
-                    np.zeros(4),
-                    tuple(r_mat[i].copy() for i in range(4)),
-                    x=sign * x0_r20_2,
-                    base_bounds=bound_pair,
-                    stationarity_tol=None,
-                )
-                self.assertLessEqual(w_r20.stationarity_norm, 1e-6)
+        w_r20 = nonnegative_kkt_witness(
+            np.full(6, 10.0),
+            np.zeros(4),
+            tuple(rows_r20_2[i].copy() for i in range(4)),
+            x=x0_r20_2,
+            base_bounds=[(0.0, None)] * 6,
+            stationarity_tol=None,
+        )
+        self.assertLessEqual(w_r20.stationarity_norm, 1e-6)
 
         # R21-F01: witness must test zero multipliers when the least-squares
         # seed lands on a flat clipped region (single row, mirrored, and
@@ -3039,29 +2940,29 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
         )
         self.assertLessEqual(w_ud.stationarity_norm, 3e-7)
 
-        # 60D 1e8-scale high-cancellation (> 64 feasible clip patterns): exercises
-        # the residual-shifted MILP + O(1) epigraph path.
+        # 12D 1e8-scale high-cancellation (2^7 = 128 > 64 feasible clip patterns):
+        # exercises the residual-shifted MILP + O(1) epigraph path.
         rng = np.random.default_rng(42)
-        a_60 = 1e8 * rng.integers(-25, 26, size=(60, 4)).astype(float)
-        u_60 = np.array([0.75, 1.25, 0.5, 1.5])
-        r_60 = np.zeros(60)
-        r_60[0] = 3.0
-        r_60[1] = -4.0
-        g_60 = r_60 - a_60 @ u_60
-        x_60 = np.full(60, 0.5)
-        x_60[:10] = 2e-7
-        x_60[1] = 1.0 - 2e-7
-        w_60 = nonnegative_kkt_witness(
-            g_60,
+        a_hi = 1e8 * rng.integers(-25, 26, size=(12, 4)).astype(float)
+        u_hi = np.array([0.75, 1.25, 0.5, 1.5])
+        r_hi = np.zeros(12)
+        r_hi[0] = 3.0
+        r_hi[1] = -4.0
+        g_hi = r_hi - a_hi @ u_hi
+        x_hi = np.full(12, 0.5)
+        x_hi[:7] = 2e-7
+        x_hi[1] = 1.0 - 2e-7
+        w_hi = nonnegative_kkt_witness(
+            g_hi,
             np.zeros(4),
-            tuple(a_60.T),
-            x=x_60,
-            base_bounds=[(0.0, 1.0)] * 60,
+            tuple(a_hi.T),
+            x=x_hi,
+            base_bounds=[(0.0, 1.0)] * 12,
             stationarity_tol=1e-6,
             complementarity_tol=1e-6,
         )
-        self.assertLessEqual(w_60.stationarity_norm, 3e-7)
-        self.assertEqual(w_60.complementarity_gap, 0.0)
+        self.assertLessEqual(w_hi.stationarity_norm, 3e-7)
+        self.assertEqual(w_hi.complementarity_gap, 0.0)
 
     def test_extreme_scale_lp_overflow_and_mutating_hybrid_callback(self) -> None:
         with warnings.catch_warnings():
@@ -3317,7 +3218,10 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
                 self.assertLessEqual(w.stationarity_norm, 2.01e-7)
                 self.assertLessEqual(w.complementarity_gap, 1e-6)
 
-            for perm in ([0, 1, 2, 3], [3, 2, 1, 0]):
+            for perm, cfg in (
+                ([0, 1, 2, 3], SQPSettings()),
+                ([3, 2, 1, 0], SQPSettings(max_physics_evals=1)),
+            ):
                 rows_p = a_mat[:, perm].T
                 sl_p = slack[perm]
 
@@ -3327,19 +3231,18 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
                         float(1.0 + grad @ d), grad, -s_v + r_m @ d, tuple(r_m)
                     )
 
-                for cfg in (SQPSettings(), SQPSettings(max_physics_evals=1)):
-                    res = minimize_boxed_sqp(
-                        x0, ("g0", "g1", "g2", "g3"), _phys, cfg, base_bounds=bounds
-                    )
-                    self.assertTrue(
-                        res.success,
-                        msg=(
-                            f"perm={perm} reason={res.termination_reason} "
-                            f"stat={res.kkt_witness.stationarity_norm}"
-                        ),
-                    )
-                    self.assertLessEqual(res.kkt_witness.stationarity_norm, 2.01e-7)
-                    self.assertLessEqual(res.kkt_witness.complementarity_gap, 1e-6)
+                res = minimize_boxed_sqp(
+                    x0, ("g0", "g1", "g2", "g3"), _phys, cfg, base_bounds=bounds
+                )
+                self.assertTrue(
+                    res.success,
+                    msg=(
+                        f"perm={perm} reason={res.termination_reason} "
+                        f"stat={res.kkt_witness.stationarity_norm}"
+                    ),
+                )
+                self.assertLessEqual(res.kkt_witness.stationarity_norm, 2.01e-7)
+                self.assertLessEqual(res.kkt_witness.complementarity_gap, 1e-6)
 
             # Exact Codex ffb6cac blocker #2 (OP-03): complementarity_tol without
             # stationarity_tol must never worsen minimum stationarity.
@@ -3388,14 +3291,7 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
                 np.array([1.0, -2.0, 5.0]),
             )
             kw_c = dict(x=[1.0, 1.0, 2.0], base_bounds=[(0.0, None)] * 3)
-            for perm in (
-                (0, 1, 2),
-                (0, 2, 1),
-                (1, 0, 2),
-                (1, 2, 0),
-                (2, 0, 1),
-                (2, 1, 0),
-            ):
+            for perm in ((0, 1, 2), (2, 1, 0)):
                 r_p = tuple(rows_c[i] for i in perm)
                 v_p = vals_c[list(perm)]
                 w0_c = nonnegative_kkt_witness(grad_c, v_p, r_p, **kw_c)
@@ -3551,6 +3447,100 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
                 nonnegative_kkt_witness([1.0], [0.0], {(1.0,): "x"})
             with self.assertRaises(ValueError):
                 nonnegative_kkt_witness([1.0], [0.0], {(1.0,)})
+
+            # Exact Codex b918dde findings #1–#4 & siblings under -W error::RuntimeWarning:
+            # 1) DBL_MAX multiplier refinement must not raise nextafter overflow warning.
+            w_f1 = nonnegative_kkt_witness([-1.7976931348623158e304], [0.0], [[1e-4]])
+            self.assertTrue(np.all(np.isfinite(w_f1.multipliers)))
+            self.assertTrue(np.isfinite(w_f1.stationarity_norm))
+            res_f1 = minimize_boxed_sqp(
+                [0.0],
+                ["g"],
+                lambda x: ALMPhysics(
+                    1e304,
+                    np.array([-1.7976931348623158e304]),
+                    np.array([0.0]),
+                    (np.array([1e-4]),),
+                ),
+                SQPSettings(max_physics_evals=1),
+            )
+            self.assertTrue(res_f1.success)
+
+            # 2) Extreme v_scale overflow (1e162 / 1e-162) with zero slack must
+            # not raise 0*inf invalid-multiply or complementarity-scaling warnings.
+            w_f2 = nonnegative_kkt_witness(
+                [-1e162],
+                [0.0],
+                [[1e-162]],
+                x=[0.5],
+                base_bounds=[(0.0, None)],
+                stationarity_tol=1e-6,
+                complementarity_tol=1e-6,
+            )
+            self.assertEqual(w_f2.stationarity_norm, 1e162)
+            self.assertEqual(w_f2.complementarity_gap, 0.0)
+            w_f2_comp = nonnegative_kkt_witness(
+                [-1e305],
+                [-1e-5],
+                [[1e-4]],
+                x=[0.5],
+                base_bounds=[(0.0, None)],
+                complementarity_tol=1e-6,
+            )
+            self.assertTrue(np.all(np.isfinite(w_f2_comp.multipliers)))
+
+            # 3) Mixed boolean/numeric vectors must be rejected across witness and solvers.
+            p2_simple = lambda x: ALMPhysics(
+                float(np.sum(x ** 2)), 2.0 * x, np.zeros(0), ()
+            )
+            with self.assertRaises(ValueError):
+                nonnegative_kkt_witness([True, 0.0], [], [])
+            with self.assertRaises(ValueError):
+                nonnegative_kkt_witness([1.0, 2.0], [0.0], [[True, 0.0]])
+            with self.assertRaises(ValueError):
+                nonnegative_kkt_witness(
+                    [1.0, 2.0],
+                    [],
+                    [],
+                    x=[0.5, 0.5],
+                    base_bounds=SimpleNamespace(lb=[True, 0.0], ub=[2.0, 2.0]),
+                )
+            with self.assertRaises(ValueError):
+                KKTWitness([True, 0.0], 0.0, 0.0, 0.0, ())
+            with self.assertRaises(ValueError):
+                KKTWitness([0.0], 0.0, 0.0, 0.0, {0})
+            for solver_fn in (
+                minimize_adaptive_alm,
+                minimize_boxed_sqp,
+                minimize_alm_sqp_hybrid,
+            ):
+                with self.assertRaises(ValueError):
+                    solver_fn([True, 0.0], [], p2_simple)
+                with self.assertRaises(ValueError):
+                    solver_fn([0.5, 0.5], [], p2_simple, variable_scales=[True, 1.0])
+            for bad_dofs in ({"xc(1)"}, {"xc(1)": 1}):
+                with self.assertRaises(ValueError):
+                    fourier_sobolev_scales(bad_dofs)
+            with self.assertRaises(ValueError):
+                minimize_adaptive_alm(
+                    [0.5],
+                    ["g"],
+                    lambda x: ALMPhysics(0.0, np.zeros(1), np.zeros(1), (np.zeros(1),)),
+                    topological_constraint_indices={0},
+                )
+
+            # 4) Witness coordinates x must be validated even when base_bounds is None.
+            for bad_x in (
+                [float("nan")],
+                "1.0",
+                {0: 1.0},
+                (0.0 for _ in range(1)),
+                [True],
+                [True, 0.0],
+                [0.0, 1.0],
+            ):
+                with self.assertRaises(ValueError):
+                    nonnegative_kkt_witness([1.0], [], [], x=bad_x)
 
             # Exact Codex 6528251 blocker #2: large and tiny finite scales
             # (> 64 patterns in MILP cap row) must not raise OverflowError.

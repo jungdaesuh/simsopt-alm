@@ -122,6 +122,12 @@ def _max_violation(values: np.ndarray) -> float:
     return float(max(0.0, np.max(values))) if values.size else 0.0
 
 
+def _safe_nextafter(value: float, direction: float) -> float:
+    """Return ``np.nextafter`` without raising RuntimeWarning on overflow/underflow."""
+    with np.errstate(over="ignore", under="ignore"):
+        return float(np.nextafter(float(value), float(direction)))
+
+
 @set_module("simsopt_alm.sqp")
 @dataclass(frozen=True)
 class KKTWitness:
@@ -150,9 +156,24 @@ class KKTWitness:
         object.__setattr__(self, "max_violation", _nonnegative_float(
             "KKTWitness.max_violation", self.max_violation
         ))
-        object.__setattr__(
-            self, "active_indices", tuple(int(index) for index in self.active_indices)
-        )
+        if isinstance(self.active_indices, (str, bytes, Mapping, set, frozenset)):
+            raise ValueError(
+                "KKTWitness.active_indices must be an ordered sequence of integers"
+            )
+        try:
+            raw_active = list(self.active_indices)
+        except TypeError as exc:
+            raise ValueError(
+                "KKTWitness.active_indices must be an ordered sequence of integers"
+            ) from exc
+        parsed_active = []
+        for idx in raw_active:
+            if not _is_strict_int(idx) or int(idx) < 0:
+                raise ValueError(
+                    "KKTWitness.active_indices must contain nonnegative integers"
+                )
+            parsed_active.append(int(idx))
+        object.__setattr__(self, "active_indices", tuple(parsed_active))
 
 
 @dataclass(frozen=True)
@@ -368,13 +389,16 @@ def _validate_witness_inputs(base_grad, constraint_values, constraint_grads):
 
 
 def _validate_witness_bounds(base_bounds, dimension: int, x):
+    if x is not None:
+        x_array = _real_array("x", x).reshape(-1)
+        if x_array.size != dimension:
+            raise ValueError("x length must match base_grad")
+    else:
+        x_array = None
     if base_bounds is None:
         return None
-    if x is None:
+    if x_array is None:
         raise ValueError("x is required when base_bounds is given")
-    x_array = _real_array("x", x).reshape(-1)
-    if x_array.size != dimension:
-        raise ValueError("x length must match base_grad")
     normalized = _normalize_base_bounds(base_bounds, dimension)
     bounds = [
         (
@@ -520,7 +544,10 @@ def _iterative_refine_free_rows(
             if not np.all(np.isfinite(du)):
                 break
             uk_next = uk.copy()
-            uk_next[idx] = np.maximum(0.0, uk_next[idx] + du)
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                uk_next[idx] = np.maximum(0.0, uk_next[idx] + du)
+            if not np.all(np.isfinite(uk_next)):
+                break
             _consider(uk_next)
             if np.array_equal(uk_next, uk):
                 if row_mask is None:
@@ -532,13 +559,17 @@ def _iterative_refine_free_rows(
                         col_vec = a_f[:, j_col]
                         denom = _exact_dot(col_vec, col_vec, 0.0)
                         if denom > 0.0 and np.isfinite(denom):
-                            step_j = -_exact_dot(col_vec, r, 0.0) / denom
+                            with np.errstate(
+                                over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                            ):
+                                step_j = -_exact_dot(col_vec, r, 0.0) / denom
                             if np.isfinite(step_j) and step_j != 0.0:
-                                u_1d = uk.copy()
-                                u_1d[j_col] = max(
-                                    0.0, float(u_1d[j_col] + step_j)
-                                )
-                                _consider(u_1d)
+                                with np.errstate(over="ignore", invalid="ignore"):
+                                    new_j = float(uk[j_col] + step_j)
+                                if np.isfinite(new_j):
+                                    u_1d = uk.copy()
+                                    u_1d[j_col] = max(0.0, new_j)
+                                    _consider(u_1d)
                 break
             if (
                 complementarity_tol is not None
@@ -553,27 +584,33 @@ def _iterative_refine_free_rows(
                 if s_norm > 1e-300 and np.all(np.isfinite(s_sub)):
                     s_hat = s_sub / s_norm
                     comp_uk = _exact_dot(constraint_slack, uk, 0.0)
-                    alpha = (complementarity_tol - comp_uk) / s_norm
+                    with np.errstate(
+                        over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                    ):
+                        alpha = (complementarity_tol - comp_uk) / s_norm
                     a_s = a_sys @ s_hat
                     a_proj = a_sys - np.outer(a_s, s_hat)
-                    rhs = -(r_use + alpha * a_s)
-                    rhs_norm = _finite_vec_mag(rhs)
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        rhs = -(r_use + alpha * a_s)
+                    rhs_norm = (
+                        _finite_vec_mag(rhs) if np.all(np.isfinite(rhs)) else np.inf
+                    )
                     if rhs_norm > 0.0 and np.isfinite(rhs_norm):
                         try:
                             dw, _, _, _ = np.linalg.lstsq(
                                 a_proj, rhs / rhs_norm, rcond=None
                             )
-                            dw_full = dw * rhs_norm
-                            dw_perp = (
-                                dw_full - float(np.dot(s_hat, dw_full)) * s_hat
-                            )
                             with np.errstate(
-                                over="ignore", divide="ignore", invalid="ignore"
+                                over="ignore", under="ignore", divide="ignore", invalid="ignore"
                             ):
+                                dw_full = dw * rhs_norm
+                                dw_perp = (
+                                    dw_full - float(np.dot(s_hat, dw_full)) * s_hat
+                                )
                                 du_c = (alpha * s_hat + dw_perp) / c_div
-                            if np.all(np.isfinite(du_c)):
                                 uk_c = uk.copy()
                                 uk_c[idx] = np.maximum(0.0, uk_c[idx] + du_c)
+                            if np.all(np.isfinite(du_c)) and np.all(np.isfinite(uk_c)):
                                 _consider(uk_c)
                                 uk_c_best = uk_c
                                 comp_c = _exact_dot(
@@ -581,18 +618,22 @@ def _iterative_refine_free_rows(
                                 )
                                 if comp_c > complementarity_tol and comp_c > 0.0:
                                     uk_safe = uk_c.copy()
-                                    sc = np.nextafter(
-                                        complementarity_tol / comp_c, 0.0
-                                    )
-                                    uk_safe[pos_slack] *= max(0.0, float(sc))
-                                    if (
-                                        _exact_dot(
-                                            constraint_slack, uk_safe, 0.0
-                                        )
-                                        > complementarity_tol
+                                    with np.errstate(
+                                        over="ignore", under="ignore", divide="ignore", invalid="ignore"
                                     ):
-                                        uk_safe[pos_slack] *= 1.0 - 1e-14
-                                    _consider(uk_safe)
+                                        sc = _safe_nextafter(
+                                            complementarity_tol / comp_c, 0.0
+                                        )
+                                    if np.isfinite(sc):
+                                        uk_safe[pos_slack] *= max(0.0, float(sc))
+                                        if (
+                                            _exact_dot(
+                                                constraint_slack, uk_safe, 0.0
+                                            )
+                                            > complementarity_tol
+                                        ):
+                                            uk_safe[pos_slack] *= 1.0 - 1e-14
+                                        _consider(uk_safe)
                         except np.linalg.LinAlgError:
                             pass
                 if uk_c_best is not None and np.all(np.isfinite(uk_c_best)):
@@ -606,8 +647,10 @@ def _iterative_refine_free_rows(
         if not np.any(mask):
             continue
         idx = np.flatnonzero(mask)
-        a_sub = a_f[:, idx] / col_scale[idx][np.newaxis, :]
-        _run_refine_loop(idx, a_sub, None, None, col_scale[idx])
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            a_sub = a_f[:, idx] / col_scale[idx][np.newaxis, :]
+        if np.all(np.isfinite(a_sub)):
+            _run_refine_loop(idx, a_sub, None, None, col_scale[idx])
         if best_s > 0.0 and a_f.shape[0] > 1:
             nz_f = np.max(np.abs(a_f[:, idx]), axis=1) > 0.0
             if np.any(nz_f):
@@ -626,20 +669,25 @@ def _iterative_refine_free_rows(
                 u_try = u_center.copy()
                 rem = code
                 changed = False
+                valid_try = True
                 for pos in range(k):
                     digit = (rem % 3) - 1
                     rem //= 3
                     if digit == -1:
-                        u_try[nz[pos]] = max(
-                            0.0, float(np.nextafter(u_center[nz[pos]], -np.inf))
-                        )
+                        nxt = _safe_nextafter(u_center[nz[pos]], -np.inf)
+                        if not np.isfinite(nxt):
+                            valid_try = False
+                            break
+                        u_try[nz[pos]] = max(0.0, nxt)
                         changed = True
                     elif digit == 1:
-                        u_try[nz[pos]] = float(
-                            np.nextafter(u_center[nz[pos]], np.inf)
-                        )
+                        nxt = _safe_nextafter(u_center[nz[pos]], np.inf)
+                        if not np.isfinite(nxt):
+                            valid_try = False
+                            break
+                        u_try[nz[pos]] = nxt
                         changed = True
-                if changed:
+                if changed and valid_try:
                     _consider(u_try)
         elif 4 <= nz.size <= 16:
             for _ in range(2):
@@ -649,9 +697,11 @@ def _iterative_refine_free_rows(
                     if val_j <= 0.0:
                         continue
                     for nxt in (
-                        max(0.0, float(np.nextafter(val_j, -np.inf))),
-                        float(np.nextafter(val_j, np.inf)),
+                        max(0.0, _safe_nextafter(val_j, -np.inf)),
+                        _safe_nextafter(val_j, np.inf),
                     ):
+                        if not np.isfinite(nxt):
+                            continue
                         u_try = best_u.copy()
                         u_try[j] = nxt
                         _consider(u_try)
@@ -670,16 +720,19 @@ def _iterative_refine_free_rows(
             r_free = _exact_linear_residual(g_f, a_f, best_u)
             if not np.all(np.isfinite(r_free)) or np.all(r_free == 0.0):
                 break
-            ulp_up = np.array(
-                [float(np.nextafter(best_u[j], np.inf)) - best_u[j] for j in nz],
-                dtype=float,
-            )
-            ulp_dn = np.array(
-                [best_u[j] - float(np.nextafter(best_u[j], -np.inf)) for j in nz],
-                dtype=float,
-            )
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                ulp_up = np.array(
+                    [_safe_nextafter(best_u[j], np.inf) - best_u[j] for j in nz],
+                    dtype=float,
+                )
+                ulp_dn = np.array(
+                    [best_u[j] - _safe_nextafter(best_u[j], -np.inf) for j in nz],
+                    dtype=float,
+                )
+            if not (np.all(np.isfinite(ulp_up)) and np.all(np.isfinite(ulp_dn))):
+                break
             ulp_max = np.maximum(ulp_up, ulp_dn)
-            with np.errstate(over="ignore", invalid="ignore"):
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                 ap_mat = a_f[:, nz] * ulp_up[np.newaxis, :]
                 an_mat = -a_f[:, nz] * ulp_dn[np.newaxis, :]
                 max_delta = 16.0 * (np.abs(a_f[:, nz]) @ ulp_max)
@@ -796,13 +849,21 @@ def _iterative_refine_free_rows(
             if not np.any(k_step != 0):
                 break
             u_lat = best_u.copy()
+            lat_ok = True
             for pos, j in enumerate(nz):
                 step = int(k_step[pos])
                 val_j = float(u_lat[j])
                 direction = np.inf if step > 0 else -np.inf
                 for _ in range(abs(step)):
-                    val_j = float(np.nextafter(val_j, direction))
+                    val_j = _safe_nextafter(val_j, direction)
+                    if not np.isfinite(val_j):
+                        lat_ok = False
+                        break
+                if not lat_ok:
+                    break
                 u_lat[j] = max(0.0, val_j)
+            if not lat_ok:
+                break
             prev_s_lat = best_s
             _consider(u_lat)
             if best_s >= prev_s_lat:
@@ -974,23 +1035,32 @@ def _polish_clip_pattern(
         ub_rows: List[np.ndarray] = []
         ub_rhs: List[float] = []
         for idx in np.flatnonzero(hi_con):
-            a_v = -active_constraint_matrix[idx] * v_lp_scale
-            rhs_v = float(grad[idx]) - float(hi_diff[idx])
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                a_v = -active_constraint_matrix[idx] * v_lp_scale
+                rhs_v = float(grad[idx]) - float(hi_diff[idx])
+            if not (np.all(np.isfinite(a_v)) and np.isfinite(rhs_v)):
+                return None, False
             row_sc = max(_finite_vec_mag(a_v), abs(rhs_v), 1e-300)
             if not np.isfinite(row_sc):
                 return None, False
             ub_rows.append(a_v / row_sc)
             ub_rhs.append(rhs_v / row_sc)
         for idx in np.flatnonzero(lo_con):
-            a_v = active_constraint_matrix[idx] * v_lp_scale
-            rhs_v = float(lo_diff[idx]) - float(grad[idx])
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                a_v = active_constraint_matrix[idx] * v_lp_scale
+                rhs_v = float(lo_diff[idx]) - float(grad[idx])
+            if not (np.all(np.isfinite(a_v)) and np.isfinite(rhs_v)):
+                return None, False
             row_sc = max(_finite_vec_mag(a_v), abs(rhs_v), 1e-300)
             if not np.isfinite(row_sc):
                 return None, False
             ub_rows.append(a_v / row_sc)
             ub_rhs.append(rhs_v / row_sc)
         lp_bounds: List[Tuple[float, Optional[float]]] = []
-        s_lp_v = constraint_slack * v_lp_scale
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            s_lp_v = constraint_slack * v_lp_scale
+        if not np.all(np.isfinite(s_lp_v)):
+            return None, False
         if complementarity_tol is not None:
             for j in range(m):
                 if constraint_slack[j] > 0.0:
@@ -1023,7 +1093,8 @@ def _polish_clip_pattern(
         except (RuntimeError, ValueError):
             return None, False
         if lp_res.success and lp_res.x is not None and np.all(np.isfinite(lp_res.x)):
-            u_lp = np.maximum(0.0, np.asarray(lp_res.x, dtype=float) * v_lp_scale)
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                u_lp = np.maximum(0.0, np.asarray(lp_res.x, dtype=float) * v_lp_scale)
             if np.all(np.isfinite(u_lp)):
                 return u_lp, False
         if getattr(lp_res, "status", None) == 2:
@@ -1040,9 +1111,10 @@ def _polish_clip_pattern(
             if getattr(lp_rel, "status", None) == 2:
                 return None, True
             if lp_rel.success and lp_rel.x is not None and np.all(np.isfinite(lp_rel.x)):
-                u_rel = np.maximum(
-                    0.0, np.asarray(lp_rel.x, dtype=float) * v_lp_scale
-                )
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    u_rel = np.maximum(
+                        0.0, np.asarray(lp_rel.x, dtype=float) * v_lp_scale
+                    )
                 if np.all(np.isfinite(u_rel)):
                     return u_rel, False
         return None, False
@@ -1105,9 +1177,10 @@ def _polish_clip_pattern(
                     bounds=(np.zeros(m, dtype=float), ub_v),
                 )
             if ls.x is not None and np.all(np.isfinite(ls.x)):
-                u_try = np.maximum(
-                    0.0, np.asarray(ls.x, dtype=float) * v_f_scale
-                )
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    u_try = np.maximum(
+                        0.0, np.asarray(ls.x, dtype=float) * v_f_scale
+                    )
                 if np.all(np.isfinite(u_try)):
                     return u_try
         except (RuntimeError, ValueError):
@@ -1250,8 +1323,11 @@ def _polish_clip_pattern(
                         and np.all(du_scale > 0.0)
                     ):
                         return None
-                    a_d = (a_f * du_scale[np.newaxis, :]) / f_scale
-                    r0_d = r0 / f_scale
+                    with np.errstate(
+                        over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                    ):
+                        a_d = (a_f * du_scale[np.newaxis, :]) / f_scale
+                        r0_d = r0 / f_scale
                 if not (np.all(np.isfinite(a_d)) and np.all(np.isfinite(r0_d))):
                     return None
 
@@ -1261,7 +1337,10 @@ def _polish_clip_pattern(
 
                 cons = []
                 if complementarity_tol is not None and np.any(constraint_slack > 0.0):
-                    s_d = constraint_slack * du_scale
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        s_d = constraint_slack * du_scale
+                    if not np.all(np.isfinite(s_d)):
+                        return None
                     s_rem = complementarity_tol - _exact_dot(
                         constraint_slack, u_anchor, 0.0
                     )
@@ -1276,7 +1355,10 @@ def _polish_clip_pattern(
                     )
                 for idx, rem_i in hi_rems:
                     row_i = active_constraint_matrix[idx]
-                    a_row_d = row_i * du_scale
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        a_row_d = row_i * du_scale
+                    if not np.all(np.isfinite(a_row_d)):
+                        return None
                     sc_i = max(_finite_vec_mag(a_row_d), abs(rem_i), 1e-300)
                     cons.append(
                         {
@@ -1288,7 +1370,10 @@ def _polish_clip_pattern(
                     )
                 for idx, rem_i in lo_rems:
                     row_i = active_constraint_matrix[idx]
-                    a_row_d = -row_i * du_scale
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        a_row_d = -row_i * du_scale
+                    if not np.all(np.isfinite(a_row_d)):
+                        return None
                     sc_i = max(_finite_vec_mag(a_row_d), abs(rem_i), 1e-300)
                     cons.append(
                         {
@@ -1300,16 +1385,18 @@ def _polish_clip_pattern(
                     )
                 bounds_d = []
                 for j in range(m):
-                    lo_j = float(-u_anchor[j] / du_scale[j])
+                    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                        lo_j_f = float(-u_anchor[j] / du_scale[j])
+                    lo_j: Optional[float] = lo_j_f if np.isfinite(lo_j_f) else None
                     if complementarity_tol is not None and constraint_slack[j] > 0.0:
-                        with np.errstate(over="ignore", divide="ignore"):
+                        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
                             hi_j = float(
                                 (complementarity_tol / constraint_slack[j] - u_anchor[j])
                                 / du_scale[j]
                             )
                         if not np.isfinite(hi_j):
                             hi_j = None
-                        elif hi_j < lo_j:
+                        elif lo_j is not None and hi_j < lo_j:
                             hi_j = lo_j
                     else:
                         hi_j = None
@@ -1325,10 +1412,11 @@ def _polish_clip_pattern(
                         options={"maxiter": 200, "ftol": 1e-15},
                     )
                     if qp_res.x is not None and np.all(np.isfinite(qp_res.x)):
-                        u_qp = np.maximum(
-                            0.0,
-                            u_anchor + np.asarray(qp_res.x, dtype=float) * du_scale,
-                        )
+                        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                            u_qp = np.maximum(
+                                0.0,
+                                u_anchor + np.asarray(qp_res.x, dtype=float) * du_scale,
+                            )
                         if np.all(np.isfinite(u_qp)):
                             return u_qp
                 except (RuntimeError, ValueError):
@@ -2171,61 +2259,65 @@ def _fit_nonnegative_kkt_witness(
                 q_mat, r_unit = np.linalg.qr(a_unit, mode="reduced")
                 qr_local = (q_mat, r_unit)
                 rhs_unit = r_unit @ w_fit
-                lp_slack = s_ext / col_sc
-                slack_max = float(np.max(lp_slack)) if lp_slack.size else 0.0
-                lp_cost = (
-                    lp_slack / slack_max
-                    if (slack_max > 0.0 and np.isfinite(slack_max))
-                    else lp_slack
-                )
-                lp_res = linprog(
-                    lp_cost,
-                    A_eq=r_unit,
-                    b_eq=rhs_unit,
-                    bounds=(0.0, None),
-                    method="highs",
-                )
-                if not (lp_res.success and lp_res.x is not None):
-                    tol_eq = 1e-12 * max(
-                        1.0,
-                        float(np.max(np.abs(rhs_unit)))
-                        if rhs_unit.size
-                        else 0.0,
+                with np.errstate(
+                    over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                ):
+                    lp_slack = s_ext / col_sc
+                if np.all(np.isfinite(lp_slack)):
+                    slack_max = float(np.max(lp_slack)) if lp_slack.size else 0.0
+                    lp_cost = (
+                        lp_slack / slack_max
+                        if (slack_max > 0.0 and np.isfinite(slack_max))
+                        else lp_slack
                     )
                     lp_res = linprog(
                         lp_cost,
-                        A_ub=np.vstack([r_unit, -r_unit]),
-                        b_ub=np.concatenate(
-                            [rhs_unit + tol_eq, -rhs_unit + tol_eq]
-                        ),
+                        A_eq=r_unit,
+                        b_eq=rhs_unit,
                         bounds=(0.0, None),
                         method="highs",
                     )
-                if lp_res.success and lp_res.x is not None:
-                    u_lp = _w_to_u(lp_res.x)
-                    if u_lp is not None:
-                        s_lp, c_lp = _metrics(u_lp)
-                        if s_lp > 0.0:
-                            u_lp = _refine_fit_active(u_lp)
+                    if not (lp_res.success and lp_res.x is not None):
+                        tol_eq = 1e-12 * max(
+                            1.0,
+                            float(np.max(np.abs(rhs_unit)))
+                            if rhs_unit.size
+                            else 0.0,
+                        )
+                        lp_res = linprog(
+                            lp_cost,
+                            A_ub=np.vstack([r_unit, -r_unit]),
+                            b_ub=np.concatenate(
+                                [rhs_unit + tol_eq, -rhs_unit + tol_eq]
+                            ),
+                            bounds=(0.0, None),
+                            method="highs",
+                        )
+                    if lp_res.success and lp_res.x is not None:
+                        u_lp = _w_to_u(lp_res.x)
+                        if u_lp is not None:
                             s_lp, c_lp = _metrics(u_lp)
-                        with np.errstate(over="ignore"):
-                            g_over_r = grad_mag_all / scale_r
-                        s_scale = max(
-                            s_sol,
-                            g_over_r if np.isfinite(g_over_r) else s_sol,
-                        )
-                        s_within = (
-                            stationarity_tol is None
-                            or s_sol > stationarity_tol
-                            or s_lp <= stationarity_tol
-                        )
-                        if (
-                            s_within
-                            and s_lp <= s_sol + 1e-11 * s_scale
-                            and c_lp < c_sol
-                        ):
-                            u_sol = u_lp
-                            s_sol, c_sol = s_lp, c_lp
+                            if s_lp > 0.0:
+                                u_lp = _refine_fit_active(u_lp)
+                                s_lp, c_lp = _metrics(u_lp)
+                            with np.errstate(over="ignore"):
+                                g_over_r = grad_mag_all / scale_r
+                            s_scale = max(
+                                s_sol,
+                                g_over_r if np.isfinite(g_over_r) else s_sol,
+                            )
+                            s_within = (
+                                stationarity_tol is None
+                                or s_sol > stationarity_tol
+                                or s_lp <= stationarity_tol
+                            )
+                            if (
+                                s_within
+                                and s_lp <= s_sol + 1e-11 * s_scale
+                                and c_lp < c_sol
+                            ):
+                                u_sol = u_lp
+                                s_sol, c_sol = s_lp, c_lp
 
             if (
                 complementarity_tol is not None
@@ -2281,67 +2373,75 @@ def _fit_nonnegative_kkt_witness(
                     g_qp = g_proj_unit
                     v_scale = v_unit_scale
                     ub_qp = ub_w
-                    s_qp = s_ext * v_scale
-                    v_start = np.where(v_scale > 0.0, u_cap / v_scale, 0.0)
-                    s_dot = float(np.dot(s_qp, v_start))
-                    if s_dot > complementarity_tol and s_dot > 0.0:
-                        v_start[pos_slack] *= complementarity_tol / s_dot
-                    c_scale = (
-                        complementarity_tol
-                        if complementarity_tol > 1e-300
-                        else 1.0
-                    )
-
-                    def _qp_obj(v_vec):
-                        diff = r_qp @ v_vec - g_qp
-                        return 0.5 * float(np.dot(diff, diff))
-
-                    def _qp_grad(v_vec):
-                        return r_qp.T @ (r_qp @ v_vec - g_qp)
-
-                    def _qp_budget(v_vec):
-                        return (
-                            complementarity_tol - float(np.dot(s_qp, v_vec))
-                        ) / c_scale
-
-                    def _qp_budget_jac(v_vec):
-                        return -s_qp / c_scale
-
-                    qp_bounds = [
-                        (0.0, None if not np.isfinite(ub_i) else float(ub_i))
-                        for ub_i in ub_qp
-                    ]
-                    try:
-                        qp_res = minimize(
-                            _qp_obj,
-                            v_start,
-                            jac=_qp_grad,
-                            bounds=qp_bounds,
-                            constraints=(
-                                {
-                                    "type": "ineq",
-                                    "fun": _qp_budget,
-                                    "jac": _qp_budget_jac,
-                                },
-                            ),
-                            method="SLSQP",
-                            options={"maxiter": 200, "ftol": 1e-15},
+                    with np.errstate(
+                        over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                    ):
+                        s_qp = s_ext * v_scale
+                        v_start = np.where(v_scale > 0.0, u_cap / v_scale, 0.0)
+                    if np.all(np.isfinite(s_qp)) and np.all(np.isfinite(v_start)):
+                        s_dot = float(np.dot(s_qp, v_start))
+                        if s_dot > complementarity_tol and s_dot > 0.0:
+                            v_start[pos_slack] *= complementarity_tol / s_dot
+                        c_scale = max(
+                            float(complementarity_tol),
+                            _finite_vec_mag(s_qp),
+                            1e-300,
                         )
-                        if qp_res.x is not None:
-                            u_try_qp = _w_to_u(qp_res.x)
-                            if u_try_qp is not None:
-                                u_cap = u_try_qp
-                    except (RuntimeError, ValueError):
-                        u_try_fb = _w_to_u(v_start)
-                        if u_try_fb is not None:
-                            u_cap = u_try_fb
+                        s_qp_norm = s_qp / c_scale
+                        comp_rhs_norm = float(complementarity_tol) / c_scale
+
+                        def _qp_obj(v_vec):
+                            diff = r_qp @ v_vec - g_qp
+                            return 0.5 * float(np.dot(diff, diff))
+
+                        def _qp_grad(v_vec):
+                            return r_qp.T @ (r_qp @ v_vec - g_qp)
+
+                        def _qp_budget(v_vec):
+                            return comp_rhs_norm - float(np.dot(s_qp_norm, v_vec))
+
+                        def _qp_budget_jac(v_vec):
+                            return -s_qp_norm
+
+                        qp_bounds = [
+                            (0.0, None if not np.isfinite(ub_i) else float(ub_i))
+                            for ub_i in ub_qp
+                        ]
+                        try:
+                            qp_res = minimize(
+                                _qp_obj,
+                                v_start,
+                                jac=_qp_grad,
+                                bounds=qp_bounds,
+                                constraints=(
+                                    {
+                                        "type": "ineq",
+                                        "fun": _qp_budget,
+                                        "jac": _qp_budget_jac,
+                                    },
+                                ),
+                                method="SLSQP",
+                                options={"maxiter": 200, "ftol": 1e-15},
+                            )
+                            if qp_res.x is not None:
+                                u_try_qp = _w_to_u(qp_res.x)
+                                if u_try_qp is not None:
+                                    u_cap = u_try_qp
+                        except (RuntimeError, ValueError):
+                            u_try_fb = _w_to_u(v_start)
+                            if u_try_fb is not None:
+                                u_cap = u_try_fb
 
                     s_dot = _exact_dot(s_ext, u_cap, 0.0)
                     if s_dot > complementarity_tol and s_dot > 0.0:
-                        scale = np.nextafter(complementarity_tol / s_dot, 0.0)
-                        u_cap[pos_slack] *= max(0.0, float(scale))
-                        if _exact_dot(s_ext, u_cap, 0.0) > complementarity_tol:
-                            u_cap[pos_slack] *= 1.0 - 1e-14
+                        with np.errstate(
+                            over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                        ):
+                            scale = _safe_nextafter(complementarity_tol / s_dot, 0.0)
+                        if np.isfinite(scale):
+                            u_cap[pos_slack] *= max(0.0, float(scale))
+                            if _exact_dot(s_ext, u_cap, 0.0) > complementarity_tol:
+                                u_cap[pos_slack] *= 1.0 - 1e-14
 
                 s_cap, c_cap = _metrics(u_cap)
                 if s_cap > 0.0:
@@ -2414,49 +2514,74 @@ def _fit_nonnegative_kkt_witness(
         grad_norm_val = _finite_vec_mag(grad)
         g_scale = grad_norm_val if grad_norm_val > 1e-300 else 1.0
         row_scale = _finite_col_scales(active_constraint_matrix)
-        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
             v_scale = g_scale / row_scale
-        a_scaled = active_constraint_matrix / row_scale[np.newaxis, :]
-        g_scaled = grad / g_scale
-        with np.errstate(over="ignore"):
+            a_scaled = active_constraint_matrix / row_scale[np.newaxis, :]
+            g_scaled = grad / g_scale
             lo_scaled = lo_diff / g_scale
             hi_scaled = hi_diff / g_scale
-
-        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-            v_start = np.where(
-                np.isfinite(v_scale) & (v_scale > 0.0),
-                u_best[:n_active] / v_scale,
-                0.0,
-            )
-        if complementarity_tol is not None:
-            pos_c_slack = constraint_slack > 0.0
-            slack_scaled = constraint_slack * v_scale
-            s_dot = float(np.dot(slack_scaled, v_start))
-            if s_dot > complementarity_tol and s_dot > 0.0:
-                v_start[pos_c_slack] *= complementarity_tol / s_dot
-            c_scale = (
-                complementarity_tol if complementarity_tol > 1e-300 else 1.0
-            )
-            ub_v = np.full(n_active, np.inf, dtype=float)
-            ub_v[pos_c_slack] = complementarity_tol / slack_scaled[pos_c_slack]
-            proj_bounds = [
-                (0.0, None if not np.isfinite(ub_i) else float(ub_i))
-                for ub_i in ub_v
-            ]
-            proj_constraints = (
-                {
-                    "type": "ineq",
-                    "fun": lambda v_vec: (
-                        complementarity_tol
-                        - float(np.dot(slack_scaled, v_vec))
+        can_proj = bool(
+            np.all(np.isfinite(v_scale))
+            and np.all(v_scale > 0.0)
+            and np.all(np.isfinite(a_scaled))
+            and np.all(np.isfinite(g_scaled))
+        )
+        v_start = np.zeros(n_active, dtype=float)
+        slack_scaled = np.zeros(n_active, dtype=float)
+        ub_v = np.full(n_active, np.inf, dtype=float)
+        proj_bounds: List[Tuple[float, Optional[float]]] = [(0.0, None)] * n_active
+        proj_constraints: Tuple[Dict[str, object], ...] = ()
+        if can_proj:
+            with np.errstate(
+                over="ignore", under="ignore", divide="ignore", invalid="ignore"
+            ):
+                v_start = np.where(
+                    np.isfinite(v_scale) & (v_scale > 0.0),
+                    u_best[:n_active] / v_scale,
+                    0.0,
+                )
+            if not np.all(np.isfinite(v_start)):
+                v_start = np.zeros(n_active, dtype=float)
+            if complementarity_tol is not None:
+                pos_c_slack = constraint_slack > 0.0
+                with np.errstate(
+                    over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                ):
+                    slack_scaled = np.where(
+                        pos_c_slack, constraint_slack * v_scale, 0.0
                     )
-                    / c_scale,
-                    "jac": lambda _v_vec: -slack_scaled / c_scale,
-                },
-            )
-        else:
-            proj_bounds = [(0.0, None)] * n_active
-            proj_constraints = ()
+                if not np.all(np.isfinite(slack_scaled)):
+                    can_proj = False
+                else:
+                    s_dot = float(np.dot(slack_scaled, v_start))
+                    if s_dot > complementarity_tol and s_dot > 0.0:
+                        v_start[pos_c_slack] *= complementarity_tol / s_dot
+                    c_scale = max(
+                        float(complementarity_tol),
+                        _finite_vec_mag(slack_scaled),
+                        1e-300,
+                    )
+                    slack_norm = slack_scaled / c_scale
+                    comp_proj_rhs = float(complementarity_tol) / c_scale
+                    with np.errstate(
+                        over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                    ):
+                        ub_v[pos_c_slack] = (
+                            complementarity_tol / slack_scaled[pos_c_slack]
+                        )
+                    proj_bounds = [
+                        (0.0, None if not np.isfinite(ub_i) else float(ub_i))
+                        for ub_i in ub_v
+                    ]
+                    proj_constraints = (
+                        {
+                            "type": "ineq",
+                            "fun": lambda v_vec, sn=slack_norm, rhs=comp_proj_rhs: (
+                                rhs - float(np.dot(sn, v_vec))
+                            ),
+                            "jac": lambda _v_vec, sn=slack_norm: -sn,
+                        },
+                    )
 
         def _proj_obj(v_vec):
             r_vec = g_scaled + a_scaled @ v_vec
@@ -2471,6 +2596,8 @@ def _fit_nonnegative_kkt_witness(
 
         def _run_proj_from(seed_v: np.ndarray) -> Tuple[np.ndarray, float, float]:
             seed = np.maximum(0.0, np.asarray(seed_v, dtype=float).copy())
+            if not np.all(np.isfinite(seed)):
+                return u_best[:n_active].copy(), stat_best, comp_best
             if complementarity_tol is not None:
                 pos_c = constraint_slack > 0.0
                 seed = np.minimum(seed, ub_v)
@@ -2489,18 +2616,26 @@ def _fit_nonnegative_kkt_witness(
                     method="SLSQP",
                     options={"maxiter": 200, "ftol": eff_ftol},
                 )
-                u_cand = np.maximum(
-                    0.0,
-                    np.asarray(
-                        res.x if res.x is not None else seed, dtype=float
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    u_cand = np.maximum(
+                        0.0,
+                        np.asarray(
+                            res.x if res.x is not None else seed, dtype=float
+                        )
+                        * v_scale,
                     )
-                    * v_scale,
-                )
             except (RuntimeError, ValueError):
-                u_cand = np.maximum(0.0, seed * v_scale)
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    u_cand = np.maximum(0.0, seed * v_scale)
+            if not np.all(np.isfinite(u_cand)):
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    u_cand = np.maximum(0.0, seed * v_scale)
+                if not np.all(np.isfinite(u_cand)):
+                    return u_best[:n_active].copy(), stat_best, comp_best
             # Active-set lsq_linear polish handles extreme row anisotropy where
             # SLSQP's identity-initialized BFGS stalls on tiny interior gradients.
-            v_pol = np.where(v_scale > 0.0, u_cand / v_scale, 0.0)
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                v_pol = np.where(v_scale > 0.0, u_cand / v_scale, 0.0)
             ub_pol = (
                 ub_v.copy()
                 if complementarity_tol is not None
@@ -2508,7 +2643,7 @@ def _fit_nonnegative_kkt_witness(
             )
             free_pol = np.flatnonzero(ub_pol > 0.0)
             for _ in range(3):
-                if free_pol.size == 0:
+                if free_pol.size == 0 or not np.all(np.isfinite(v_pol)):
                     break
                 r_pol = g_scaled + a_scaled @ v_pol
                 interior_pol = (r_pol > lo_scaled) & (r_pol < hi_scaled)
@@ -2521,14 +2656,14 @@ def _fit_nonnegative_kkt_witness(
                     v_next = np.zeros(n_active, dtype=float)
                     if _proj_obj(v_next) < _proj_obj(v_pol):
                         v_pol = v_next
-                        u_cand = v_pol * v_scale
+                        u_cand = np.zeros(n_active, dtype=float)
                     break
                 col_scale = _finite_col_scales(a_sub)
-                with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
                     ub_sub = ub_pol[free_pol] * col_scale / b_norm
                 try:
                     with np.errstate(
-                        over="ignore", invalid="ignore", divide="ignore"
+                        over="ignore", under="ignore", invalid="ignore", divide="ignore"
                     ):
                         ls_pol = lsq_linear(
                             a_sub / col_scale[np.newaxis, :],
@@ -2541,10 +2676,13 @@ def _fit_nonnegative_kkt_witness(
                 if ls_pol.x is None or not np.all(np.isfinite(ls_pol.x)):
                     break
                 v_next = np.zeros(n_active, dtype=float)
-                v_next[free_pol] = np.maximum(
-                    0.0,
-                    np.asarray(ls_pol.x, dtype=float) * (b_norm / col_scale),
-                )
+                with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                    v_next[free_pol] = np.maximum(
+                        0.0,
+                        np.asarray(ls_pol.x, dtype=float) * (b_norm / col_scale),
+                    )
+                if not np.all(np.isfinite(v_next)):
+                    break
                 if complementarity_tol is not None:
                     pos_c = constraint_slack > 0.0
                     s_next = float(np.dot(slack_scaled, v_next))
@@ -2554,84 +2692,113 @@ def _fit_nonnegative_kkt_witness(
                         # toward the tighter-slack row instead of uniform scaling.
                         a_norm = a_sub / col_scale[np.newaxis, :]
                         b_normed = b_sub / b_norm
-                        w_init = v_next[free_pol] * (col_scale / b_norm)
-                        s_sub = slack_scaled[free_pol] * (b_norm / col_scale)
-                        s_w = float(np.dot(s_sub, w_init))
-                        if s_w > complementarity_tol and s_w > 0.0:
-                            w_init = w_init * (complementarity_tol / s_w)
-                        c_pol_scale = (
-                            complementarity_tol
-                            if complementarity_tol > 1e-300
-                            else 1.0
-                        )
-                        try:
-                            qp_pol = minimize(
-                                lambda w: 0.5
-                                * float(np.sum((a_norm @ w - b_normed) ** 2)),
-                                w_init,
-                                jac=lambda w: a_norm.T @ (a_norm @ w - b_normed),
-                                bounds=[
-                                    (
-                                        0.0,
-                                        None
-                                        if not np.isfinite(ub_i)
-                                        else float(ub_i),
-                                    )
-                                    for ub_i in ub_sub
-                                ],
-                                constraints=(
-                                    {
-                                        "type": "ineq",
-                                        "fun": lambda w: (
-                                            complementarity_tol
-                                            - float(np.dot(s_sub, w))
-                                        )
-                                        / c_pol_scale,
-                                        "jac": lambda _w: -s_sub / c_pol_scale,
-                                    },
-                                ),
-                                method="SLSQP",
-                                options={"maxiter": 200, "ftol": 1e-15},
+                        with np.errstate(
+                            over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                        ):
+                            w_init = v_next[free_pol] * (col_scale / b_norm)
+                            s_sub = slack_scaled[free_pol] * (b_norm / col_scale)
+                        if np.all(np.isfinite(w_init)) and np.all(np.isfinite(s_sub)):
+                            s_w = float(np.dot(s_sub, w_init))
+                            if s_w > complementarity_tol and s_w > 0.0:
+                                w_init = w_init * (complementarity_tol / s_w)
+                            c_pol_scale = max(
+                                float(complementarity_tol),
+                                _finite_vec_mag(s_sub),
+                                1e-300,
                             )
-                            if qp_pol.x is not None:
-                                v_next = np.zeros(n_active, dtype=float)
-                                v_next[free_pol] = np.maximum(
-                                    0.0,
-                                    np.asarray(qp_pol.x, dtype=float)
-                                    * (b_norm / col_scale),
+                            s_sub_norm = s_sub / c_pol_scale
+                            comp_pol_rhs = float(complementarity_tol) / c_pol_scale
+                            try:
+                                qp_pol = minimize(
+                                    lambda w: 0.5
+                                    * float(np.sum((a_norm @ w - b_normed) ** 2)),
+                                    w_init,
+                                    jac=lambda w: a_norm.T @ (a_norm @ w - b_normed),
+                                    bounds=[
+                                        (
+                                            0.0,
+                                            None
+                                            if not np.isfinite(ub_i)
+                                            else float(ub_i),
+                                        )
+                                        for ub_i in ub_sub
+                                    ],
+                                    constraints=(
+                                        {
+                                            "type": "ineq",
+                                            "fun": lambda w, sn=s_sub_norm, rhs=comp_pol_rhs: (
+                                                rhs - float(np.dot(sn, w))
+                                            ),
+                                            "jac": lambda _w, sn=s_sub_norm: -sn,
+                                        },
+                                    ),
+                                    method="SLSQP",
+                                    options={"maxiter": 200, "ftol": 1e-15},
                                 )
-                        except (RuntimeError, ValueError):
-                            pass
+                                if qp_pol.x is not None and np.all(np.isfinite(qp_pol.x)):
+                                    with np.errstate(
+                                        over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                                    ):
+                                        v_try_q = np.zeros(n_active, dtype=float)
+                                        v_try_q[free_pol] = np.maximum(
+                                            0.0,
+                                            np.asarray(qp_pol.x, dtype=float)
+                                            * (b_norm / col_scale),
+                                        )
+                                    if np.all(np.isfinite(v_try_q)):
+                                        v_next = v_try_q
+                            except (RuntimeError, ValueError):
+                                pass
                         s_next = float(np.dot(slack_scaled, v_next))
                         if s_next > complementarity_tol and s_next > 0.0:
-                            sc = np.nextafter(complementarity_tol / s_next, 0.0)
-                            v_next[pos_c] *= max(0.0, float(sc))
-                            if float(np.dot(slack_scaled, v_next)) > complementarity_tol:
-                                v_next[pos_c] *= 1.0 - 1e-14
+                            with np.errstate(
+                                over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                            ):
+                                sc = _safe_nextafter(complementarity_tol / s_next, 0.0)
+                            if np.isfinite(sc):
+                                v_next[pos_c] *= max(0.0, float(sc))
+                                if float(np.dot(slack_scaled, v_next)) > complementarity_tol:
+                                    v_next[pos_c] *= 1.0 - 1e-14
                 if _proj_obj(v_next) < _proj_obj(v_pol):
-                    v_pol = v_next
-                    u_cand = v_pol * v_scale
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        u_try_pol = v_next * v_scale
+                    if np.all(np.isfinite(u_try_pol)):
+                        v_pol = v_next
+                        u_cand = u_try_pol
+                    else:
+                        break
                 else:
                     break
             if complementarity_tol is not None:
                 pos_c = constraint_slack > 0.0
                 s_d = _exact_dot(constraint_slack, u_cand, 0.0)
                 if s_d > complementarity_tol and s_d > 0.0:
-                    sc = np.nextafter(complementarity_tol / s_d, 0.0)
-                    u_cand[pos_c] *= max(0.0, float(sc))
-                    if _exact_dot(constraint_slack, u_cand, 0.0) > complementarity_tol:
-                        u_cand[pos_c] *= 1.0 - 1e-14
+                    with np.errstate(
+                        over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                    ):
+                        sc = _safe_nextafter(complementarity_tol / s_d, 0.0)
+                    if np.isfinite(sc):
+                        u_cand[pos_c] *= max(0.0, float(sc))
+                        if _exact_dot(constraint_slack, u_cand, 0.0) > complementarity_tol:
+                            u_cand[pos_c] *= 1.0 - 1e-14
             s_c, c_c = _metrics(u_cand)
             return u_cand, s_c, c_c
 
-        u_proj, stat_proj, comp_proj = _run_proj_from(v_start)
-        if np.any(v_start > 0.0):
-            u_zero_raw = np.zeros(n_active, dtype=float)
-            s_z0, c_z0 = _metrics(u_zero_raw)
-            u_z, s_z, c_z = _run_proj_from(u_zero_raw)
-            for cand_u, cand_s, cand_c in ((u_zero_raw, s_z0, c_z0), (u_z, s_z, c_z)):
-                if _is_better_metrics(cand_s, cand_c, stat_proj, comp_proj):
-                    u_proj, stat_proj, comp_proj = cand_u, cand_s, cand_c
+        if can_proj:
+            u_proj, stat_proj, comp_proj = _run_proj_from(v_start)
+            if np.any(v_start > 0.0):
+                u_zero_raw = np.zeros(n_active, dtype=float)
+                s_z0, c_z0 = _metrics(u_zero_raw)
+                u_z, s_z, c_z = _run_proj_from(u_zero_raw)
+                for cand_u, cand_s, cand_c in ((u_zero_raw, s_z0, c_z0), (u_z, s_z, c_z)):
+                    if _is_better_metrics(cand_s, cand_c, stat_proj, comp_proj):
+                        u_proj, stat_proj, comp_proj = cand_u, cand_s, cand_c
+        else:
+            u_proj, stat_proj, comp_proj = (
+                u_best[:n_active].copy(),
+                stat_best,
+                comp_best,
+            )
         stat_target = 0.0 if stationarity_tol is None else stationarity_tol
         if stat_proj > stat_target or (
             complementarity_tol is not None and comp_proj > complementarity_tol
@@ -2674,16 +2841,24 @@ def _fit_nonnegative_kkt_witness(
                         pos_c = constraint_slack > 0.0
                         s_m = _exact_dot(constraint_slack, u_c, 0.0)
                         if s_m > complementarity_tol and s_m > 0.0:
-                            sc = np.nextafter(complementarity_tol / s_m, 0.0)
-                            u_c[pos_c] *= max(0.0, float(sc))
-                            if _exact_dot(constraint_slack, u_c, 0.0) > complementarity_tol:
-                                u_c[pos_c] *= 1.0 - 1e-14
+                            with np.errstate(
+                                over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                            ):
+                                sc = _safe_nextafter(complementarity_tol / s_m, 0.0)
+                            if np.isfinite(sc):
+                                u_c[pos_c] *= max(0.0, float(sc))
+                                if _exact_dot(constraint_slack, u_c, 0.0) > complementarity_tol:
+                                    u_c[pos_c] *= 1.0 - 1e-14
                     s_m0, c_m0 = _metrics(u_c)
                     pairs.append((u_c, s_m0, c_m0))
-                    if not _is_certified_pair(s_m0, c_m0):
-                        v_seed_m = np.where(v_scale > 0.0, u_c / v_scale, 0.0)
-                        u_mp, s_mp, c_mp = _run_proj_from(v_seed_m)
-                        pairs.append((u_mp, s_mp, c_mp))
+                    if can_proj and not _is_certified_pair(s_m0, c_m0):
+                        with np.errstate(
+                            over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                        ):
+                            v_seed_m = np.where(v_scale > 0.0, u_c / v_scale, 0.0)
+                        if np.all(np.isfinite(v_seed_m)):
+                            u_mp, s_mp, c_mp = _run_proj_from(v_seed_m)
+                            pairs.append((u_mp, s_mp, c_mp))
                     for cand_u, cand_s, cand_c in pairs:
                         if _is_better_metrics(
                             cand_s, cand_c, stat_proj, comp_proj

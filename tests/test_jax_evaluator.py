@@ -116,12 +116,29 @@ def _make_evaluator(fixture, **overrides):
     return Stage2JAXEvaluator(spec), spec, x0, names
 
 
+_SHARED_QA = {}
+
+
+def _shared_qa_evaluator():
+    if "bundle" not in _SHARED_QA:
+        fixture = _qa_fixture()
+        evaluator, spec, x0, names = _make_evaluator(fixture)
+        physics = evaluator(x0)
+        _SHARED_QA["bundle"] = (fixture, evaluator, spec, x0, names, physics)
+    return _SHARED_QA["bundle"]
+
+
 class Stage2JAXParityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.fixture = _qa_fixture()
-        cls.evaluator, cls.spec, cls.x0, cls.names = _make_evaluator(cls.fixture)
-        cls.physics = cls.evaluator(cls.x0)
+        (
+            cls.fixture,
+            cls.evaluator,
+            cls.spec,
+            cls.x0,
+            cls.names,
+            cls.physics,
+        ) = _shared_qa_evaluator()
 
     def test_the_extractor_packs_curves_then_free_currents(self):
         self.assertEqual(self.x0.shape, self.fixture["owner"].x.shape)
@@ -321,8 +338,14 @@ class Stage2JAXParityTests(unittest.TestCase):
 class Stage2JAXFastPathTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.fixture = _qa_fixture()
-        cls.evaluator, cls.spec, cls.x0, _names = _make_evaluator(cls.fixture)
+        (
+            cls.fixture,
+            cls.evaluator,
+            cls.spec,
+            cls.x0,
+            _names,
+            _physics,
+        ) = _shared_qa_evaluator()
 
     def test_the_hybrid_quartet_matches_the_surrogate_and_hard_rows(self):
         physics = self.evaluator(self.x0)
@@ -354,30 +377,57 @@ class Stage2JAXFastPathTests(unittest.TestCase):
         )
 
     def test_vmap_batch_matches_single_evaluations_and_counts(self):
-        starts = np.stack(
-            [self.x0, self.x0 + 1.0e-5, self.x0 - 2.0e-5]
+        phi = np.linspace(0.0, 1.0, 6, endpoint=False)
+        theta = np.linspace(0.0, 1.0, 5, endpoint=False)
+        surface = SurfaceRZFourier(
+            nfp=1,
+            stellsym=False,
+            mpol=1,
+            ntor=0,
+            quadpoints_phi=phi,
+            quadpoints_theta=theta,
         )
-        before = self.evaluator.batch_eval_count
-        before_jit = self.evaluator.jit_compile_count
-        batch = self.evaluator.evaluate_batch(starts)
-        self.assertEqual(self.evaluator.batch_eval_count, before + 1)
-        self.assertEqual(self.evaluator.jit_compile_count, before_jit + 1)
-        repeat = self.evaluator.evaluate_batch(starts)
-        self.assertEqual(self.evaluator.batch_eval_count, before + 2)
-        self.assertEqual(self.evaluator.jit_compile_count, before_jit + 1)
+        surface.set("rc(0,0)", 1.0)
+        surface.set("rc(1,0)", 0.3)
+        base_curves = create_equally_spaced_curves(
+            2, 1, stellsym=False, R0=1.0, R1=0.4, order=1, numquadpoints=8
+        )
+        base_currents = [Current(1.0e4), Current(1.0e4)]
+        base_currents[0].fix_all()
+        spec, x0, _names = stage2_spec_from_simsopt(
+            base_curves,
+            base_currents,
+            surface,
+            length_weight=1.0e-6,
+            curvature_threshold=5.0,
+            curvature_temperature=0.05,
+            msc_threshold=5.0,
+            cc_threshold=0.1,
+            cc_temperature=0.01,
+            cs_threshold=0.1,
+            cs_temperature=0.01,
+            total_length_threshold=20.0,
+        )
+        evaluator = Stage2JAXEvaluator(spec)
+        starts = np.stack([x0, x0 + 1.0e-5, x0 - 2.0e-5])
+        before = evaluator.batch_eval_count
+        before_jit = evaluator.jit_compile_count
+        batch = evaluator.evaluate_batch(starts)
+        self.assertEqual(evaluator.batch_eval_count, before + 1)
+        self.assertEqual(evaluator.jit_compile_count, before_jit + 1)
+        repeat = evaluator.evaluate_batch(starts)
+        self.assertEqual(evaluator.batch_eval_count, before + 2)
+        self.assertEqual(evaluator.jit_compile_count, before_jit + 1)
         for name in batch:
             np.testing.assert_array_equal(repeat[name], batch[name])
         self.assertEqual(batch["base_value"].shape, (3,))
-        self.assertEqual(
-            batch["base_grad"].shape, (3, self.evaluator.spec.n_dof)
-        )
+        self.assertEqual(batch["base_grad"].shape, (3, evaluator.spec.n_dof))
         self.assertEqual(
             batch["constraint_grads"].shape,
-            (3, len(self.evaluator.spec.constraint_names()),
-             self.evaluator.spec.n_dof),
+            (3, len(evaluator.spec.constraint_names()), evaluator.spec.n_dof),
         )
         for index in range(3):
-            physics = self.evaluator(starts[index])
+            physics = evaluator(starts[index])
             self.assertAlmostEqual(
                 batch["base_value"][index],
                 physics.base_value,
@@ -878,6 +928,26 @@ class Stage2JAXControlValidationTests(unittest.TestCase):
                 msc_threshold=None, cc_threshold=None, cc_temperature=0.01,
                 cs_threshold=None, cs_temperature=0.01,
             )
+        # Reject mixed boolean numeric vectors and unordered sets/mappings.
+        with self.assertRaises(ValueError):
+            Stage2JAXSpec(
+                n_basecurves=2, order=1, n_quad=8, nfp=1, stellsym=False,
+                quadpoints=np.arange(8, dtype=float) / 8.0,
+                surface_gamma=np.array([[[0.0, 0.0, 2.0]]]),
+                surface_unitnormal=np.array([[[0.0, 0.0, 1.0]]]),
+                surface_normal_norm=np.ones((1, 1)),
+                free_current_mask=np.array([True, False]),
+                fixed_currents=[True, 1.0],
+                length_weight=0.0,
+                flux_definition="quadratic_flux",
+                curvature_threshold=None, curvature_temperature=0.05,
+                msc_threshold=None, cc_threshold=None, cc_temperature=0.01,
+                cs_threshold=None, cs_temperature=0.01,
+            )
+        with self.assertRaises(ValueError):
+            stage2_spec_from_simsopt({object()}, [object()], object())
+        with self.assertRaises(ValueError):
+            stage2_spec_from_simsopt([object()], {object(): 1}, object())
 
 
 if __name__ == "__main__":

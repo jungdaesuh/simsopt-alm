@@ -115,18 +115,24 @@ def _strict_bool(name: str, value) -> bool:
 def _real_array(
     name: str, values, *, expected_ndim: Optional[int] = None, allow_nonfinite: bool = False
 ) -> np.ndarray:
-    if isinstance(values, (str, bytes, bool, np.bool_)):
+    if isinstance(values, (str, bytes, bool, np.bool_, Mapping, set, frozenset)):
         raise ValueError(f"{name} must be a real numeric array")
-    try:
-        raw = np.asarray(values)
-    except Exception as exc:
-        raise ValueError(f"{name} must be a real numeric array") from exc
+    if isinstance(values, np.ndarray):
+        raw = values
+    else:
+        try:
+            raw = np.asarray(values, dtype=object)
+        except Exception as exc:
+            raise ValueError(f"{name} must be a real numeric array") from exc
     if raw.dtype.kind == "O":
         flat = [item for item in raw.reshape(-1)]
         for item in flat:
             if not _is_real_scalar(item):
                 raise ValueError(f"{name} must contain real numbers")
-        arr = np.array([float(item) for item in flat], dtype=float).reshape(raw.shape)
+        try:
+            arr = np.array([float(item) for item in flat], dtype=float).reshape(raw.shape)
+        except OverflowError as exc:
+            raise ValueError(f"{name} must be finite") from exc
     elif raw.dtype.kind in ("f", "i", "u"):
         arr = np.array(raw, dtype=float, copy=True)
     else:
@@ -168,7 +174,7 @@ def fourier_sobolev_scales(
         raise ValueError("power must be nonnegative")
     min_scale_value = _positive("min_scale", min_scale)
     non_fourier_value = _positive("non_fourier_scale", non_fourier_scale)
-    if isinstance(dof_names, (str, bytes)):
+    if isinstance(dof_names, (str, bytes, Mapping, set, frozenset)):
         raise ValueError("dof_names must be a sequence of strings")
     try:
         names = list(dof_names)
@@ -883,7 +889,7 @@ def _validate_constraint_margins(
         margins = np.zeros(n_constraints, dtype=float)
         margins.setflags(write=False)
         return margins
-    if isinstance(constraint_margins, (str, bytes, bool, np.bool_)):
+    if isinstance(constraint_margins, (str, bytes, bool, np.bool_, Mapping, set, frozenset)):
         raise ValueError("constraint_margins must be scalar or a numeric vector")
     if isinstance(constraint_margins, np.ndarray):
         if constraint_margins.dtype.kind not in ("f", "i", "u", "O"):
@@ -932,7 +938,7 @@ def _validate_topological_constraint_indices(
     topological_constraint_indices, n_constraints: int
 ) -> Tuple[int, ...]:
     """Validate a sequence of distinct integer indices in ``[0, n_constraints)``."""
-    if isinstance(topological_constraint_indices, (str, bytes)):
+    if isinstance(topological_constraint_indices, (str, bytes, Mapping, set, frozenset)):
         raise ValueError(
             "topological_constraint_indices must be a sequence of integers"
         )
@@ -1348,9 +1354,19 @@ def _normalize_base_bounds(base_bounds, n_dof: int):
         hasattr(base_bounds, "lb") and hasattr(base_bounds, "ub")
     ):
         def _extract_bound_vec(raw_side, side_name: str) -> List[object]:
-            if isinstance(raw_side, (str, bytes, bool, np.bool_)):
+            if isinstance(
+                raw_side, (str, bytes, bool, np.bool_, Mapping, set, frozenset)
+            ):
                 raise ValueError(f"{side_name} must be a real numeric bound")
-            arr = np.asarray(raw_side)
+            if isinstance(raw_side, np.ndarray):
+                arr = raw_side
+            else:
+                try:
+                    arr = np.asarray(raw_side, dtype=object)
+                except Exception as exc:
+                    raise ValueError(
+                        f"{side_name} must be a real numeric bound"
+                    ) from exc
             if arr.dtype.kind not in ("f", "i", "u", "O"):
                 raise ValueError(f"{side_name} must be a real numeric bound")
             if arr.ndim == 0:

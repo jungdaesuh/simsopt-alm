@@ -1413,6 +1413,41 @@ class DistanceKernelTelemetryTests(unittest.TestCase):
         np.testing.assert_allclose(actual_cs[1], expected_cs[1], atol=1e-14)
         self.assertAlmostEqual(actual_cs[2], expected_cs[2], places=14)
 
+        # Unordered sets/mappings and mixed boolean arrays must be rejected.
+        pts = [
+            np.array([[0.0, 0.0, 0.0]]),
+            np.array([[1.0, 0.0, 0.0]]),
+            np.array([[2.0, 0.0, 0.0]]),
+        ]
+        with self.assertRaises(ValueError):
+            signed_constraints.soft_min_pair_distance(
+                pts, {(0, 1), (0, 2)}, 0.01, pair_weights=[1.0, 100.0]
+            )
+        with self.assertRaises(ValueError):
+            signed_constraints.soft_min_pair_distance(
+                pts, {(0, 1): "bad"}, 0.01
+            )
+        with self.assertRaises(ValueError):
+            signed_constraints.soft_min_pair_distance(
+                pts, [{0, 1}], 0.01
+            )
+        with self.assertRaises(ValueError):
+            signed_constraints.soft_min_pair_distance(
+                {0: pts[0]}, [(0, 0)], 0.01
+            )
+        with self.assertRaises(ValueError):
+            signed_constraints.soft_min_pair_distance(
+                [[[True, 0.0, 0.0]], pts[1]], [(0, 1)], 0.01
+            )
+        with self.assertRaises(ValueError):
+            signed_constraints.soft_min_pair_distance(
+                pts, [(0, 1), (0, 2)], 0.01, pair_weights=[True, 1.0]
+            )
+        with self.assertRaises(ValueError):
+            smooth_min_curve_curve_signed_constraint({c1, c2}, 0.1, 0.05, owner)
+        with self.assertRaises(ValueError):
+            smooth_min_curve_surface_signed_constraint({c1}, surface, 0.1, 0.05, owner_cs)
+
 
 class SignedConstraintsImportBoundaryTests(unittest.TestCase):
     def test_the_rows_import_nothing_from_the_solver(self):

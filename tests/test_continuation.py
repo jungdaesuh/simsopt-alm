@@ -632,3 +632,27 @@ def test_continuation_domain_guards_and_zero_eval_stage():
     assert len(res.stages) == 2
     assert res.success is True
     assert res.total_evals == 2
+
+    # Reject mixed boolean vectors and unordered sets/mappings on sequences.
+    with pytest.raises(ValueError):
+        prolongate_curve_fourier_coeffs([True] + [0.0] * 8, 1, 2)
+    with pytest.raises(ValueError):
+        transfer_curve_and_current_dofs({object()}, [object()])
+    with pytest.raises(ValueError):
+        transfer_curve_and_current_dofs([object()], {object(): 1})
+
+    class _HashableStage(ContinuationStage):
+        __hash__ = object.__hash__
+
+    with pytest.raises(ValueError):
+        run_continuation(
+            {_HashableStage("coarse", 1, 1e-2), _HashableStage("fine", 2, 1e-3)},
+            [0.0],
+            lambda st, x, m, b: _stage_output(x),
+        )
+    with pytest.raises(ValueError):
+        run_continuation(
+            {_HashableStage("coarse", 1, 1e-2): 1},
+            [0.0],
+            lambda st, x, m, b: _stage_output(x),
+        )

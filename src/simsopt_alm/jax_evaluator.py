@@ -34,7 +34,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from numbers import Integral, Real
-from typing import Dict, Optional, Tuple
+from typing import Dict, Mapping, Optional, Tuple
 
 import jax
 import jax.numpy as jnp
@@ -62,18 +62,54 @@ _FLUX_DEFINITIONS = {
 }
 
 
+def _is_real_scalar(item) -> bool:
+    if isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        return False
+    return isinstance(item, (Real, np.floating, np.integer))
+
+
+def _ordered_iterable(name: str, value) -> list:
+    """Materialize an ordered iterable, rejecting strings, bytes, mappings, and sets."""
+    if isinstance(value, (str, bytes, Mapping, set, frozenset)):
+        raise ValueError(f"{name} must be an ordered sequence")
+    try:
+        return list(value)
+    except TypeError as exc:
+        raise ValueError(f"{name} must be an ordered sequence") from exc
+
+
 def _require_finite(name: str, value) -> np.ndarray:
     return _require_real_array(name, value)
 
 
 def _require_real_array(name: str, value) -> np.ndarray:
-    """Return ``value`` as a finite float array, rejecting non-real dtypes."""
-    raw = np.asarray(value)
-    if raw.dtype.kind not in ("i", "u", "f"):
+    """Return ``value`` as a finite float array, rejecting non-real dtypes and mixed bools."""
+    if isinstance(value, (str, bytes, bool, np.bool_, Mapping, set, frozenset)):
+        raise ValueError(f"{name} must be a real numeric array")
+    if isinstance(value, np.ndarray):
+        raw = value
+    else:
+        try:
+            raw = np.asarray(value, dtype=object)
+        except Exception as exc:
+            raise ValueError(f"{name} must be a real numeric array") from exc
+    if raw.dtype.kind == "O":
+        flat = [item for item in raw.reshape(-1)]
+        for item in flat:
+            if not _is_real_scalar(item):
+                raise ValueError(f"{name} must contain real numbers")
+        try:
+            array = np.array([float(item) for item in flat], dtype=float).reshape(
+                raw.shape
+            )
+        except OverflowError as exc:
+            raise ValueError(f"{name} must be finite") from exc
+    elif raw.dtype.kind in ("i", "u", "f"):
+        array = raw.astype(float, copy=False)
+    else:
         raise ValueError(
             f"{name} must be a real numeric array; got dtype {raw.dtype}"
         )
-    array = raw.astype(float, copy=False)
     if not np.all(np.isfinite(array)):
         raise ValueError(f"{name} must be finite")
     return array
@@ -210,6 +246,10 @@ class Stage2JAXSpec:
             )
         if np.any(normal_norm <= 0.0):
             raise ValueError("surface_normal_norm must be positive")
+        if isinstance(
+            self.free_current_mask, (str, bytes, Mapping, set, frozenset)
+        ):
+            raise ValueError("free_current_mask must be boolean")
         mask = np.asarray(self.free_current_mask)
         if mask.shape != (base_count,):
             raise ValueError(
@@ -485,8 +525,8 @@ def stage2_spec_from_simsopt(
     ``len(base_curves) * nfp * (1 + int(stellsym))``, the image count
     ``coils_via_symmetries`` produces.
     """
-    base_curves = list(base_curves)
-    currents = list(currents)
+    base_curves = _ordered_iterable("base_curves", base_curves)
+    currents = _ordered_iterable("currents", currents)
     if not base_curves:
         raise ValueError("base_curves must contain at least one curve")
     if len(currents) != len(base_curves):
@@ -647,7 +687,7 @@ def stage2_spec_from_simsopt(
             seen_free_roots.add(storage_key)
             free_root_refs.append(storage)
     if coils is not None:
-        coils_list = list(coils)
+        coils_list = _ordered_iterable("coils", coils)
         expected = n_basecurves * nfp * (1 + int(stellsym))
         if len(coils_list) != expected:
             raise ValueError(
