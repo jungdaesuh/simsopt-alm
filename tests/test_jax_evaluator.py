@@ -745,7 +745,12 @@ class Stage2JAXControlValidationTests(unittest.TestCase):
         fixed = Current(1e5)
         fixed.fix_all()
         free = Current(1e4)
-        for expr in (fixed - free, fixed + free):
+        for expr in (
+            fixed - free,
+            fixed + free,
+            2.0 * (fixed - free),
+            -0.5 * (2.0 * (fixed + free)),
+        ):
             with self.assertRaises(ValueError):
                 stage2_spec_from_simsopt([c1], [expr], surf)
 

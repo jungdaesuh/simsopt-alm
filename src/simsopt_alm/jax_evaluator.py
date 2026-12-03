@@ -402,10 +402,23 @@ def _current_dof_and_scale(current) -> Tuple[float, float, object]:
     wrappers and zero scales)."""
     root, total_scale = _unwrap_scaled_current(current)
     physical = _current_value(current)
+    if getattr(root, "parents", ()):
+        raise ValueError(
+            "composite current expressions (such as CurrentSum) are not supported; "
+            "use Current or ScaledCurrent"
+        )
+    root_x = getattr(root, "x", None)
+    if root_x is not None and np.size(np.asarray(root_x)) == 1:
+        root_x_val = float(np.asarray(root_x, dtype=float).reshape(-1)[0])
+        root_phys = _current_value(root)
+        if not np.isclose(root_x_val, root_phys, rtol=1e-12, atol=1e-15):
+            raise ValueError(
+                "composite or offset current expressions are not supported; "
+                "use Current or ScaledCurrent"
+            )
     if root is not current:
-        x = getattr(root, "x", None)
-        if x is not None and np.size(np.asarray(x)) == 1:
-            return float(np.asarray(x, dtype=float).reshape(-1)[0]), total_scale, root
+        if root_x is not None and np.size(np.asarray(root_x)) == 1:
+            return float(np.asarray(root_x, dtype=float).reshape(-1)[0]), total_scale, root
         root_val = _current_value(root)
         return root_val, total_scale, root
     scale_attr = getattr(current, "scale", None)
@@ -417,19 +430,6 @@ def _current_dof_and_scale(current) -> Tuple[float, float, object]:
         if x is not None and np.size(np.asarray(x)) == 1:
             return float(np.asarray(x, dtype=float).reshape(-1)[0]), scale_f, root
         return (0.0 if scale_f == 0.0 else physical / scale_f), scale_f, root
-    if getattr(root, "parents", ()):
-        raise ValueError(
-            "composite current expressions (such as CurrentSum) are not supported; "
-            "use Current or ScaledCurrent"
-        )
-    x = getattr(current, "x", None)
-    if x is not None and np.size(np.asarray(x)) == 1:
-        x_val = float(np.asarray(x, dtype=float).reshape(-1)[0])
-        if not np.isclose(x_val, physical, rtol=1e-12, atol=1e-15):
-            raise ValueError(
-                "composite or offset current expressions are not supported; "
-                "use Current or ScaledCurrent"
-            )
     return physical, 1.0, root
 
 
