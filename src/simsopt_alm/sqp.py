@@ -697,35 +697,86 @@ def nonnegative_kkt_witness(
             interior = (r_vec > lo_scaled) & (r_vec < hi_scaled)
             return a_scaled.T @ np.where(interior, clipped, 0.0)
 
-        try:
-            proj_res = minimize(
-                _proj_obj,
-                v_start,
-                jac=_proj_grad,
-                bounds=proj_bounds,
-                constraints=proj_constraints,
-                method="SLSQP",
-                options={"maxiter": 200, "ftol": 1e-15},
-            )
-            if proj_res.x is not None:
-                u_proj = np.maximum(
-                    0.0, np.asarray(proj_res.x, dtype=float) * v_scale
+        def _run_proj_from(seed_v: np.ndarray) -> Tuple[np.ndarray, float, float]:
+            seed = np.maximum(0.0, np.asarray(seed_v, dtype=float).copy())
+            if complementarity_tol is not None:
+                pos_c = constraint_slack > 0.0
+                seed = np.minimum(seed, ub_v)
+                s_d = float(np.dot(slack_scaled, seed))
+                if s_d > complementarity_tol and s_d > 0.0:
+                    seed[pos_c] *= complementarity_tol / s_d
+            try:
+                res = minimize(
+                    _proj_obj,
+                    seed,
+                    jac=_proj_grad,
+                    bounds=proj_bounds,
+                    constraints=proj_constraints,
+                    method="SLSQP",
+                    options={"maxiter": 200, "ftol": 1e-15},
                 )
-            else:
-                u_proj = np.maximum(0.0, v_start * v_scale)
-        except (RuntimeError, ValueError):
-            u_proj = np.maximum(0.0, v_start * v_scale)
+                u_cand = np.maximum(
+                    0.0,
+                    np.asarray(
+                        res.x if res.x is not None else seed, dtype=float
+                    )
+                    * v_scale,
+                )
+            except (RuntimeError, ValueError):
+                u_cand = np.maximum(0.0, seed * v_scale)
+            if complementarity_tol is not None:
+                pos_c = constraint_slack > 0.0
+                s_d = float(np.dot(constraint_slack, u_cand))
+                if s_d > complementarity_tol and s_d > 0.0:
+                    sc = np.nextafter(complementarity_tol / s_d, 0.0)
+                    u_cand[pos_c] *= max(0.0, float(sc))
+                    if float(np.dot(constraint_slack, u_cand)) > complementarity_tol:
+                        u_cand[pos_c] *= 1.0 - 1e-14
+            s_c, c_c = _metrics(u_cand)
+            return u_cand, s_c, c_c
 
-        if complementarity_tol is not None:
-            pos_c_slack = constraint_slack > 0.0
-            s_dot = float(np.dot(constraint_slack, u_proj))
-            if s_dot > complementarity_tol and s_dot > 0.0:
-                scale = np.nextafter(complementarity_tol / s_dot, 0.0)
-                u_proj[pos_c_slack] *= max(0.0, float(scale))
-                if float(np.dot(constraint_slack, u_proj)) > complementarity_tol:
-                    u_proj[pos_c_slack] *= 1.0 - 1e-14
-
-        stat_proj, comp_proj = _metrics(u_proj)
+        u_proj, stat_proj, comp_proj = _run_proj_from(v_start)
+        if stat_proj > (0.0 if stationarity_tol is None else stationarity_tol):
+            r_cur = g_scaled + a_scaled @ np.where(
+                v_scale > 0.0, u_proj / v_scale, 0.0
+            )
+            clipped_hi = np.flatnonzero(r_cur > hi_scaled)
+            clipped_lo = np.flatnonzero(r_cur < lo_scaled)
+            escape_seeds: List[np.ndarray] = []
+            for j in range(min(n_active, 8)):
+                col_j = a_scaled[:, j]
+                cand_steps = []
+                for idx in clipped_hi:
+                    if col_j[idx] < -1e-15:
+                        cand_steps.append(-r_cur[idx] / col_j[idx])
+                for idx in clipped_lo:
+                    if col_j[idx] > 1e-15:
+                        cand_steps.append(-r_cur[idx] / col_j[idx])
+                if cand_steps:
+                    seed_v = np.where(v_scale > 0.0, u_proj / v_scale, 0.0)
+                    seed_v[j] += float(min(cand_steps))
+                    escape_seeds.append(seed_v)
+            for seed_v in escape_seeds:
+                u_esc, stat_esc, comp_esc = _run_proj_from(seed_v)
+                esc_ok = (
+                    (stationarity_tol is None or stat_esc <= stationarity_tol)
+                    and (
+                        complementarity_tol is None
+                        or comp_esc <= complementarity_tol
+                    )
+                )
+                cur_ok = (
+                    (stationarity_tol is None or stat_proj <= stationarity_tol)
+                    and (
+                        complementarity_tol is None
+                        or comp_proj <= complementarity_tol
+                    )
+                )
+                if (esc_ok and not cur_ok) or (
+                    esc_ok == cur_ok
+                    and (stat_esc, comp_esc) < (stat_proj, comp_proj)
+                ):
+                    u_proj, stat_proj, comp_proj = u_esc, stat_esc, comp_esc
         proj_ok = (
             (stationarity_tol is None or stat_proj <= stationarity_tol)
             and (
