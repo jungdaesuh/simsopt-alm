@@ -788,9 +788,79 @@ def nonnegative_kkt_witness(
                 break
 
         if stat_proj > stat_target:
-            # Coupled multi-constraint escape from initial v_start: sum
-            # individual escape rays and step to each clipped coordinate's
-            # zero-crossing along that ray.
+            # Coupled multi-constraint escape: solve an LP to pull every
+            # enterable clipped coordinate simultaneously into [lo, hi].
+            r_init = g_scaled + a_scaled @ v_start
+            ent_hi = np.flatnonzero(
+                (r_init > hi_scaled) & np.any(a_scaled < -1e-15, axis=1)
+            )
+            ent_lo = np.flatnonzero(
+                (r_init < lo_scaled) & np.any(a_scaled > 1e-15, axis=1)
+            )
+            if ent_hi.size > 0 or ent_lo.size > 0:
+                lp_rows = []
+                lp_rhs_zero = []
+                lp_rhs_box = []
+                if ent_hi.size > 0:
+                    lp_rows.append(a_scaled[ent_hi])
+                    lp_rhs_zero.append(-g_scaled[ent_hi])
+                    lp_rhs_box.append(hi_scaled[ent_hi] - g_scaled[ent_hi])
+                if ent_lo.size > 0:
+                    lp_rows.append(-a_scaled[ent_lo])
+                    lp_rhs_zero.append(g_scaled[ent_lo])
+                    lp_rhs_box.append(g_scaled[ent_lo] - lo_scaled[ent_lo])
+                if complementarity_tol is not None and np.any(
+                    constraint_slack > 0.0
+                ):
+                    comp_row = (slack_scaled / c_scale)[np.newaxis, :]
+                    comp_rhs = np.array(
+                        [complementarity_tol / c_scale], dtype=float
+                    )
+                    lp_rows.append(comp_row)
+                    lp_rhs_zero.append(comp_rhs)
+                    lp_rhs_box.append(comp_rhs)
+                a_lp = np.vstack(lp_rows)
+                lp_res = linprog(
+                    np.ones(n_active, dtype=float),
+                    A_ub=a_lp,
+                    b_ub=np.concatenate(lp_rhs_zero),
+                    bounds=proj_bounds,
+                    method="highs",
+                )
+                if not (lp_res.success and lp_res.x is not None):
+                    lp_res = linprog(
+                        np.ones(n_active, dtype=float),
+                        A_ub=a_lp,
+                        b_ub=np.concatenate(lp_rhs_box),
+                        bounds=proj_bounds,
+                        method="highs",
+                    )
+                if lp_res.success and lp_res.x is not None:
+                    u_lp, stat_lp, comp_lp = _run_proj_from(
+                        np.asarray(lp_res.x, dtype=float)
+                    )
+                    lp_ok = (
+                        (stationarity_tol is None or stat_lp <= stationarity_tol)
+                        and (
+                            complementarity_tol is None
+                            or comp_lp <= complementarity_tol
+                        )
+                    )
+                    cur_ok = (
+                        (stationarity_tol is None or stat_proj <= stationarity_tol)
+                        and (
+                            complementarity_tol is None
+                            or comp_proj <= complementarity_tol
+                        )
+                    )
+                    if (lp_ok and not cur_ok) or (
+                        lp_ok == cur_ok
+                        and (stat_lp, comp_lp) < (stat_proj, comp_proj)
+                    ):
+                        u_proj, stat_proj, comp_proj = u_lp, stat_lp, comp_lp
+
+        if stat_proj > stat_target:
+            # Fallback ray along summed individual escape steps.
             r_cur = g_scaled + a_scaled @ v_start
             clipped_hi = np.flatnonzero(r_cur > hi_scaled)
             clipped_lo = np.flatnonzero(r_cur < lo_scaled)
@@ -1830,7 +1900,10 @@ def minimize_boxed_sqp(
         and returned_entry["topological_ok"]
         and shifted_returned_witness.stationarity_norm <= eff_stationarity_tol
         and shifted_returned_witness.complementarity_gap <= shifted_comp_tol
-        and witness.complementarity_gap <= eff_comp_tol
+        and (
+            bool(np.any(margins > 0.0))
+            or witness.complementarity_gap <= eff_comp_tol
+        )
     )
 
     return SQPResult(

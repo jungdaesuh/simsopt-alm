@@ -1554,6 +1554,60 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
             self.assertTrue(res.success, res.message)
             self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
 
+        # R9-F01: unequal-ratio coupled constraints [[1, -1, 2], [1, 0.25, -1]].
+        for bound_pair, x_init, grad_vec, rows_list in (
+            (
+                [(0.0, None)] * 3,
+                [8e-7] * 3,
+                [10.0] * 3,
+                [np.array([1.0, -1.0, 2.0]), np.array([1.0, 0.25, -1.0])],
+            ),
+            (
+                [(0.0, None)] * 3,
+                [8e-7] * 3,
+                [10.0] * 3,
+                [np.array([1.0, 0.25, -1.0]), np.array([1.0, -1.0, 2.0])],
+            ),
+            (
+                [(None, 0.0)] * 3,
+                [-8e-7] * 3,
+                [-10.0] * 3,
+                [np.array([-1.0, 1.0, -2.0]), np.array([-1.0, -0.25, 1.0])],
+            ),
+        ):
+            x0_arr = np.array(x_init)
+            grad_arr = np.array(grad_vec)
+            res = minimize_boxed_sqp(
+                x0_arr,
+                ["c0", "c1"],
+                lambda x, r_tuple=tuple(rows_list), g0=grad_arr, x_ref=x0_arr: ALMPhysics(
+                    base_value=float(1.0 + np.dot(g0, x - x_ref)),
+                    base_grad=g0.copy(),
+                    constraint_values=np.array([float(np.dot(r, x - x_ref)) for r in r_tuple]),
+                    constraint_grads=r_tuple,
+                ),
+                SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+                base_bounds=bound_pair,
+            )
+            self.assertTrue(res.success, res.message)
+            self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
+
+        # R9-F03: small safety margin (1e-5 < active_tol) must still succeed.
+        r9_3 = minimize_boxed_sqp(
+            np.array([0.95]),
+            ["g"],
+            lambda x: ALMPhysics(
+                base_value=float((x[0] - 2.0) ** 2),
+                base_grad=np.array([2.0 * (x[0] - 2.0)]),
+                constraint_values=np.array([float(x[0] - 1.0)]),
+                constraint_grads=(np.array([1.0]),),
+            ),
+            SQPSettings(max_outer_steps=15, global_step_box=None),
+            constraint_margins=[1e-5],
+        )
+        self.assertTrue(r9_3.success, r9_3.message)
+        self.assertAlmostEqual(float(r9_3.x[0]), 0.99999, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

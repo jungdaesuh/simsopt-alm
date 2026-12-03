@@ -1281,6 +1281,22 @@ class DistanceKernelTelemetryTests(unittest.TestCase):
         for grad in grads:
             self.assertTrue(np.all(np.isfinite(grad)))
 
+    def test_sparse_underflowing_pair_weights_fall_back_to_dense(self):
+        # R9-F02: extreme dynamic range in pair_weights must fall back to dense
+        # when retained sparse weights underflow to zero.
+        p0 = np.zeros((256, 3))
+        p1 = np.tile([6.0, 0.0, 0.0], (256, 1))
+        p1[0] = [0.1, 0.0, 0.0]
+        p2 = np.tile([9.0, 0.0, 0.0], (256, 1))
+        hard_min, soft_min, grads = signed_constraints.soft_min_pair_distance(
+            [p0, p1, p2], [(0, 1), (0, 2)], 0.001, pair_weights=[1e-300, 1e300]
+        )
+        self.assertAlmostEqual(hard_min, 0.1, places=12)
+        self.assertTrue(np.isfinite(soft_min))
+        self.assertAlmostEqual(soft_min, 0.7842353503287404, places=10)
+        for grad in grads:
+            self.assertTrue(np.all(np.isfinite(grad)))
+
 
 class SignedConstraintsImportBoundaryTests(unittest.TestCase):
     def test_the_rows_import_nothing_from_the_solver(self):
