@@ -726,6 +726,41 @@ def nonnegative_kkt_witness(
                 )
             except (RuntimeError, ValueError):
                 u_cand = np.maximum(0.0, seed * v_scale)
+            # Active-set lsq_linear polish handles extreme row anisotropy where
+            # SLSQP's identity-initialized BFGS stalls on tiny interior gradients.
+            v_pol = np.where(v_scale > 0.0, u_cand / v_scale, 0.0)
+            lb_pol = np.zeros(n_active, dtype=float)
+            ub_pol = (
+                ub_v.copy()
+                if complementarity_tol is not None
+                else np.full(n_active, np.inf, dtype=float)
+            )
+            for _ in range(3):
+                r_pol = g_scaled + a_scaled @ v_pol
+                interior_pol = (r_pol > lo_scaled) & (r_pol < hi_scaled)
+                if not np.any(interior_pol):
+                    break
+                try:
+                    ls_pol = lsq_linear(
+                        a_scaled[interior_pol],
+                        -g_scaled[interior_pol],
+                        bounds=(lb_pol, ub_pol),
+                    )
+                except (RuntimeError, ValueError):
+                    break
+                if ls_pol.x is None:
+                    break
+                v_next = np.maximum(0.0, np.asarray(ls_pol.x, dtype=float))
+                if (
+                    complementarity_tol is not None
+                    and float(np.dot(slack_scaled, v_next)) > complementarity_tol
+                ):
+                    break
+                if _proj_obj(v_next) < _proj_obj(v_pol):
+                    v_pol = v_next
+                    u_cand = v_pol * v_scale
+                else:
+                    break
             if complementarity_tol is not None:
                 pos_c = constraint_slack > 0.0
                 s_d = float(np.dot(constraint_slack, u_cand))
