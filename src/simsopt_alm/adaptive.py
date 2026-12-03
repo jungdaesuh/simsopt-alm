@@ -150,10 +150,6 @@ def _readonly(array) -> np.ndarray:
     return owned
 
 
-def _optional_readonly(array) -> Optional[np.ndarray]:
-    return None if array is None else _readonly(array)
-
-
 @set_module("simsopt_alm.adaptive")
 def fourier_sobolev_scales(
     dof_names: Sequence[str],
@@ -1169,38 +1165,6 @@ def _round_int_pow2_to_float(total: int, exp2: int) -> float:
     return -val if neg else val
 
 
-def _exact_fsum(values: Sequence[float]) -> float:
-    """Bit-exact order-invariant IEEE-754 sum with no overflow or underflow."""
-    terms: List[Tuple[int, int]] = []
-    pos_inf = False
-    neg_inf = False
-    for raw in values:
-        v = float(raw)
-        if v != v:
-            return float("nan")
-        if v == np.inf:
-            pos_inf = True
-            continue
-        if v == -np.inf:
-            neg_inf = True
-            continue
-        if v != 0.0:
-            terms.append(_float_to_int_exp(v))
-    if pos_inf and neg_inf:
-        return float("nan")
-    if pos_inf:
-        return float("inf")
-    if neg_inf:
-        return float("-inf")
-    if not terms:
-        return 0.0
-    e_min = min(e for _, e in terms)
-    total = 0
-    for m_i, e_i in terms:
-        total += m_i << (e_i - e_min)
-    return _round_int_pow2_to_float(total, e_min)
-
-
 def _exact_dot(a: np.ndarray, b: np.ndarray, extra: float = 0.0) -> float:
     """Bit-exact column-order-invariant ``extra + dot(a, b)``."""
     a_arr = np.asarray(a, dtype=float).reshape(-1)
@@ -1286,7 +1250,7 @@ def _safe_l2_norm(vec: np.ndarray) -> float:
     if peak == 0.0:
         return 0.0
     scaled = arr / peak
-    with np.errstate(over="ignore"):
+    with np.errstate(over="ignore", under="ignore"):
         return float(peak * np.sqrt(float(np.dot(scaled, scaled))))
 
 
@@ -1302,7 +1266,7 @@ def _safe_col_norms(mat: np.ndarray) -> np.ndarray:
     out = np.zeros(arr.shape[1], dtype=float)
     if np.any(finite_pos):
         sub = arr[:, finite_pos] / peaks[finite_pos][np.newaxis, :]
-        with np.errstate(over="ignore"):
+        with np.errstate(over="ignore", under="ignore"):
             out[finite_pos] = peaks[finite_pos] * np.sqrt(
                 np.sum(sub * sub, axis=0)
             )
@@ -1354,14 +1318,15 @@ def _bad_trial_barrier(
     rejected direction so the line search backtracks toward ``z_anchor``.
     """
     anchor = np.asarray(z_anchor, dtype=float)
-    delta = np.asarray(z_value, dtype=float) - anchor
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        delta = np.asarray(z_value, dtype=float) - anchor
     dist = _safe_l2_norm(delta)
     grad_anchor = np.asarray(grad_anchor, dtype=float)
     f_base = float(f_anchor) if np.isfinite(f_anchor) else 0.0
     grad_norm = _safe_l2_norm(grad_anchor)
     if not np.isfinite(grad_norm):
         grad_norm = 0.0
-    with np.errstate(over="ignore"):
+    with np.errstate(over="ignore", under="ignore"):
         slope = max(
             1.0e2,
             10.0 * grad_norm,
@@ -1370,7 +1335,7 @@ def _bad_trial_barrier(
     if not np.isfinite(slope):
         slope = 1.0e100
     if dist > 1e-15:
-        with np.errstate(over="ignore"):
+        with np.errstate(over="ignore", under="ignore"):
             barrier_val = f_base + slope * (dist + 0.1)
             barrier_grad = (slope / dist) * delta
         if np.isfinite(barrier_val) and np.all(np.isfinite(barrier_grad)):
@@ -1409,9 +1374,10 @@ def _measure(
     solver_surrogate = np.array(surrogate_signed, dtype=float, copy=True)
     solver_hard = np.array(hard_signed, dtype=float, copy=True)
     if active.size > 0:
-        solver_smooth[active] += margins[active]
-        solver_surrogate[active] += margins[active]
-        solver_hard[active] += margins[active]
+        with np.errstate(over="ignore", under="ignore"):
+            solver_smooth[active] += margins[active]
+            solver_surrogate[active] += margins[active]
+            solver_hard[active] += margins[active]
     smooth_max = _max_value(np.maximum(smooth_values[active], 0.0))
     hard_max = _max_value(hard_violation)
     solver_smooth_max = _max_value(np.maximum(solver_smooth[active], 0.0))
@@ -1712,7 +1678,8 @@ def minimize_adaptive_alm(
     bounds = _scaled_bounds(physical_bounds, scale, n_dof)
 
     def _to_physical(z_value: np.ndarray) -> np.ndarray:
-        x_val = scale * np.asarray(z_value, dtype=float)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            x_val = scale * np.asarray(z_value, dtype=float)
         if physical_bounds is not None:
             x_val = _clip_to_bounds(x_val, physical_bounds)
         return x_val
@@ -1843,15 +1810,18 @@ def minimize_adaptive_alm(
     if fixed_reference is None:
         fixed_reference = max(abs(first_objective), settings.reference_floor)
 
-    penalty_cap_raw = settings.relative_penalty_max * fixed_reference
-    fixed_penalty_cap = (
-        min(penalty_cap_raw, _MAX_FINITE_SCALE)
-        if np.isfinite(penalty_cap_raw)
-        else _MAX_FINITE_SCALE
-    )
+    with np.errstate(over="ignore", under="ignore", divide="ignore"):
+        penalty_cap_raw = settings.relative_penalty_max * fixed_reference
+    if not np.isfinite(penalty_cap_raw):
+        fixed_penalty_cap = _MAX_FINITE_SCALE
+    elif penalty_cap_raw <= 0.0:
+        fixed_penalty_cap = float(np.finfo(float).tiny)
+    else:
+        fixed_penalty_cap = min(penalty_cap_raw, _MAX_FINITE_SCALE)
     if checkpoint is None:
         if validated_initial_penalty is None:
-            raw_init_penalty = relative_penalty * fixed_reference
+            with np.errstate(over="ignore", under="ignore"):
+                raw_init_penalty = relative_penalty * fixed_reference
             penalty_physical = (
                 min(raw_init_penalty, _MAX_FINITE_SCALE)
                 if np.isfinite(raw_init_penalty)
@@ -1862,7 +1832,8 @@ def minimize_adaptive_alm(
                     "initial physical penalty overflowed or underflowed"
                 )
         else:
-            raw_rel = penalty_physical / fixed_reference
+            with np.errstate(over="ignore", under="ignore", divide="ignore"):
+                raw_rel = penalty_physical / fixed_reference
             if not np.isfinite(raw_rel) or raw_rel <= 0.0:
                 raise ValueError(
                     "initial_penalty / fixed_reference overflowed or underflowed"
@@ -1873,7 +1844,8 @@ def minimize_adaptive_alm(
         relative_penalty = min(relative_penalty, settings.relative_penalty_max)
     else:
         penalty_physical = min(penalty_physical, fixed_penalty_cap)
-        raw_rel = penalty_physical / fixed_reference
+        with np.errstate(over="ignore", under="ignore", divide="ignore"):
+            raw_rel = penalty_physical / fixed_reference
         if not np.isfinite(raw_rel) or raw_rel <= 0.0:
             raise ValueError(
                 "penalty_physical / fixed_reference overflowed or underflowed"
@@ -1906,24 +1878,26 @@ def minimize_adaptive_alm(
         hard_signed_value, hard_violation_value, _ = _hard_channels(
             physics_value
         )
-        if non_topological_indices.size > 0 and (
-            np.any(
-                hard_signed_value[non_topological_indices]
-                + margins[non_topological_indices]
-                > settings.feasibility_tol
-            )
-            or np.any(
-                smooth_values[non_topological_indices]
-                + margins[non_topological_indices]
-                > settings.feasibility_tol
-            )
-            or np.any(
-                surrogate_values[non_topological_indices]
-                + margins[non_topological_indices]
-                > settings.feasibility_tol
-            )
-        ):
-            return False
+        if non_topological_indices.size > 0:
+            with np.errstate(over="ignore", under="ignore"):
+                hard_m = (
+                    hard_signed_value[non_topological_indices]
+                    + margins[non_topological_indices]
+                )
+                smooth_m = (
+                    smooth_values[non_topological_indices]
+                    + margins[non_topological_indices]
+                )
+                surr_m = (
+                    surrogate_values[non_topological_indices]
+                    + margins[non_topological_indices]
+                )
+            if (
+                np.any(hard_m > settings.feasibility_tol)
+                or np.any(smooth_m > settings.feasibility_tol)
+                or np.any(surr_m > settings.feasibility_tol)
+            ):
+                return False
         return _max_value(hard_violation_value) <= settings.feasibility_tol
 
     def _passes_physical(
@@ -2033,22 +2007,19 @@ def minimize_adaptive_alm(
                     measure_dict["shift"][non_topological_indices],
                     measure_dict["surrogate_shift"][non_topological_indices],
                 )
+                with np.errstate(over="ignore", under="ignore"):
+                    diff_sh = np.abs(smooth_active - hard_active)
+                    diff_uh = np.abs(surr_active - hard_active)
                 if np.any(
                     (active_shift > 0.0)
-                    & (
-                        np.maximum(
-                            np.abs(smooth_active - hard_active),
-                            np.abs(surr_active - hard_active),
-                        )
-                        > settings.feasibility_tol
-                    )
+                    & (np.maximum(diff_sh, diff_uh) > settings.feasibility_tol)
                 ):
                     return False
                 channel_solver_comp = max(
                     measure_dict["solver_hard_complementarity_gap"],
                     measure_dict["solver_surrogate_complementarity_gap"],
                 )
-                with np.errstate(over="ignore"):
+                with np.errstate(over="ignore", under="ignore", divide="ignore"):
                     hard_comp_eff = (
                         channel_solver_comp / fixed_reference
                         if use_scale_relative_tol
@@ -2076,7 +2047,7 @@ def minimize_adaptive_alm(
         if eff_mult_max is not None and np.any(measure_dict["shift"] > eff_mult_max):
             return False
         if use_scale_relative_tol:
-            with np.errstate(over="ignore", invalid="ignore"):
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
                 norm_grad = measure_dict["augmented_grad"] / fixed_reference
                 comp_scaled = (
                     measure_dict["complementarity_gap"] / fixed_reference
@@ -2105,7 +2076,8 @@ def minimize_adaptive_alm(
 
     def _refresh_adaptive_penalty(reference_value: float) -> None:
         nonlocal penalty_physical
-        scaled = relative_penalty * reference_value
+        with np.errstate(over="ignore", under="ignore"):
+            scaled = relative_penalty * reference_value
         if not np.isfinite(scaled) or scaled > _MAX_FINITE_SCALE:
             penalty_physical = _MAX_FINITE_SCALE
         elif scaled <= 0.0:
@@ -2119,6 +2091,9 @@ def minimize_adaptive_alm(
             and np.isfinite(m_dict["complementarity_gap"])
             and np.isfinite(m_dict["smooth_max_violation"])
             and np.isfinite(m_dict["hard_max_violation"])
+            and np.isfinite(m_dict["solver_smooth_max_violation"])
+            and np.isfinite(m_dict["solver_surrogate_max_violation"])
+            and np.isfinite(m_dict["solver_hard_max_violation"])
         )
 
     # Re-certify any resumed checkpoint incumbent up front (before the outer
@@ -2202,10 +2177,14 @@ def minimize_adaptive_alm(
             _refresh_adaptive_penalty(reference)
         else:
             penalty_physical = min(penalty_physical, fixed_penalty_cap)
-            relative_penalty = min(
-                penalty_physical / fixed_reference,
-                settings.relative_penalty_max,
-            )
+            with np.errstate(over="ignore", under="ignore", divide="ignore"):
+                rel_raw = float(penalty_physical) / float(fixed_reference)
+            if not np.isfinite(rel_raw):
+                relative_penalty = settings.relative_penalty_max
+            elif rel_raw <= 0.0:
+                relative_penalty = float(np.finfo(float).tiny)
+            else:
+                relative_penalty = min(rel_raw, settings.relative_penalty_max)
         (
             best_margined_x,
             best_margined_objective,
@@ -2245,14 +2224,15 @@ def minimize_adaptive_alm(
             message = "KKT tolerances met at the outer iterate"
             break
 
-        gtol_physical = min(
-            settings.stationarity_tol * (fixed_reference if use_scale_relative_tol else 1.0),
-            settings.relative_stationarity_tol * fixed_reference,
-        )
-        scale_min = float(np.min(scale)) if scale.size > 0 else 1.0
-        inner_gtol = max(
-            1e-30, min(1e-4, gtol_physical * min(1.0, scale_min) / reference)
-        )
+        with np.errstate(over="ignore", under="ignore", divide="ignore"):
+            gtol_physical = min(
+                settings.stationarity_tol * (fixed_reference if use_scale_relative_tol else 1.0),
+                settings.relative_stationarity_tol * fixed_reference,
+            )
+            scale_min = float(np.min(scale)) if scale.size > 0 else 1.0
+            inner_gtol = max(
+                1e-30, min(1e-4, gtol_physical * min(1.0, scale_min) / reference)
+            )
         effective_maxcor = int(
             min(
                 settings.maxcor,
@@ -2563,8 +2543,8 @@ def minimize_adaptive_alm(
         _, _, dual_values = _hard_channels(trial_physics)
         solver_dual = np.array(dual_values, dtype=float, copy=True)
         if non_topological_indices.size > 0:
-            solver_dual[non_topological_indices] += active_margins
             with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                solver_dual[non_topological_indices] += active_margins
                 shifted_violation = float(
                     _max_value(
                         np.abs(
@@ -2589,7 +2569,7 @@ def minimize_adaptive_alm(
         if not converged and non_topological_indices.size > 0:
             if settings.use_dual_update_gate:
                 if use_scale_relative_tol:
-                    with np.errstate(over="ignore", invalid="ignore"):
+                    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
                         norm_grad = measure["augmented_grad"] / fixed_reference
                         penalty_ratio = (
                             float(penalty_physical) / float(fixed_reference)
@@ -2633,7 +2613,7 @@ def minimize_adaptive_alm(
                 gate = True
             if gate:
                 updated = np.array(multipliers, dtype=float, copy=True)
-                with np.errstate(over="ignore", invalid="ignore"):
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                     raw_updated = (
                         multipliers[non_topological_indices]
                         + penalty_physical
@@ -2667,8 +2647,12 @@ def minimize_adaptive_alm(
             )
         if not np.isfinite(rec_pen_scaled):
             rec_pen_scaled = _MAX_FINITE_SCALE
+        elif rec_pen_scaled <= 0.0:
+            rec_pen_scaled = float(np.finfo(float).tiny)
         if not np.isfinite(rec_rel_pen):
             rec_rel_pen = _MAX_FINITE_SCALE
+        elif rec_rel_pen <= 0.0:
+            rec_rel_pen = float(np.finfo(float).tiny)
         record = AdaptiveALMOuterRecord(
             outer_iteration=outer_iteration,
             reference=float(reference),
@@ -2732,10 +2716,11 @@ def minimize_adaptive_alm(
         prev_penalty_state = (penalty_physical, relative_penalty)
         if shifted_violation <= settings.relax_feasibility_tol:
             if settings.adaptive_penalty:
-                relative_penalty = max(
-                    settings.relative_penalty_min,
-                    relative_penalty * settings.penalty_relax,
-                )
+                with np.errstate(over="ignore", under="ignore"):
+                    relative_penalty = max(
+                        settings.relative_penalty_min,
+                        float(relative_penalty) * float(settings.penalty_relax),
+                    )
                 _refresh_adaptive_penalty(current_reference(trial_physics))
             previous_shifted_violation = shifted_violation
             has_violation_history = True
@@ -2748,7 +2733,8 @@ def minimize_adaptive_alm(
             previous_shifted_violation = shifted_violation
             has_violation_history = True
             if settings.adaptive_penalty:
-                requested = relative_penalty * settings.penalty_scale
+                with np.errstate(over="ignore", under="ignore"):
+                    requested = float(relative_penalty) * float(settings.penalty_scale)
                 capped = (
                     min(requested, settings.relative_penalty_max)
                     if np.isfinite(requested)
@@ -2762,7 +2748,8 @@ def minimize_adaptive_alm(
                 relative_penalty = capped
                 _refresh_adaptive_penalty(current_reference(trial_physics))
             else:
-                requested = penalty_physical * settings.penalty_scale
+                with np.errstate(over="ignore", under="ignore", divide="ignore"):
+                    requested = float(penalty_physical) * float(settings.penalty_scale)
                 capped = (
                     min(requested, fixed_penalty_cap)
                     if np.isfinite(requested)
@@ -2774,10 +2761,14 @@ def minimize_adaptive_alm(
                     and shifted_violation > settings.feasibility_tol
                 )
                 penalty_physical = capped
-                relative_penalty = min(
-                    penalty_physical / fixed_reference,
-                    settings.relative_penalty_max,
-                )
+                with np.errstate(over="ignore", under="ignore", divide="ignore"):
+                    rel_raw = float(penalty_physical) / float(fixed_reference)
+                if not np.isfinite(rel_raw):
+                    relative_penalty = settings.relative_penalty_max
+                elif rel_raw <= 0.0:
+                    relative_penalty = float(np.finfo(float).tiny)
+                else:
+                    relative_penalty = min(rel_raw, settings.relative_penalty_max)
             if penalty_cap_blocked:
                 termination_reason = "penalty_cap_reached"
                 message = (

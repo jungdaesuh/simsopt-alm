@@ -444,7 +444,7 @@ def arclength_variation_value_and_grad(
     count = array.shape[0]
     if count < 2:
         raise ValueError(f"gammadash must have at least 2 samples; got {count}")
-    with np.errstate(over="ignore"):
+    with np.errstate(over="ignore", under="ignore"):
         speeds = np.hypot(np.hypot(array[:, 0], array[:, 1]), array[:, 2])
     valid = np.isfinite(speeds) & (speeds > 0.0)
     if not np.all(valid):

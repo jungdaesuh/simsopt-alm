@@ -483,9 +483,16 @@ def smooth_max_curvature_signed_constraint(
             f"kappa must have shape ({len(gamma)},) with n >= 1; got {kappa.shape}"
         )
     hard_max = float(np.max(kappa))
-    exp_shifted = np.exp((kappa - hard_max) / temperature)
-    weight_sum = float(np.sum(exp_shifted))
-    smooth_max = hard_max + temperature * float(np.log(weight_sum))
+    with np.errstate(over="ignore", under="ignore"):
+        exp_shifted = np.exp((kappa - hard_max) / temperature)
+        weight_sum = float(np.sum(exp_shifted))
+        smooth_max = hard_max + temperature * float(np.log(weight_sum))
+        signed_value = smooth_max - threshold_f
+        hard_signed_value = hard_max - threshold_f
+    if not (np.isfinite(signed_value) and np.isfinite(hard_signed_value)):
+        raise ValueError(
+            "smooth_max_curvature_signed_constraint overflowed float64"
+        )
     grad = _finite_curvature_output(
         curve,
         "curvature derivative",
@@ -493,8 +500,6 @@ def smooth_max_curvature_signed_constraint(
             curve.dkappa_by_dcoeff_vjp(exp_shifted / weight_sum), objective_optimizable
         ),
     )
-    signed_value = smooth_max - threshold_f
-    hard_signed_value = hard_max - threshold_f
     return signed_value, grad, hard_signed_value
 
 

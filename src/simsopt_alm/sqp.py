@@ -18,7 +18,7 @@ force-limited stellarator benchmarks:
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from numbers import Integral, Real
+from numbers import Real
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -41,7 +41,6 @@ from .adaptive import (
     AdaptiveALMSettings,
     _complementarity_dot,
     _exact_dot,
-    _exact_fsum,
     _exact_linear_residual,
     _finite_col_scales,
     _finite_vec_mag,
@@ -620,7 +619,7 @@ def _iterative_refine_free_rows(
         if scale_r == 1.0:
             r_sc = r_phys
         else:
-            with np.errstate(over="ignore"):
+            with np.errstate(over="ignore", under="ignore", divide="ignore"):
                 r_sc = r_phys / scale_r
         return _safe_l2_norm(np.clip(r_sc, lo_raw, hi_raw))
 
@@ -3282,12 +3281,13 @@ def _candidate_margined_violation(
     margin_arr = np.asarray(margins, dtype=float).reshape(-1)
     smooth_idx = np.asarray(smooth_indices, dtype=int).reshape(-1)
     if smooth_idx.size > 0:
-        smooth_eff = _max_violation(
-            smooth[smooth_idx] + margin_arr[smooth_idx]
-        )
-        hard_eff = _max_violation(
-            hard[smooth_idx] + margin_arr[smooth_idx]
-        )
+        with np.errstate(over="ignore", under="ignore"):
+            smooth_eff = _max_violation(
+                smooth[smooth_idx] + margin_arr[smooth_idx]
+            )
+            hard_eff = _max_violation(
+                hard[smooth_idx] + margin_arr[smooth_idx]
+            )
     else:
         smooth_eff = 0.0
         hard_eff = 0.0
@@ -3538,7 +3538,7 @@ def minimize_boxed_sqp(
         raise ValueError("inner_callback must be callable or None")
 
     x0_projected = np.clip(x0_array, base_lo, base_hi)
-    with np.errstate(over="ignore"):
+    with np.errstate(over="ignore", under="ignore", divide="ignore"):
         z0 = x0_projected / scales
         base_lo_z = base_lo / scales
         base_hi_z = base_hi / scales
@@ -3555,7 +3555,9 @@ def minimize_boxed_sqp(
     has_smooth_margins = bool(np.any(smooth_margins_arr > 0.0))
 
     def _to_physical(z_value: np.ndarray) -> np.ndarray:
-        return np.clip(np.asarray(z_value, dtype=float) * scales, base_lo, base_hi)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            raw_phys = np.asarray(z_value, dtype=float) * scales
+        return np.clip(raw_phys, base_lo, base_hi)
 
     def _solver_violations(entry_obj: dict) -> Tuple[float, float, float, float]:
         values_arr = np.asarray(entry_obj["values"], dtype=float)
@@ -3569,16 +3571,17 @@ def minimize_boxed_sqp(
                 _max_violation(values_arr[smooth_idx_arr]),
                 _max_violation(surrogate_arr[smooth_idx_arr]),
             )
-            solver_smooth_max = max(
-                _max_violation(values_arr[smooth_idx_arr] + smooth_margins_arr),
-                _max_violation(
-                    surrogate_arr[smooth_idx_arr] + smooth_margins_arr
-                ),
-            )
-            solver_hard_max = max(
-                _max_violation(hard_arr[smooth_idx_arr] + smooth_margins_arr),
-                physical_hard_max,
-            )
+            with np.errstate(over="ignore", under="ignore"):
+                solver_smooth_max = max(
+                    _max_violation(values_arr[smooth_idx_arr] + smooth_margins_arr),
+                    _max_violation(
+                        surrogate_arr[smooth_idx_arr] + smooth_margins_arr
+                    ),
+                )
+                solver_hard_max = max(
+                    _max_violation(hard_arr[smooth_idx_arr] + smooth_margins_arr),
+                    physical_hard_max,
+                )
         else:
             physical_smooth_max = 0.0
             solver_smooth_max = 0.0
@@ -3713,18 +3716,24 @@ def minimize_boxed_sqp(
         return z_eval, physics
 
     # Evaluate and certify the (box-projected) initial point.
-    state["current_lo"] = np.minimum(
-        np.maximum(base_lo_z, z0 - (settings.global_step_box or np.inf)), z0
-    )
-    state["current_hi"] = np.maximum(
-        np.minimum(base_hi_z, z0 + (settings.global_step_box or np.inf)), z0
-    )
+    with np.errstate(over="ignore", under="ignore"):
+        state["current_lo"] = np.minimum(
+            np.maximum(base_lo_z, z0 - (settings.global_step_box or np.inf)), z0
+        )
+        state["current_hi"] = np.maximum(
+            np.minimum(base_hi_z, z0 + (settings.global_step_box or np.inf)), z0
+        )
     try:
         _, initial_physics = _evaluate_at_z(z0)
     except _NonFinitePhysics as exc:
         raise ValueError("non-finite ALMPhysics at the initial point: %s" % exc)
     state["strict_exceptions"] = False
     initial_entry = state["last_entry"]
+    init_solver_smooth, init_solver_hard, _, _ = _solver_violations(initial_entry)
+    if not (np.isfinite(init_solver_smooth) and np.isfinite(init_solver_hard)):
+        raise ValueError(
+            "margined constraint values overflowed float64 at the initial point"
+        )
     initial_objective = float(initial_entry["objective"])
     initial_reference = (
         max(abs(initial_objective), float(settings.objective_scale_floor))
@@ -3735,9 +3744,10 @@ def minimize_boxed_sqp(
     eff_comp_tol = float(settings.feasibility_tol)
     shifted_comp_tol = eff_comp_tol * min(1.0, initial_reference)
     if settings.max_objective_drift is not None:
-        drift_limit[0] = initial_objective + abs(initial_objective) * float(
-            settings.max_objective_drift
-        )
+        with np.errstate(over="ignore", under="ignore"):
+            drift_limit[0] = initial_objective + abs(initial_objective) * float(
+                settings.max_objective_drift
+            )
     _consider_best(_to_physical(z0), initial_physics, initial_entry)
 
     z_current = z0.copy()
@@ -3769,12 +3779,32 @@ def minimize_boxed_sqp(
         grad_scale: float,
         allow_nonfinite: bool = False,
     ):
-        smooth_vals = (
-            np.asarray(entry_obj["values"], dtype=float)[smooth_idx_arr]
-            + (smooth_margins_arr if apply_margins else 0.0)
-            if smooth_idx_arr.size > 0
-            else np.zeros(0, dtype=float)
-        )
+        with np.errstate(over="ignore", under="ignore"):
+            smooth_vals = (
+                np.asarray(entry_obj["values"], dtype=float)[smooth_idx_arr]
+                + (smooth_margins_arr if apply_margins else 0.0)
+                if smooth_idx_arr.size > 0
+                else np.zeros(0, dtype=float)
+            )
+            stat_tol_arg = (
+                eff_stationarity_tol
+                if apply_margins
+                else eff_stationarity_tol * max(1.0, initial_reference)
+            )
+        if not np.isfinite(stat_tol_arg):
+            stat_tol_arg = None
+        if not np.all(np.isfinite(smooth_vals)):
+            if allow_nonfinite:
+                empty_u = np.zeros(count, dtype=float)
+                empty_u.setflags(write=False)
+                return _InternalWitness(
+                    multipliers=empty_u,
+                    stationarity_norm=float(np.inf),
+                    complementarity_gap=float(np.inf),
+                    max_violation=float(np.inf),
+                    active_indices=(),
+                )
+            raise ValueError("margined constraint values overflowed float64")
         smooth_grads = tuple(
             physics_obj.constraint_grads[idx] for idx in smooth_indices
         )
@@ -3784,11 +3814,7 @@ def minimize_boxed_sqp(
             smooth_grads,
             x=x_phys,
             base_bounds=witness_bounds,
-            stationarity_tol=(
-                eff_stationarity_tol
-                if apply_margins
-                else eff_stationarity_tol * max(1.0, initial_reference)
-            ),
+            stationarity_tol=stat_tol_arg,
             complementarity_tol=(
                 shifted_comp_tol if apply_margins else eff_comp_tol
             ),
@@ -3849,31 +3875,29 @@ def minimize_boxed_sqp(
         ]
         if not np.any((smooth_vals != hard_smooth) | (surr_smooth != hard_smooth)):
             return False
+        with np.errstate(over="ignore", under="ignore"):
+            diff_sh = np.abs(smooth_vals - hard_smooth)
+            diff_uh = np.abs(surr_smooth - hard_smooth)
         if np.any(
             (u_smooth > 0.0)
-            & (
-                np.maximum(
-                    np.abs(smooth_vals - hard_smooth),
-                    np.abs(surr_smooth - hard_smooth),
-                )
-                > settings.feasibility_tol
-            )
+            & (np.maximum(diff_sh, diff_uh) > settings.feasibility_tol)
         ):
             return True
         if apply_margins:
-            hard_comp = _exact_dot(
+            with np.errstate(over="ignore", under="ignore"):
+                hard_m = hard_smooth + smooth_margins_arr
+                surr_m = surr_smooth + smooth_margins_arr
+            hard_comp = _complementarity_dot(
                 u_smooth,
-                np.maximum(0.0, -(hard_smooth + smooth_margins_arr)),
-                0.0,
+                np.maximum(0.0, -hard_m),
             )
-            surr_comp = _exact_dot(
+            surr_comp = _complementarity_dot(
                 u_smooth,
-                np.maximum(0.0, -(surr_smooth + smooth_margins_arr)),
-                0.0,
+                np.maximum(0.0, -surr_m),
             )
             return max(hard_comp, surr_comp) > shifted_comp_tol
-        hard_comp = _exact_dot(u_smooth, np.maximum(0.0, -hard_smooth), 0.0)
-        surr_comp = _exact_dot(u_smooth, np.maximum(0.0, -surr_smooth), 0.0)
+        hard_comp = _complementarity_dot(u_smooth, np.maximum(0.0, -hard_smooth))
+        surr_comp = _complementarity_dot(u_smooth, np.maximum(0.0, -surr_smooth))
         return max(hard_comp, surr_comp) > eff_comp_tol
 
     def _is_sqp_converged(
@@ -3909,11 +3933,12 @@ def minimize_boxed_sqp(
         return True
 
     def _box_for(z_center: np.ndarray):
-        lower = np.maximum(base_lo_z, z_center - trust_radius)
-        upper = np.minimum(base_hi_z, z_center + trust_radius)
-        if settings.global_step_box is not None:
-            lower = np.maximum(lower, z0 - float(settings.global_step_box))
-            upper = np.minimum(upper, z0 + float(settings.global_step_box))
+        with np.errstate(over="ignore", under="ignore"):
+            lower = np.maximum(base_lo_z, z_center - trust_radius)
+            upper = np.minimum(base_hi_z, z_center + trust_radius)
+            if settings.global_step_box is not None:
+                lower = np.maximum(lower, z0 - float(settings.global_step_box))
+                upper = np.minimum(upper, z0 + float(settings.global_step_box))
         return _intersect_box(lower, upper, z_center)
 
     for outer_step in range(int(settings.max_outer_steps)):
@@ -3936,7 +3961,7 @@ def minimize_boxed_sqp(
             )
         else:
             reference = 1.0
-        with np.errstate(over="ignore"):
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
             objective_factor = 1.0 / reference
             current_solver_viol = max(current_solver_hard, current_solver_smooth)
             current_merit = (
@@ -3952,7 +3977,7 @@ def minimize_boxed_sqp(
 
         def _objective(z_value):
             _, physics = _evaluate_at_z(z_value)
-            with np.errstate(over="ignore"):
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                 val = float(physics.base_value) * objective_factor
             if not np.isfinite(val):
                 raise _NonFinitePhysics("scaled objective overflowed")
@@ -3960,7 +3985,7 @@ def minimize_boxed_sqp(
 
         def _objective_jac(z_value):
             _, physics = _evaluate_at_z(z_value)
-            with np.errstate(over="ignore"):
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                 jac_val = (
                     np.asarray(physics.base_grad, dtype=float).reshape(-1)
                     * scales
@@ -3976,7 +4001,14 @@ def minimize_boxed_sqp(
                 values = np.asarray(
                     physics.constraint_values, dtype=float
                 ).reshape(-1)
-                return -(values[np.asarray(smooth_indices, dtype=int)] + smooth_margin)
+                with np.errstate(over="ignore", under="ignore"):
+                    c_val = -(
+                        values[np.asarray(smooth_indices, dtype=int)]
+                        + smooth_margin
+                    )
+                if not np.all(np.isfinite(c_val)):
+                    raise _NonFinitePhysics("margined constraint value overflowed")
+                return c_val
 
             def _constraint_jac(z_value):
                 _, physics = _evaluate_at_z(z_value)
@@ -3987,7 +4019,7 @@ def minimize_boxed_sqp(
                     ],
                     dtype=float,
                 )
-                with np.errstate(over="ignore"):
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                     jac_c = -(rows * scales[np.newaxis, :])
                 if not np.all(np.isfinite(jac_c)):
                     raise _NonFinitePhysics("scaled constraint Jacobian overflowed")
@@ -4037,74 +4069,86 @@ def minimize_boxed_sqp(
             except _NonFinitePhysics as exc:
                 reason = "non-finite candidate: %s" % exc
             else:
-                candidate_entry = state["last_entry"]
-                step_norm = _safe_l2_norm(candidate_z - z_current)
-                candidate_topological = bool(candidate_entry["topological_ok"])
-                (
-                    candidate_solver_smooth,
-                    candidate_solver_hard,
-                    _,
-                    _,
-                ) = _solver_violations(candidate_entry)
-                candidate_solver_viol = max(
-                    candidate_solver_hard, candidate_solver_smooth
-                )
-                with np.errstate(over="ignore"):
-                    candidate_merit = (
-                        float(candidate_entry["objective"]) * objective_factor
-                        + settings.merit_penalty * candidate_solver_viol
-                    )
-                merit_tol = 1e-12 * max(
-                    1.0, abs(current_merit), abs(candidate_merit)
-                )
-                feasibility_progress = (
-                    current_solver_viol > settings.feasibility_tol
-                    and (
-                        candidate_solver_viol <= settings.feasibility_tol
-                        or candidate_solver_viol
-                        <= current_solver_viol
-                        - max(1e-12, 1e-4 * current_solver_viol)
-                    )
-                )
-                if not candidate_topological:
-                    reason = (
-                        "topology gate: "
-                        + (candidate_entry["topological_reason"] or "violated")
-                    )
-                    topology_limited = True
-                elif (
-                    drift_limit[0] < np.inf
-                    and float(candidate_entry["objective"]) > drift_limit[0]
-                ):
-                    reason = "objective drift exceeds max_objective_drift"
-                elif (
-                    not feasibility_progress
-                    and candidate_merit > current_merit + merit_tol
-                ):
-                    reason = (
-                        "merit increase (%.6g > %.6g)"
-                        % (candidate_merit, current_merit)
-                    )
-                elif step_norm <= _TINY * max(
-                    1.0, _safe_l2_norm(z_current)
-                ):
-                    if (
-                        status == 0
-                        and max(candidate_solver_hard, candidate_solver_smooth)
-                        <= settings.feasibility_tol
-                        and candidate_topological
-                    ):
-                        accepted = True
-                        reason = "accepted stationary step"
-                        small_step_count = 2
-                    else:
-                        reason = (
-                            "no-progress step before certification "
-                            "(SLSQP status %d)" % status
-                        )
+                with np.errstate(over="ignore", under="ignore"):
+                    step_norm = _safe_l2_norm(candidate_z - z_current)
+                if not np.isfinite(step_norm):
+                    step_norm = 0.0
+                    reason = "non-finite candidate step norm"
                 else:
-                    accepted = True
-                    reason = "accepted"
+                    candidate_entry = state["last_entry"]
+                    candidate_topological = bool(candidate_entry["topological_ok"])
+                    (
+                        candidate_solver_smooth,
+                        candidate_solver_hard,
+                        _,
+                        _,
+                    ) = _solver_violations(candidate_entry)
+                    candidate_solver_viol = max(
+                        candidate_solver_hard, candidate_solver_smooth
+                    )
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        candidate_merit = (
+                            float(candidate_entry["objective"]) * objective_factor
+                            + settings.merit_penalty * candidate_solver_viol
+                        )
+                        merit_tol = 1e-12 * max(
+                            1.0, abs(current_merit), abs(candidate_merit)
+                        )
+                    if np.isfinite(current_solver_viol):
+                        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                            req_viol = current_solver_viol - max(
+                                1e-12, 1e-4 * current_solver_viol
+                            )
+                        feasibility_progress = (
+                            current_solver_viol > settings.feasibility_tol
+                            and (
+                                candidate_solver_viol <= settings.feasibility_tol
+                                or candidate_solver_viol <= req_viol
+                            )
+                        )
+                    else:
+                        feasibility_progress = bool(
+                            np.isfinite(candidate_solver_viol)
+                        )
+                    if not candidate_topological:
+                        reason = (
+                            "topology gate: "
+                            + (candidate_entry["topological_reason"] or "violated")
+                        )
+                        topology_limited = True
+                    elif (
+                        drift_limit[0] < np.inf
+                        and float(candidate_entry["objective"]) > drift_limit[0]
+                    ):
+                        reason = "objective drift exceeds max_objective_drift"
+                    elif not feasibility_progress and (
+                        not np.isfinite(candidate_merit)
+                        or candidate_merit > current_merit + merit_tol
+                    ):
+                        reason = (
+                            "merit increase (%.6g > %.6g)"
+                            % (candidate_merit, current_merit)
+                        )
+                    elif step_norm <= _TINY * max(
+                        1.0, _safe_l2_norm(z_current)
+                    ):
+                        if (
+                            status == 0
+                            and max(candidate_solver_hard, candidate_solver_smooth)
+                            <= settings.feasibility_tol
+                            and candidate_topological
+                        ):
+                            accepted = True
+                            reason = "accepted stationary step"
+                            small_step_count = 2
+                        else:
+                            reason = (
+                                "no-progress step before certification "
+                                "(SLSQP status %d)" % status
+                            )
+                    else:
+                        accepted = True
+                        reason = "accepted"
         except _BudgetExhausted as exc:
             reason = str(exc)
             rejected_steps += 1
@@ -4229,7 +4273,8 @@ def minimize_boxed_sqp(
                 and current_topological_ok
                 and small_step_count >= 2
             ):
-                step_from_x0 = float(np.max(np.abs(z_current - z0)))
+                with np.errstate(over="ignore", under="ignore"):
+                    step_from_x0 = float(np.max(np.abs(z_current - z0)))
                 global_box_tol = (
                     max(1e-12, 1e-8 * float(settings.global_step_box))
                     if settings.global_step_box is not None
@@ -4640,22 +4685,33 @@ def minimize_alm_sqp_hybrid(
         alm_shift_vals = np.zeros(smooth_idx_arr.size, dtype=float)
         alm_surr_shift_vals = np.zeros(smooth_idx_arr.size, dtype=float)
         for k_idx in range(smooth_idx_arr.size):
-            alm_shift_vals[k_idx] = max(
-                0.0,
-                _exact_dot(
-                    np.array([alm_pen_f]),
-                    np.array([float(alm_s_vals[k_idx] + alm_margins_s[k_idx])]),
-                    float(alm_u_vals[k_idx]),
-                ),
-            )
-            alm_surr_shift_vals[k_idx] = max(
-                0.0,
-                _exact_dot(
-                    np.array([alm_pen_f]),
-                    np.array([float(alm_surr_vals[k_idx] + alm_margins_s[k_idx])]),
-                    float(alm_u_vals[k_idx]),
-                ),
-            )
+            with np.errstate(over="ignore", under="ignore"):
+                s_plus_m = float(alm_s_vals[k_idx] + alm_margins_s[k_idx])
+                surr_plus_m = float(alm_surr_vals[k_idx] + alm_margins_s[k_idx])
+            if np.isfinite(s_plus_m):
+                alm_shift_vals[k_idx] = max(
+                    0.0,
+                    _exact_dot(
+                        np.array([alm_pen_f]),
+                        np.array([s_plus_m]),
+                        float(alm_u_vals[k_idx]),
+                    ),
+                )
+            else:
+                alm_shift_vals[k_idx] = float(np.inf) if s_plus_m > 0.0 else 0.0
+            if np.isfinite(surr_plus_m):
+                alm_surr_shift_vals[k_idx] = max(
+                    0.0,
+                    _exact_dot(
+                        np.array([alm_pen_f]),
+                        np.array([surr_plus_m]),
+                        float(alm_u_vals[k_idx]),
+                    ),
+                )
+            else:
+                alm_surr_shift_vals[k_idx] = (
+                    float(np.inf) if surr_plus_m > 0.0 else 0.0
+                )
         alm_eff_u = np.maximum(
             np.maximum(alm_u_vals, alm_shift_vals), alm_surr_shift_vals
         )
@@ -4669,29 +4725,26 @@ def minimize_alm_sqp_hybrid(
                 if sqp_cfg.dynamic_objective_scale
                 else sqp_cfg.feasibility_tol
             )
+            with np.errstate(over="ignore", under="ignore"):
+                diff_alm_sh = np.abs(alm_s_vals - alm_h_vals)
+                diff_alm_uh = np.abs(alm_surr_vals - alm_h_vals)
+                alm_h_m = alm_h_vals + margins[smooth_idx_arr]
+                alm_surr_m = alm_surr_vals + margins[smooth_idx_arr]
             if np.any(
                 (alm_s_vals != alm_h_vals) | (alm_surr_vals != alm_h_vals)
             ) and np.any(
                 (alm_eff_u > 0.0)
-                & (
-                    np.maximum(
-                        np.abs(alm_s_vals - alm_h_vals),
-                        np.abs(alm_surr_vals - alm_h_vals),
-                    )
-                    > sqp_cfg.feasibility_tol
-                )
+                & (np.maximum(diff_alm_sh, diff_alm_uh) > sqp_cfg.feasibility_tol)
             ):
                 alm_hard_comp_ok = False
             else:
                 alm_shifted_hard_comp = _complementarity_dot(
                     alm_eff_u,
-                    np.maximum(0.0, -(alm_h_vals + margins[smooth_idx_arr])),
+                    np.maximum(0.0, -alm_h_m),
                 )
                 alm_shifted_surr_comp = _complementarity_dot(
                     alm_eff_u,
-                    np.maximum(
-                        0.0, -(alm_surr_vals + margins[smooth_idx_arr])
-                    ),
+                    np.maximum(0.0, -alm_surr_m),
                 )
                 if max(alm_shifted_hard_comp, alm_shifted_surr_comp) > shifted_hard_tol:
                     alm_hard_comp_ok = False

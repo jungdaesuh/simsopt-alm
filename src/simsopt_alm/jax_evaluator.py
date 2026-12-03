@@ -78,6 +78,12 @@ def _ordered_iterable(name: str, value) -> list:
         raise ValueError(f"{name} must be an ordered sequence") from exc
 
 
+def _safe_vec3_norm(arr: np.ndarray) -> np.ndarray:
+    """Overflow- and underflow-safe Euclidean norm along the last axis of (..., 3) vectors."""
+    with np.errstate(over="ignore", under="ignore"):
+        return np.hypot(np.hypot(arr[..., 0], arr[..., 1]), arr[..., 2])
+
+
 def _require_finite(name: str, value) -> np.ndarray:
     return _require_real_array(name, value)
 
@@ -236,8 +242,10 @@ class Stage2JAXSpec:
         normal_norm = _require_finite("surface_normal_norm", self.surface_normal_norm)
         if unitnormal.shape != surface_gamma.shape:
             raise ValueError("surface_unitnormal must match surface_gamma's shape")
-        if not np.allclose(
-            np.linalg.norm(unitnormal, axis=2), 1.0, rtol=1e-6, atol=1e-6
+        unitnormal_norms = _safe_vec3_norm(unitnormal)
+        if not (
+            np.all(np.isfinite(unitnormal_norms))
+            and np.allclose(unitnormal_norms, 1.0, rtol=1e-6, atol=1e-6)
         ):
             raise ValueError("surface_unitnormal must have unit length")
         if normal_norm.shape != (n_phi, n_theta):
@@ -435,7 +443,10 @@ def _unwrap_scaled_current(current):
                     "ScaledCurrent with extra parent dependencies is not supported"
                 )
             scale_f = _require_real_float("current scale", scale_attr)
-            total_scale *= scale_f
+            with np.errstate(over="ignore", under="ignore"):
+                total_scale *= scale_f
+            if not np.isfinite(total_scale):
+                raise ValueError("nested ScaledCurrent product overflowed")
             node = inner
         else:
             break
@@ -483,7 +494,12 @@ def _current_dof_and_scale(current) -> Tuple[float, float, object]:
         scale_f = _require_real_float("current scale", scale_attr)
         if root_x_arr is not None and root_x_arr.size == 1:
             x_val = float(root_x_arr[0])
-            if not np.isclose(x_val * scale_f, physical, rtol=1e-12, atol=1e-15):
+            with np.errstate(over="ignore", under="ignore"):
+                scaled_prod = x_val * scale_f
+            if not (
+                np.isfinite(scaled_prod)
+                and np.isclose(scaled_prod, physical, rtol=1e-12, atol=1e-15)
+            ):
                 raise ValueError(
                     "scaled current value does not match scale * x"
                 )
@@ -615,16 +631,25 @@ def stage2_spec_from_simsopt(
     if surface_gamma.ndim != 3 or surface_gamma.shape[2] != 3:
         raise ValueError("surface.gamma() must have shape (n_phi, n_theta, 3)")
     normal = _require_finite("surface normal", surface.normal())
-    normal_norm = np.linalg.norm(normal, axis=2)
-    if np.any(normal_norm <= 0.0):
-        raise ValueError("surface normal must be nonzero")
+    normal_norm = _safe_vec3_norm(normal)
+    if not np.all(np.isfinite(normal_norm)) or np.any(normal_norm <= 0.0):
+        raise ValueError("surface normal must be finite and nonzero")
     unitnormal_getter = getattr(surface, "unitnormal", None)
     if unitnormal_getter is not None:
-        unitnormal = _require_finite(
-            "surface unitnormal", unitnormal_getter()
-        )
+        raw_unit = _require_finite("surface unitnormal", unitnormal_getter())
+        raw_unit_norms = _safe_vec3_norm(raw_unit)
+        if np.all(np.isfinite(raw_unit_norms)) and np.allclose(
+            raw_unit_norms, 1.0, rtol=1e-6, atol=1e-6
+        ):
+            unitnormal = raw_unit
+        elif np.any(normal_norm > 1.0e150):
+            with np.errstate(over="ignore", under="ignore"):
+                unitnormal = normal / normal_norm[:, :, None]
+        else:
+            unitnormal = raw_unit
     else:
-        unitnormal = normal / normal_norm[:, :, None]
+        with np.errstate(over="ignore", under="ignore"):
+            unitnormal = normal / normal_norm[:, :, None]
     curve_dofs = [
         _require_finite("curve dofs", curve.x).reshape(-1) for curve in base_curves
     ]
@@ -638,28 +663,42 @@ def stage2_spec_from_simsopt(
         coeffs = dofs.reshape(3, 2 * order + 1)
         sin_c = coeffs[:, 1 : 2 * order : 2]
         cos_c = coeffs[:, 2 : 2 * order + 1 : 2]
-        expected_gamma = (
-            coeffs[:, 0][None, :]
-            + sines @ sin_c.T
-            + cosines @ cos_c.T
-        )
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            expected_gamma = (
+                coeffs[:, 0][None, :]
+                + sines @ sin_c.T
+                + cosines @ cos_c.T
+            )
         actual_gamma = _require_finite("curve gamma", curve.gamma())
-        if actual_gamma.shape != expected_gamma.shape or not np.allclose(
-            actual_gamma, expected_gamma, rtol=1e-10, atol=1e-12
-        ):
+        with np.errstate(over="ignore", under="ignore"):
+            gamma_matches = (
+                np.all(np.isfinite(expected_gamma))
+                and actual_gamma.shape == expected_gamma.shape
+                and np.allclose(
+                    actual_gamma, expected_gamma, rtol=1e-10, atol=1e-12
+                )
+            )
+        if not gamma_matches:
             raise ValueError(
                 f"base_curves[{index}] geometry does not match CurveXYZFourier(order={order}) dofs"
             )
         gammadash_getter = getattr(curve, "gammadash", None)
         if gammadash_getter is not None:
-            expected_dash = (
-                (cosines * freqs[None, :]) @ sin_c.T
-                - (sines * freqs[None, :]) @ cos_c.T
-            )
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                expected_dash = (
+                    (cosines * freqs[None, :]) @ sin_c.T
+                    - (sines * freqs[None, :]) @ cos_c.T
+                )
             actual_dash = _require_finite("curve gammadash", gammadash_getter())
-            if actual_dash.shape != expected_dash.shape or not np.allclose(
-                actual_dash, expected_dash, rtol=1e-9, atol=1e-11
-            ):
+            with np.errstate(over="ignore", under="ignore"):
+                dash_matches = (
+                    np.all(np.isfinite(expected_dash))
+                    and actual_dash.shape == expected_dash.shape
+                    and np.allclose(
+                        actual_dash, expected_dash, rtol=1e-9, atol=1e-11
+                    )
+                )
+            if not dash_matches:
                 raise ValueError(
                     f"base_curves[{index}] tangent does not match CurveXYZFourier(order={order}) dofs"
                 )
@@ -695,7 +734,10 @@ def stage2_spec_from_simsopt(
                 f"{n_basecurves} base curves gives {expected}"
             )
         flip_mat = np.diag([1.0, -1.0, -1.0])
-        phys_currents = current_dofs * current_scales
+        with np.errstate(over="ignore", under="ignore"):
+            phys_currents = current_dofs * current_scales
+        if not np.all(np.isfinite(phys_currents)):
+            raise ValueError("physical coil currents overflowed float64")
         expected_pairs = []
         for period in range(nfp):
             angle = _TWO_PI * period / nfp
@@ -711,11 +753,15 @@ def stage2_spec_from_simsopt(
                 mat = rot.T @ flip_mat if flip else rot.T
                 sign = -1.0 if flip else 1.0
                 for base_idx in range(n_basecurves):
-                    g_exp = (
-                        base_gammas[base_idx]
-                        if (period == 0 and not flip)
-                        else base_gammas[base_idx] @ mat
-                    )
+                    if period == 0 and not flip:
+                        g_exp = base_gammas[base_idx]
+                    else:
+                        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                            g_exp = base_gammas[base_idx] @ mat
+                        if not np.all(np.isfinite(g_exp)):
+                            raise ValueError(
+                                "symmetry-expanded base curve geometry overflowed float64"
+                            )
                     expected_pairs.append((g_exp, sign * float(phys_currents[base_idx])))
         unmatched = list(range(len(expected_pairs)))
         for c_idx, coil in enumerate(coils_list):
@@ -730,11 +776,13 @@ def stage2_spec_from_simsopt(
             matched_pos = None
             for pos, exp_i in enumerate(unmatched):
                 exp_gamma, exp_curr = expected_pairs[exp_i]
-                if (
-                    c_gamma.shape == exp_gamma.shape
-                    and np.isclose(c_val, exp_curr, rtol=1e-9, atol=1e-11)
-                    and np.allclose(c_gamma, exp_gamma, rtol=1e-9, atol=1e-11)
-                ):
+                with np.errstate(over="ignore", under="ignore"):
+                    coil_matches = (
+                        c_gamma.shape == exp_gamma.shape
+                        and np.isclose(c_val, exp_curr, rtol=1e-9, atol=1e-11)
+                        and np.allclose(c_gamma, exp_gamma, rtol=1e-9, atol=1e-11)
+                    )
+                if coil_matches:
                     matched_pos = pos
                     break
             if matched_pos is None:
