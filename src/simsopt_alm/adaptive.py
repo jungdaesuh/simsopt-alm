@@ -857,7 +857,7 @@ def _hard_channels(physics: ALMPhysics) -> Tuple[np.ndarray, np.ndarray, np.ndar
 
 def _validate_constraint_names(constraint_names) -> Tuple[str, ...]:
     """Validate a sequence of at most 500 constraint-name strings."""
-    if isinstance(constraint_names, (str, bytes)):
+    if isinstance(constraint_names, (str, bytes, Mapping, set, frozenset)):
         raise ValueError("constraint_names must be a sequence of strings")
     try:
         raw_names = list(constraint_names)
@@ -1369,7 +1369,7 @@ def _normalize_base_bounds(base_bounds, n_dof: int):
         ub_list = _extract_bound_vec(base_bounds.ub, "base_bounds.ub")
         raw_pairs = list(zip(lb_list, ub_list))
     else:
-        if isinstance(base_bounds, (str, bytes)):
+        if isinstance(base_bounds, (str, bytes, Mapping, set, frozenset)):
             raise ValueError(
                 "base_bounds must be a sequence of (lower, upper) pairs"
             )
@@ -1383,7 +1383,7 @@ def _normalize_base_bounds(base_bounds, n_dof: int):
             raise ValueError(f"base_bounds length {len(raw_pairs)} != {n_dof}")
     normalized = []
     for index, pair in enumerate(raw_pairs):
-        if isinstance(pair, (str, bytes)):
+        if isinstance(pair, (str, bytes, Mapping, set, frozenset)):
             raise ValueError(
                 f"base_bounds[{index}] must be a (lower, upper) pair"
             )

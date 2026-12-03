@@ -11,7 +11,7 @@ import numpy as np
 from scipy.optimize import Bounds, minimize as scipy_minimize
 
 from simsopt_alm import ALMPhysics
-from simsopt_alm.adaptive import AdaptiveALMSettings
+from simsopt_alm.adaptive import AdaptiveALMSettings, minimize_adaptive_alm
 from simsopt_alm.sqp import (
     HybridALMSQPResult,
     KKTWitness,
@@ -3437,6 +3437,27 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
             )
             self.assertAlmostEqual(w_gen.stationarity_norm, 1.0, places=12)
 
+            # Exact Codex 571b443 blocker: deeply materialize nested pair
+            # iterators in base_bounds (and copy Bounds/variable_scales) once
+            # before ALM so SQP receives identical immutable bounds and scales.
+            h_nested_1d = minimize_alm_sqp_hybrid(
+                [0.5],
+                [],
+                lambda x: ALMPhysics(
+                    float((x[0] - 1.0) ** 2), 2.0 * (x - 1.0), [], ()
+                ),
+                alm_settings=AdaptiveALMSettings(
+                    max_outer_iterations=2, max_physics_evals=4
+                ),
+                sqp_settings=SQPSettings(
+                    max_outer_steps=2, max_physics_evals=4
+                ),
+                base_bounds=(iter((0.0, 2.0)) for _ in range(1)),
+            )
+            self.assertIsNotNone(h_nested_1d.sqp_result)
+            self.assertTrue(h_nested_1d.success)
+            self.assertAlmostEqual(float(h_nested_1d.x[0]), 1.0, places=6)
+
             h_gen = minimize_alm_sqp_hybrid(
                 np.array([0.5, 0.5]),
                 ("g",),
@@ -3452,10 +3473,84 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
                 sqp_settings=SQPSettings(
                     max_outer_steps=2, max_physics_evals=4
                 ),
-                base_bounds=((0.0, 2.0) for _ in range(2)),
-                variable_scales=(1.0 for _ in range(2)),
+                base_bounds=(iter((0.0, 2.0)) for _ in range(2)),
+                variable_scales=np.array([1.0, 1.0]),
             )
             self.assertIsNotNone(h_gen.sqp_result)
+            self.assertTrue(h_gen.success)
+
+            # Mutating caller-supplied Bounds or variable_scales during phase 1
+            # (ALM) must not alter phase 2 (SQP).
+            mut_scales = np.array([1.0, 1.0])
+            mut_lb = np.array([0.0, 0.0])
+            mut_ub = np.array([2.0, 2.0])
+            mut_bounds = Bounds(mut_lb, mut_ub)
+
+            def _mutating_hybrid_phys(x):
+                mut_scales[0] = 50.0
+                mut_lb[0] = 1.8
+                mut_ub[0] = 1.9
+                return ALMPhysics(
+                    float(np.sum((x - 1.0) ** 2)),
+                    2.0 * (x - 1.0),
+                    np.array([-0.5]),
+                    (np.zeros(2),),
+                )
+
+            h_mut_bounds = minimize_alm_sqp_hybrid(
+                np.array([0.5, 0.5]),
+                ("g",),
+                _mutating_hybrid_phys,
+                alm_settings=AdaptiveALMSettings(
+                    max_outer_iterations=1, max_physics_evals=2
+                ),
+                sqp_settings=SQPSettings(
+                    max_outer_steps=4, max_physics_evals=10
+                ),
+                variable_scales=mut_scales,
+                base_bounds=mut_bounds,
+            )
+            self.assertIsNotNone(h_mut_bounds.sqp_result)
+            np.testing.assert_allclose(h_mut_bounds.sqp_result.x, [1.0, 1.0], atol=1e-5)
+
+            # Zero-dimension KKT witness with active rows must return clean zero
+            # multipliers without calling Fortran NNLS on an empty matrix.
+            w_empty = nonnegative_kkt_witness([], [0.0], [[]])
+            self.assertEqual(w_empty.stationarity_norm, 0.0)
+            self.assertEqual(w_empty.complementarity_gap, 0.0)
+            np.testing.assert_array_equal(w_empty.multipliers, np.array([0.0]))
+
+            # Reject dicts, sets, strings, and booleans on bounds, scales,
+            # constraint names, and KKT witness vectors.
+            p_simple = lambda x: ALMPhysics(float(x[0] ** 2), 2.0 * x, [], ())
+            for bad_bounds in (
+                {(0.0, 2.0): "x"},
+                [{0.0: "a", 2.0: "b"}],
+                {(0.0, 2.0)},
+                [{0.0, 2.0}],
+            ):
+                with self.assertRaises(ValueError):
+                    minimize_adaptive_alm([0.5], [], p_simple, base_bounds=bad_bounds)
+                with self.assertRaises(ValueError):
+                    minimize_boxed_sqp([0.5], [], p_simple, base_bounds=bad_bounds)
+                with self.assertRaises(ValueError):
+                    minimize_alm_sqp_hybrid([0.5], [], p_simple, base_bounds=bad_bounds)
+            for bad_scales in ({1.0: "x"}, {1.0}, (1.0 for _ in range(1))):
+                with self.assertRaises(ValueError):
+                    minimize_alm_sqp_hybrid(
+                        [0.5], [], p_simple, variable_scales=bad_scales
+                    )
+            for bad_names in ({"g": 1}, {"g"}):
+                with self.assertRaises(ValueError):
+                    minimize_boxed_sqp([0.5], bad_names, p_simple)
+            with self.assertRaises(ValueError):
+                nonnegative_kkt_witness("1.0", [0.0], [[1.0]])
+            with self.assertRaises(ValueError):
+                nonnegative_kkt_witness([True], [0.0], [[1.0]])
+            with self.assertRaises(ValueError):
+                nonnegative_kkt_witness([1.0], [0.0], {(1.0,): "x"})
+            with self.assertRaises(ValueError):
+                nonnegative_kkt_witness([1.0], [0.0], {(1.0,)})
 
             # Exact Codex 6528251 blocker #2: large and tiny finite scales
             # (> 64 patterns in MILP cap row) must not raise OverflowError.

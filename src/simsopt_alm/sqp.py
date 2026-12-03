@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from numbers import Integral, Real
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.optimize import (
@@ -340,22 +340,24 @@ class SQPResult:
 
 
 def _validate_witness_inputs(base_grad, constraint_values, constraint_grads):
-    grad = np.asarray(base_grad, dtype=float).reshape(-1)
-    values = np.asarray(constraint_values, dtype=float).reshape(-1)
-    if not np.all(np.isfinite(grad)):
-        raise ValueError("base_grad must be finite")
-    if not np.all(np.isfinite(values)):
-        raise ValueError("constraint_values must be finite")
+    grad = _real_array("base_grad", base_grad).reshape(-1)
+    values = _real_array("constraint_values", constraint_values).reshape(-1)
+    if isinstance(constraint_grads, (str, bytes, Mapping, set, frozenset)):
+        raise ValueError("constraint_grads must be a sequence of gradient vectors")
+    try:
+        raw_grads = iter(constraint_grads)
+    except TypeError as exc:
+        raise ValueError(
+            "constraint_grads must be a sequence of gradient vectors"
+        ) from exc
     rows = []
-    for index, raw_grad in enumerate(constraint_grads):
-        row = np.asarray(raw_grad, dtype=float).reshape(-1)
+    for index, raw_grad in enumerate(raw_grads):
+        row = _real_array("constraint_grads[%d]" % index, raw_grad).reshape(-1)
         if row.size != grad.size:
             raise ValueError(
                 "constraint_grads[%d] has length %d, expected %d"
                 % (index, row.size, grad.size)
             )
-        if not np.all(np.isfinite(row)):
-            raise ValueError("constraint_grads[%d] must be finite" % index)
         rows.append(row)
     if len(rows) != values.size:
         raise ValueError(
@@ -1534,8 +1536,7 @@ def _milp_bound_projected_candidates(
         integrality = np.zeros(n_vars, dtype=int)
         c_obj = np.zeros(n_vars, dtype=float)
 
-        if shifted:
-            assert u_anc is not None
+        if u_anc is not None:
             for j in range(m):
                 with np.errstate(over="ignore", divide="ignore"):
                     neg_cap = float(u_anc[j] / v_scale[j])
@@ -1765,8 +1766,7 @@ def _milp_bound_projected_candidates(
             return None, None, None, True
         if not (res.success and res.x is not None):
             return None, None, None, True
-        if shifted:
-            assert u_anc is not None
+        if u_anc is not None:
             du_vec = (
                 np.asarray(res.x[:m], dtype=float)
                 - np.asarray(res.x[m : 2 * m], dtype=float)
@@ -1953,9 +1953,9 @@ def _fit_nonnegative_kkt_witness(
             _bound_projected_gradient(scaled_r, x_array, bounds)
         )
 
-    # Fast path: without active rows every multiplier is zero, so there is no
-    # reason to build (possibly thousands of) bound columns or call NNLS.
-    if not active_indices:
+    # Fast path: without active rows (or in zero dimensions) every multiplier is
+    # zero, so there is no reason to build bound columns or call NNLS.
+    if not active_indices or dimension == 0:
         return _build_witness(
             multipliers, _stationarity(grad.copy()), 0.0
         )
@@ -4181,30 +4181,39 @@ def minimize_alm_sqp_hybrid(
                 surrogate_by_x[x_key] = None
         return phys
 
-    if (
-        base_bounds is not None
-        and not isinstance(base_bounds, (Bounds, list, tuple, str, bytes))
-        and not (hasattr(base_bounds, "lb") and hasattr(base_bounds, "ub"))
-    ):
-        try:
-            base_bounds = list(base_bounds)
-        except TypeError:
-            pass
-    if variable_scales is not None and not isinstance(
-        variable_scales, (np.ndarray, list, tuple, str, bytes)
-    ):
-        try:
-            variable_scales = list(variable_scales)
-        except TypeError:
-            pass
+    if not callable(evaluate_physics):
+        raise TypeError("evaluate_physics must be callable")
+    x0_array = _real_array("x0", x0)
+    if x0_array.ndim != 1 or x0_array.size == 0:
+        raise ValueError("x0 must be a nonempty one-dimensional array")
+    if x0_array.size > 10000:
+        raise ValueError("x0 must have at most 10000 coordinates")
+    x0_array.setflags(write=False)
+    n_dof = int(x0_array.size)
+
+    raw_normalized_bounds = _normalize_base_bounds(base_bounds, n_dof)
+    normalized_bounds = (
+        None if raw_normalized_bounds is None else tuple(raw_normalized_bounds)
+    )
+    if variable_scales is not None:
+        scales_arr = _real_array("variable_scales", variable_scales)
+        if scales_arr.ndim != 1 or scales_arr.shape != (n_dof,):
+            raise ValueError(
+                f"variable_scales shape {scales_arr.shape} != ({n_dof},)"
+            )
+        if np.any(scales_arr <= 0.0):
+            raise ValueError("variable_scales must be finite and positive")
+        scales_arr.setflags(write=False)
+    else:
+        scales_arr = None
 
     alm_res = minimize_adaptive_alm(
-        x0,
+        x0_array,
         names,
         _tracked_physics,
         alm_cfg,
-        variable_scales=variable_scales,
-        base_bounds=base_bounds,
+        variable_scales=scales_arr,
+        base_bounds=normalized_bounds,
         constraint_margins=None if constraint_margins is None else margins,
         topological_constraint_indices=topological_indices,
         topological_check_fn=topological_check_fn,
@@ -4379,8 +4388,8 @@ def minimize_alm_sqp_hybrid(
         names,
         _tracked_physics,
         sqp_cfg,
-        variable_scales=variable_scales,
-        base_bounds=base_bounds,
+        variable_scales=scales_arr,
+        base_bounds=normalized_bounds,
         constraint_margins=None if constraint_margins is None else margins,
         topological_constraint_indices=topological_indices,
         topological_check_fn=topological_check_fn,
