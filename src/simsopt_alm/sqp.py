@@ -433,6 +433,7 @@ def _iterative_refine_free_rows(
     u_init: np.ndarray,
     complementarity_tol: Optional[float],
     residual_scale: float = 1.0,
+    preserve_stationarity: bool = False,
 ) -> np.ndarray:
     """Apply exact-residual SVD iterative refinement + 1-ULP polish on interior rows.
 
@@ -466,9 +467,19 @@ def _iterative_refine_free_rows(
         comp_try = _exact_dot(constraint_slack, u_try, 0.0)
         ok_try = complementarity_tol is None or comp_try <= complementarity_tol
         s_try = _score_stat(u_try)
-        if (ok_try and not best_ok) or (
-            ok_try == best_ok and (s_try, comp_try) < (best_s, best_comp)
-        ):
+        if preserve_stationarity:
+            improved = (s_try < best_s) or (
+                s_try == best_s
+                and (
+                    (ok_try and not best_ok)
+                    or (ok_try == best_ok and comp_try < best_comp)
+                )
+            )
+        else:
+            improved = (ok_try and not best_ok) or (
+                ok_try == best_ok and (s_try, comp_try) < (best_s, best_comp)
+            )
+        if improved:
             best_u = u_try.copy()
             best_comp = comp_try
             best_ok = ok_try
@@ -529,6 +540,7 @@ def _iterative_refine_free_rows(
                 break
             if (
                 complementarity_tol is not None
+                and not (preserve_stationarity and not best_ok)
                 and _exact_dot(constraint_slack, uk_next, 0.0)
                 > complementarity_tol
             ):
@@ -602,7 +614,7 @@ def _iterative_refine_free_rows(
                 )
                 _run_refine_loop(idx, a_eq, r_sc_eq, nz_f, c_sc_eq)
 
-    # Bounded 1-ULP lattice polish around best_u using exact residuals.
+    # Bounded multi-coordinate ULP lattice polish around best_u using exact residuals.
     if best_s > 0.0:
         nz = np.flatnonzero(best_u > 0.0)
         if 1 <= nz.size <= 3:
@@ -643,6 +655,156 @@ def _iterative_refine_free_rows(
                         _consider(u_try)
                 if best_s >= prev_s:
                     break
+
+        # Joint integer-ULP lattice MILP (k_j in [-16, +16]) resolves sub-ULP
+        # Diophantine cancellation when any single-coordinate 1-ULP step overshoots.
+        for _ in range(2):
+            if best_s == 0.0:
+                break
+            nz = np.flatnonzero(best_u > 0.0)
+            k_n = int(nz.size)
+            if not (1 <= k_n <= 32) or a_f.shape[0] == 0:
+                break
+            r_free = _exact_linear_residual(g_f, a_f, best_u)
+            if not np.all(np.isfinite(r_free)) or np.all(r_free == 0.0):
+                break
+            ulp_up = np.array(
+                [float(np.nextafter(best_u[j], np.inf)) - best_u[j] for j in nz],
+                dtype=float,
+            )
+            ulp_dn = np.array(
+                [best_u[j] - float(np.nextafter(best_u[j], -np.inf)) for j in nz],
+                dtype=float,
+            )
+            ulp_max = np.maximum(ulp_up, ulp_dn)
+            with np.errstate(over="ignore", invalid="ignore"):
+                ap_mat = a_f[:, nz] * ulp_up[np.newaxis, :]
+                an_mat = -a_f[:, nz] * ulp_dn[np.newaxis, :]
+                max_delta = 16.0 * (np.abs(a_f[:, nz]) @ ulp_max)
+            if not (
+                np.all(np.isfinite(ap_mat))
+                and np.all(np.isfinite(an_mat))
+                and np.all(np.isfinite(max_delta))
+            ):
+                break
+            if not np.any((np.abs(r_free) > 0.0) & (max_delta >= 0.05 * np.abs(r_free))):
+                break
+            n_f = int(a_f.shape[0])
+            n_vars = 2 * k_n + 2 * n_f
+            c_lat = np.zeros(n_vars, dtype=float)
+            int_lat = np.zeros(n_vars, dtype=int)
+            int_lat[: 2 * k_n] = 1
+            lb_lat = np.zeros(n_vars, dtype=float)
+            ub_lat = np.full(n_vars, np.inf, dtype=float)
+            ub_lat[: 2 * k_n] = 16.0
+            c_lat[: 2 * k_n] = 1e-9
+            rsc_vec = np.maximum(
+                np.abs(r_free),
+                np.maximum(
+                    np.max(np.abs(ap_mat), axis=1),
+                    np.max(np.abs(an_mat), axis=1),
+                ),
+            )
+            rsc_vec = np.where(rsc_vec > 1e-300, rsc_vec, 1.0)
+            rsc_peak = float(np.max(rsc_vec))
+            rows_l: List[int] = []
+            cols_l: List[int] = []
+            vals_l: List[float] = []
+            clb_l: List[float] = []
+            cub_l: List[float] = []
+            r_lid = 0
+            for i in range(n_f):
+                rsc_i = float(rsc_vec[i])
+                for j in range(k_n):
+                    v_p = float(ap_mat[i, j] / rsc_i)
+                    if v_p != 0.0:
+                        rows_l.append(r_lid)
+                        cols_l.append(j)
+                        vals_l.append(v_p)
+                    v_n = float(an_mat[i, j] / rsc_i)
+                    if v_n != 0.0:
+                        rows_l.append(r_lid)
+                        cols_l.append(k_n + j)
+                        vals_l.append(v_n)
+                rows_l.append(r_lid)
+                cols_l.append(2 * k_n + i)
+                vals_l.append(-1.0)
+                rows_l.append(r_lid)
+                cols_l.append(2 * k_n + n_f + i)
+                vals_l.append(1.0)
+                rhs_i = float(-r_free[i] / rsc_i)
+                clb_l.append(rhs_i)
+                cub_l.append(rhs_i)
+                w_i = rsc_i / rsc_peak if rsc_peak > 0.0 else 1.0
+                c_lat[2 * k_n + i] = w_i
+                c_lat[2 * k_n + n_f + i] = w_i
+                r_lid += 1
+            if (
+                complementarity_tol is not None
+                and best_ok
+                and np.any(constraint_slack[nz] > 0.0)
+            ):
+                s_nz = constraint_slack[nz]
+                with np.errstate(over="ignore", invalid="ignore"):
+                    s_up = s_nz * ulp_up
+                    s_dn = -s_nz * ulp_dn
+                comp_rem = float(complementarity_tol) - float(best_comp)
+                if np.all(np.isfinite(s_up)) and np.all(np.isfinite(s_dn)):
+                    c_sc_l = max(
+                        abs(comp_rem),
+                        _finite_vec_mag(s_up),
+                        _finite_vec_mag(s_dn),
+                        1e-300,
+                    )
+                else:
+                    c_sc_l = np.inf
+                if np.isfinite(c_sc_l):
+                    for j in range(k_n):
+                        if s_up[j] != 0.0:
+                            rows_l.append(r_lid)
+                            cols_l.append(j)
+                            vals_l.append(float(s_up[j] / c_sc_l))
+                        if s_dn[j] != 0.0:
+                            rows_l.append(r_lid)
+                            cols_l.append(k_n + j)
+                            vals_l.append(float(s_dn[j] / c_sc_l))
+                    clb_l.append(-np.inf)
+                    cub_l.append(float(comp_rem / c_sc_l))
+                    r_lid += 1
+            try:
+                lat_res = milp(
+                    c=c_lat,
+                    integrality=int_lat,
+                    bounds=Bounds(lb_lat, ub_lat),
+                    constraints=LinearConstraint(
+                        csc_matrix((vals_l, (rows_l, cols_l)), shape=(r_lid, n_vars)),
+                        clb_l,
+                        cub_l,
+                    ),
+                    options={"time_limit": 0.1, "mip_rel_gap": 1e-9},
+                )
+            except (RuntimeError, ValueError):
+                break
+            if not (lat_res.success and lat_res.x is not None):
+                break
+            k_step = (
+                np.round(lat_res.x[:k_n]).astype(int)
+                - np.round(lat_res.x[k_n : 2 * k_n]).astype(int)
+            )
+            if not np.any(k_step != 0):
+                break
+            u_lat = best_u.copy()
+            for pos, j in enumerate(nz):
+                step = int(k_step[pos])
+                val_j = float(u_lat[j])
+                direction = np.inf if step > 0 else -np.inf
+                for _ in range(abs(step)):
+                    val_j = float(np.nextafter(val_j, direction))
+                u_lat[j] = max(0.0, val_j)
+            prev_s_lat = best_s
+            _consider(u_lat)
+            if best_s >= prev_s_lat:
+                break
     return best_u
 
 
@@ -784,6 +946,7 @@ def _polish_clip_pattern(
     lo_raw: Optional[np.ndarray] = None,
     hi_raw: Optional[np.ndarray] = None,
     residual_scale: float = 1.0,
+    preserve_stationarity: bool = False,
 ) -> List[np.ndarray]:
     """Polish multipliers to machine precision for a fixed clipping pattern."""
     _n, m = active_constraint_matrix.shape
@@ -933,11 +1096,12 @@ def _polish_clip_pattern(
                     complementarity_tol / constraint_slack[pos_s]
                 ) / v_f_scale[pos_s]
         try:
-            ls = lsq_linear(
-                a_sys,
-                b_sys,
-                bounds=(np.zeros(m, dtype=float), ub_v),
-            )
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                ls = lsq_linear(
+                    a_sys,
+                    b_sys,
+                    bounds=(np.zeros(m, dtype=float), ub_v),
+                )
             if ls.x is not None and np.all(np.isfinite(ls.x)):
                 u_try = np.maximum(
                     0.0, np.asarray(ls.x, dtype=float) * v_f_scale
@@ -1223,6 +1387,7 @@ def _polish_clip_pattern(
                 u_item,
                 complementarity_tol,
                 residual_scale=residual_scale,
+                preserve_stationarity=preserve_stationarity,
             )
         )
     cands.extend(refined)
@@ -1859,6 +2024,31 @@ def _fit_nonnegative_kkt_witness(
         )
         free_ref_fit = (lo_ref_fit < 0.0) & (hi_ref_fit > 0.0)
 
+    def _is_better_metrics(
+        cand_s: float, cand_c: float, cur_s: float, cur_c: float
+    ) -> bool:
+        if stationarity_tol is None:
+            if cand_s != cur_s:
+                return cand_s < cur_s
+            cand_c_ok = (
+                complementarity_tol is None or cand_c <= complementarity_tol
+            )
+            cur_c_ok = (
+                complementarity_tol is None or cur_c <= complementarity_tol
+            )
+            if cand_c_ok != cur_c_ok:
+                return cand_c_ok
+            return cand_c < cur_c
+        cand_ok = cand_s <= stationarity_tol and (
+            complementarity_tol is None or cand_c <= complementarity_tol
+        )
+        cur_ok = cur_s <= stationarity_tol and (
+            complementarity_tol is None or cur_c <= complementarity_tol
+        )
+        if cand_ok != cur_ok:
+            return cand_ok
+        return (cand_s, cand_c) < (cur_s, cur_c)
+
     def _refine_fit_active(u_ext: np.ndarray) -> np.ndarray:
         if not np.any(free_ref_fit):
             return u_ext
@@ -1874,6 +2064,7 @@ def _fit_nonnegative_kkt_witness(
             ),
             complementarity_tol,
             residual_scale=scale_r,
+            preserve_stationarity=(stationarity_tol is None),
         )
         out_ext = np.asarray(u_ext, dtype=float).copy()
         out_ext[:n_active] = u_act
@@ -2002,18 +2193,24 @@ def _fit_nonnegative_kkt_witness(
                 u_cap = np.zeros(f_count, dtype=float)
                 if np.any(free_cols):
                     try:
-                        ls_res = lsq_linear(
-                            r_unit[:, free_cols],
-                            g_proj_unit,
-                            bounds=(0.0, ub_w[free_cols]),
-                            method="trf",
-                            tol=1e-15,
-                        )
+                        with np.errstate(
+                            over="ignore", invalid="ignore", divide="ignore"
+                        ):
+                            ls_res = lsq_linear(
+                                r_unit[:, free_cols],
+                                g_proj_unit,
+                                bounds=(0.0, ub_w[free_cols]),
+                                method="trf",
+                                tol=1e-15,
+                            )
                         w_cap = np.zeros(f_count, dtype=float)
-                        w_cap[free_cols] = np.maximum(
-                            0.0, np.asarray(ls_res.x, dtype=float)
-                        )
-                        u_try_cap = _w_to_u(w_cap)
+                        if ls_res.x is not None and np.all(np.isfinite(ls_res.x)):
+                            w_cap[free_cols] = np.maximum(
+                                0.0, np.asarray(ls_res.x, dtype=float)
+                            )
+                            u_try_cap = _w_to_u(w_cap)
+                        else:
+                            u_try_cap = None
                         u_cap = (
                             np.minimum(u_sol, upper)
                             if u_try_cap is None
@@ -2131,23 +2328,7 @@ def _fit_nonnegative_kkt_witness(
                     u_eq, s_eq, c_eq = _run_fit_system(
                         a_eq, b_eq / b_eq_scale, c_sc_eq, b_eq_scale
                     )
-                    eq_ok = (
-                        (stationarity_tol is None or s_eq <= stationarity_tol)
-                        and (
-                            complementarity_tol is None
-                            or c_eq <= complementarity_tol
-                        )
-                    )
-                    sol_ok = (
-                        (stationarity_tol is None or s_sol <= stationarity_tol)
-                        and (
-                            complementarity_tol is None
-                            or c_sol <= complementarity_tol
-                        )
-                    )
-                    if (eq_ok and not sol_ok) or (
-                        eq_ok == sol_ok and (s_eq, c_eq) < (s_sol, c_sol)
-                    ):
+                    if _is_better_metrics(s_eq, c_eq, s_sol, c_sol):
                         u_sol, s_sol, c_sol = u_eq, s_eq, c_eq
 
         return u_sol, s_sol, c_sol
@@ -2289,17 +2470,21 @@ def _fit_nonnegative_kkt_witness(
                         u_cand = v_pol * v_scale
                     break
                 col_scale = _finite_col_scales(a_sub)
-                ub_sub = ub_pol[free_pol] * col_scale / b_norm
+                with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                    ub_sub = ub_pol[free_pol] * col_scale / b_norm
                 try:
-                    ls_pol = lsq_linear(
-                        a_sub / col_scale[np.newaxis, :],
-                        b_sub / b_norm,
-                        bounds=(np.zeros(free_pol.size, dtype=float), ub_sub),
-                        tol=1e-14,
-                    )
+                    with np.errstate(
+                        over="ignore", invalid="ignore", divide="ignore"
+                    ):
+                        ls_pol = lsq_linear(
+                            a_sub / col_scale[np.newaxis, :],
+                            b_sub / b_norm,
+                            bounds=(np.zeros(free_pol.size, dtype=float), ub_sub),
+                            tol=1e-14,
+                        )
                 except (RuntimeError, ValueError):
                     break
-                if ls_pol.x is None:
+                if ls_pol.x is None or not np.all(np.isfinite(ls_pol.x)):
                     break
                 v_next = np.zeros(n_active, dtype=float)
                 v_next[free_pol] = np.maximum(
@@ -2391,17 +2576,7 @@ def _fit_nonnegative_kkt_witness(
             s_z0, c_z0 = _metrics(u_zero_raw)
             u_z, s_z, c_z = _run_proj_from(u_zero_raw)
             for cand_u, cand_s, cand_c in ((u_zero_raw, s_z0, c_z0), (u_z, s_z, c_z)):
-                cand_ok = (
-                    (stationarity_tol is None or cand_s <= stationarity_tol)
-                    and (complementarity_tol is None or cand_c <= complementarity_tol)
-                )
-                cur_ok = (
-                    (stationarity_tol is None or stat_proj <= stationarity_tol)
-                    and (complementarity_tol is None or comp_proj <= complementarity_tol)
-                )
-                if (cand_ok and not cur_ok) or (
-                    cand_ok == cur_ok and (cand_s, cand_c) < (stat_proj, comp_proj)
-                ):
+                if _is_better_metrics(cand_s, cand_c, stat_proj, comp_proj):
                     u_proj, stat_proj, comp_proj = cand_u, cand_s, cand_c
         stat_target = 0.0 if stationarity_tol is None else stationarity_tol
         if stat_proj > stat_target or (
@@ -2436,6 +2611,10 @@ def _fit_nonnegative_kkt_witness(
             def _evaluate_raw_candidates(raw_list: List[np.ndarray]) -> bool:
                 nonlocal u_proj, stat_proj, comp_proj
                 for u_raw_c in raw_list:
+                    pairs: List[Tuple[np.ndarray, float, float]] = []
+                    if stationarity_tol is None:
+                        s_raw, c_raw = _metrics(u_raw_c)
+                        pairs.append((u_raw_c.copy(), s_raw, c_raw))
                     u_c = u_raw_c.copy()
                     if complementarity_tol is not None:
                         pos_c = constraint_slack > 0.0
@@ -2446,29 +2625,14 @@ def _fit_nonnegative_kkt_witness(
                             if _exact_dot(constraint_slack, u_c, 0.0) > complementarity_tol:
                                 u_c[pos_c] *= 1.0 - 1e-14
                     s_m0, c_m0 = _metrics(u_c)
-                    pairs = [(u_c, s_m0, c_m0)]
+                    pairs.append((u_c, s_m0, c_m0))
                     if not _is_certified_pair(s_m0, c_m0):
                         v_seed_m = np.where(v_scale > 0.0, u_c / v_scale, 0.0)
                         u_mp, s_mp, c_mp = _run_proj_from(v_seed_m)
                         pairs.append((u_mp, s_mp, c_mp))
                     for cand_u, cand_s, cand_c in pairs:
-                        cand_ok = (
-                            (stationarity_tol is None or cand_s <= stationarity_tol)
-                            and (
-                                complementarity_tol is None
-                                or cand_c <= complementarity_tol
-                            )
-                        )
-                        cur_ok = (
-                            (stationarity_tol is None or stat_proj <= stationarity_tol)
-                            and (
-                                complementarity_tol is None
-                                or comp_proj <= complementarity_tol
-                            )
-                        )
-                        if (cand_ok and not cur_ok) or (
-                            cand_ok == cur_ok
-                            and (cand_s, cand_c) < (stat_proj, comp_proj)
+                        if _is_better_metrics(
+                            cand_s, cand_c, stat_proj, comp_proj
                         ):
                             u_proj, stat_proj, comp_proj = cand_u, cand_s, cand_c
                     if _is_certified_pair(stat_proj, comp_proj):
@@ -2496,6 +2660,7 @@ def _fit_nonnegative_kkt_witness(
                         lo_raw=lo_raw,
                         hi_raw=hi_raw,
                         residual_scale=scale_r,
+                        preserve_stationarity=(stationarity_tol is None),
                     )
                 )
                 r_milp = _exact_linear_residual(
@@ -2522,6 +2687,7 @@ def _fit_nonnegative_kkt_witness(
                             lo_raw=lo_raw,
                             hi_raw=hi_raw,
                             residual_scale=scale_r,
+                            preserve_stationarity=(stationarity_tol is None),
                         )
                     )
                 return _evaluate_raw_candidates(raw_cands)
@@ -2553,6 +2719,7 @@ def _fit_nonnegative_kkt_witness(
                         lo_raw=lo_raw,
                         hi_raw=hi_raw,
                         residual_scale=scale_r,
+                        preserve_stationarity=(stationarity_tol is None),
                     )
                     if _evaluate_raw_candidates(pol_cands):
                         break
@@ -2603,28 +2770,7 @@ def _fit_nonnegative_kkt_witness(
                         stationarity_tol_scaled=stationarity_tol,
                         certify_fn=_evaluate_one_milp,
                     )
-        proj_ok = (
-            (stationarity_tol is None or stat_proj <= stationarity_tol)
-            and (
-                complementarity_tol is None
-                or comp_proj <= complementarity_tol
-            )
-        )
-        best_ok = (
-            (stationarity_tol is None or stat_best <= stationarity_tol)
-            and (
-                complementarity_tol is None
-                or comp_best <= complementarity_tol
-            )
-        )
-        if (
-            proj_ok
-            and not best_ok
-            and (stationarity_tol is not None or stat_proj <= stat_best)
-        ) or (
-            proj_ok == best_ok
-            and (stat_proj, comp_proj) < (stat_best, comp_best)
-        ):
+        if _is_better_metrics(stat_proj, comp_proj, stat_best, comp_best):
             u_best = u_proj
 
     if active_constraint_matrix.shape[1] > 0:
@@ -2675,30 +2821,10 @@ def _fit_nonnegative_kkt_witness(
                     u_best_active,
                     complementarity_tol,
                     residual_scale=scale_r,
+                    preserve_stationarity=(stationarity_tol is None),
                 )
                 stat_ref, comp_ref = _metrics(u_ref)
-                ref_ok = (
-                    (stationarity_tol is None or stat_ref <= stationarity_tol)
-                    and (
-                        complementarity_tol is None
-                        or comp_ref <= complementarity_tol
-                    )
-                )
-                cur_ok = (
-                    (stationarity_tol is None or stat_cur <= stationarity_tol)
-                    and (
-                        complementarity_tol is None
-                        or comp_cur <= complementarity_tol
-                    )
-                )
-                if (
-                    ref_ok
-                    and not cur_ok
-                    and (stationarity_tol is not None or stat_ref <= stat_cur)
-                ) or (
-                    ref_ok == cur_ok
-                    and (stat_ref, comp_ref) < (stat_cur, comp_cur)
-                ):
+                if _is_better_metrics(stat_ref, comp_ref, stat_cur, comp_cur):
                     u_best = u_ref
 
     return _witness(u_best)

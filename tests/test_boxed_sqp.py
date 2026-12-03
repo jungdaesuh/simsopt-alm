@@ -3276,6 +3276,106 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
             )
             self.assertLessEqual(w_308_clip.stationarity_norm, 3.01e-7)
 
+    def test_joint_ulp_lattice_order_invariance_and_op03_preservation(self) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Exact Codex ffb6cac blocker #1: underdetermined 4-constraint
+            # anisotropic system requiring multi-coordinate ULP adjustment,
+            # verified across multiple constraint permutations and boxed SQP
+            # with zero SciPy trf_linear invalid-multiply warnings.
+            a_mat = np.exp2([26.0, 40.0, -13.0, -20.0])[:, None] * np.array(
+                [
+                    [-2.0, 11.0, -1.0, 7.0],
+                    [10.0, -11.0, -9.0, -12.0],
+                    [0.0, 5.0, -9.0, -5.0],
+                    [10.0, -7.0, -8.0, 7.0],
+                ]
+            )
+            grad = np.array(
+                [-1493172226.0, 31610959298560.0, 23.0 / 32768.0, -21.0 / 4194304.0]
+            )
+            x0 = np.array([-2e-7, 0.5, 0.5, 0.5])
+            slack = np.array([2.0 ** -23, 2.0 ** -24, 0.0, 0.0])
+            bounds = [(None, 0.0)] + [(0.0, None)] * 3
+
+            for perm in (
+                [0, 1, 2, 3],
+                [3, 2, 1, 0],
+                [1, 3, 0, 2],
+                [2, 0, 3, 1],
+            ):
+                w = nonnegative_kkt_witness(
+                    grad,
+                    -slack[perm],
+                    tuple(a_mat[:, perm].T),
+                    x=x0,
+                    base_bounds=bounds,
+                    stationarity_tol=1e-6,
+                    complementarity_tol=1e-6,
+                )
+                self.assertLessEqual(w.stationarity_norm, 2.01e-7)
+                self.assertLessEqual(w.complementarity_gap, 1e-6)
+
+            for perm in ([0, 1, 2, 3], [3, 2, 1, 0]):
+                rows_p = a_mat[:, perm].T
+                sl_p = slack[perm]
+
+                def _phys(x, r_m=rows_p, s_v=sl_p):
+                    d = x - x0
+                    return ALMPhysics(
+                        float(1.0 + grad @ d), grad, -s_v + r_m @ d, tuple(r_m)
+                    )
+
+                for cfg in (SQPSettings(), SQPSettings(max_physics_evals=1)):
+                    res = minimize_boxed_sqp(
+                        x0, ("g0", "g1", "g2", "g3"), _phys, cfg, base_bounds=bounds
+                    )
+                    self.assertTrue(
+                        res.success,
+                        msg=(
+                            f"perm={perm} reason={res.termination_reason} "
+                            f"stat={res.kkt_witness.stationarity_norm}"
+                        ),
+                    )
+                    self.assertLessEqual(res.kkt_witness.stationarity_norm, 2.01e-7)
+                    self.assertLessEqual(res.kkt_witness.complementarity_gap, 1e-6)
+
+            # Exact Codex ffb6cac blocker #2 (OP-03): complementarity_tol without
+            # stationarity_tol must never worsen minimum stationarity.
+            w_op03 = nonnegative_kkt_witness(
+                np.array([-2.0, -1.0]),
+                np.array([-1e-4]),
+                (np.array([1.0, 2.0]),),
+                complementarity_tol=1e-6,
+            )
+            self.assertAlmostEqual(
+                w_op03.stationarity_norm, float(np.sqrt(1.8)), places=12
+            )
+            self.assertAlmostEqual(float(w_op03.multipliers[0]), 0.8, places=12)
+
+            w_op03_far = nonnegative_kkt_witness(
+                np.array([-2.0, -1.0]),
+                np.array([-1e-4]),
+                (np.array([1.0, 2.0]),),
+                x=np.array([5.0, 5.0]),
+                base_bounds=[(0.0, None)] * 2,
+                complementarity_tol=1e-6,
+            )
+            self.assertAlmostEqual(
+                w_op03_far.stationarity_norm, float(np.sqrt(1.8)), places=12
+            )
+
+            w_op03_near = nonnegative_kkt_witness(
+                np.array([-2.0, -1.0]),
+                np.array([-1e-4]),
+                (np.array([1.0, 2.0]),),
+                x=np.array([0.5, 0.5]),
+                base_bounds=[(0.0, None)] * 2,
+                complementarity_tol=1e-6,
+            )
+            self.assertAlmostEqual(w_op03_near.stationarity_norm, 0.5, places=12)
+
 
 if __name__ == "__main__":
     unittest.main()
