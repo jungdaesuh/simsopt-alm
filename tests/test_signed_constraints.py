@@ -1263,6 +1263,24 @@ class DistanceKernelTelemetryTests(unittest.TestCase):
         self.assertEqual(stats["sparse"], 0)
         self.assertGreater(stats["dense"], 0, stats)
 
+    def test_extreme_pair_weights_stay_finite_without_overflow(self):
+        # R8-F02: large finite pair_weights must be normalized in log space.
+        pts = [
+            np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+            np.array([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        ]
+        hard_min, soft_min, grads = signed_constraints.soft_min_pair_distance(
+            pts, [(0, 1)], temperature=0.1, pair_weights=[1.0e308]
+        )
+        expected_unweighted = np.hypot(1.0, 0.1) - 0.1 - 0.1 * np.log(4.0)
+        self.assertAlmostEqual(hard_min, 1.0, places=12)
+        self.assertTrue(np.isfinite(soft_min))
+        self.assertAlmostEqual(
+            soft_min, expected_unweighted - 0.1 * np.log(1.0e308), places=10
+        )
+        for grad in grads:
+            self.assertTrue(np.all(np.isfinite(grad)))
+
 
 class SignedConstraintsImportBoundaryTests(unittest.TestCase):
     def test_the_rows_import_nothing_from_the_solver(self):

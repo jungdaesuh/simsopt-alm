@@ -786,6 +786,64 @@ def nonnegative_kkt_witness(
                         break
             if not improved_in_sweep:
                 break
+
+        if stat_proj > stat_target:
+            # Coupled multi-constraint escape from initial v_start: sum
+            # individual escape rays and step to each clipped coordinate's
+            # zero-crossing along that ray.
+            r_cur = g_scaled + a_scaled @ v_start
+            clipped_hi = np.flatnonzero(r_cur > hi_scaled)
+            clipped_lo = np.flatnonzero(r_cur < lo_scaled)
+            ray = np.zeros(n_active, dtype=float)
+            for j in range(n_active):
+                col_j = a_scaled[:, j]
+                steps = [
+                    -r_cur[idx] / col_j[idx]
+                    for idx in clipped_hi
+                    if col_j[idx] < -1e-15
+                ] + [
+                    -r_cur[idx] / col_j[idx]
+                    for idx in clipped_lo
+                    if col_j[idx] > 1e-15
+                ]
+                if steps:
+                    ray[j] = float(min(steps))
+            if np.any(ray > 0.0):
+                dr = a_scaled @ ray
+                alphas = [1.0]
+                for idx in clipped_hi:
+                    if dr[idx] < -1e-15:
+                        alphas.append(float(-r_cur[idx] / dr[idx]))
+                for idx in clipped_lo:
+                    if dr[idx] > 1e-15:
+                        alphas.append(float(-r_cur[idx] / dr[idx]))
+                for alpha in sorted(set(alphas)):
+                    if alpha <= 0.0:
+                        continue
+                    u_ray, stat_ray, comp_ray = _run_proj_from(
+                        v_start + alpha * ray
+                    )
+                    ray_ok = (
+                        (stationarity_tol is None or stat_ray <= stationarity_tol)
+                        and (
+                            complementarity_tol is None
+                            or comp_ray <= complementarity_tol
+                        )
+                    )
+                    cur_ok = (
+                        (stationarity_tol is None or stat_proj <= stationarity_tol)
+                        and (
+                            complementarity_tol is None
+                            or comp_proj <= complementarity_tol
+                        )
+                    )
+                    if (ray_ok and not cur_ok) or (
+                        ray_ok == cur_ok
+                        and (stat_ray, comp_ray) < (stat_proj, comp_proj)
+                    ):
+                        u_proj, stat_proj, comp_proj = u_ray, stat_ray, comp_ray
+                        if ray_ok:
+                            break
         proj_ok = (
             (stationarity_tol is None or stat_proj <= stationarity_tol)
             and (

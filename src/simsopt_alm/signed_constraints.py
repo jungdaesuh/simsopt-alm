@@ -188,18 +188,20 @@ def _dense_pair_distance(point_sets, set_pairs, temperature, pair_weights=None):
                 distances /= 1.0 + temperature / roots
                 distances *= pair_distances
                 block_min = float(np.min(distances))
-                if block_min < shift:
+                log_weight = (
+                    0.0 if pair_weights is None else float(np.log(pair_weight))
+                )
+                block_eff = block_min - temperature * log_weight
+                if block_eff < shift:
                     # Re-reference the sums to the new minimum (0 on the first block).
-                    rescale = float(np.exp((block_min - shift) / temperature))
+                    rescale = float(np.exp((block_eff - shift) / temperature))
                     weight_sum *= rescale
                     for gradient in gradients:
                         gradient *= rescale
-                    shift = block_min
-                weights = np.subtract(shift, distances)
+                    shift = block_eff
+                weights = np.subtract(shift + temperature * log_weight, distances)
                 weights /= temperature
                 np.exp(weights, out=weights)
-                if pair_weights is not None:
-                    weights *= pair_weight
                 weight_sum += float(np.sum(weights))
                 # d(s_ij)/d(left_i) = (left_i - right_j) / r_ij, a vector no
                 # longer than 1, summed with the weights directly (the matmul
@@ -255,13 +257,20 @@ def _sparse_pair_distance(point_sets, set_pairs, temperature, pair_weights=None)
         return None
 
     root = np.hypot(nearest, temperature)
-    shift = nearest * ((nearest / root) / (1.0 + temperature / root))
+    shift_base = nearest * ((nearest / root) / (1.0 + temperature / root))
+    log_max_weight = (
+        0.0 if pair_weights is None else float(np.log(max(pair_weights)))
+    )
+    shift = shift_base - temperature * log_max_weight
     gradients = [np.zeros_like(points) for points in point_sets]
     weight_sum = 0.0
     hard_min = np.inf
     for pair_index, (i, j) in enumerate(set_pairs):
         first, second = trees[i], trees[j]
         pair_weight = 1.0 if pair_weights is None else pair_weights[pair_index]
+        log_weight_ratio = (
+            0.0 if pair_weights is None else float(np.log(pair_weight)) - log_max_weight
+        )
         column_step = min(second.n, _SPARSE_PAIR_BLOCK)
         row_step = max(1, _SPARSE_PAIR_BLOCK // column_step)
         # The wider column index is shared by every row tile. Build it once
@@ -277,15 +286,16 @@ def _sparse_pair_distance(point_sets, set_pairs, temperature, pair_weights=None)
                 hard_min = min(hard_min, float(distances.min()))
                 roots = np.hypot(distances, temperature)
                 smooth_distances = distances * ((distances / roots) / (1.0 + temperature / roots))
-                weights = np.exp((shift - smooth_distances) / temperature)
-                if pair_weights is not None:
-                    weights *= pair_weight
+                weights = np.exp(
+                    (shift_base - smooth_distances) / temperature + log_weight_ratio
+                )
                 weight_sum += float(weights.sum())
                 weighted_directions = (differences / roots[:, None]) * weights[:, None]
                 for axis, direction in enumerate(weighted_directions.T):
                     gradients[i][rows, axis] += np.bincount(left, direction, minlength=left_tree.n)
                     gradients[j][columns, axis] -= np.bincount(right, direction, minlength=right_tree.n)
-    if weight_sum < 0.5 * min_weight:
+    min_ratio = 1.0 if pair_weights is None else min_weight / max(pair_weights)
+    if weight_sum < 0.5 * min_ratio:
         return None
     for gradient in gradients:
         gradient /= weight_sum
