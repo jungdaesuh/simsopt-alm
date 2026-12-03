@@ -1018,7 +1018,9 @@ def nonnegative_kkt_witness(
                 def _run_ent_search(seed_hi: np.ndarray, seed_lo: np.ndarray) -> bool:
                     if seed_hi.size == 0 and seed_lo.size == 0:
                         return False
-                    if _accept_lp(_solve_ent_lp(seed_hi, seed_lo)):
+                    if _accept_lp(_solve_ent_lp(seed_hi, seed_lo)) and (
+                        stationarity_tol is not None or stat_proj <= stat_target
+                    ):
                         return True
                     n_ent = int(seed_hi.size + seed_lo.size)
                     if n_ent > 1:

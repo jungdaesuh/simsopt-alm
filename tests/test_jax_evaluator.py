@@ -736,6 +736,19 @@ class Stage2JAXControlValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             stage2_spec_from_simsopt([rot], [Current(1.0)], surf)
 
+    def test_extract_stellarator_data_rejects_composite_current_expressions(self):
+        # R27-F01: composite CurrentSum expressions (e.g. fixed - free) have
+        # an offset and must be rejected instead of inferring a fake scale.
+        c1 = CurveXYZFourier(16, 1)
+        c1.x = np.ones(9)
+        surf = SurfaceRZFourier(nfp=2, stellsym=True)
+        fixed = Current(1e5)
+        fixed.fix_all()
+        free = Current(1e4)
+        for expr in (fixed - free, fixed + free):
+            with self.assertRaises(ValueError):
+                stage2_spec_from_simsopt([c1], [expr], surf)
+
 
 if __name__ == "__main__":
     unittest.main()

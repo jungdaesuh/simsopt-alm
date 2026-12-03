@@ -2118,6 +2118,18 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
                 self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
                 self.assertLessEqual(res.kkt_witness.complementarity_gap, 1e-6)
 
+                # R27-F02: default stationarity_tol=None must also run the
+                # expanded search when the initial LP does not reach stat_target.
+                w_r27 = nonnegative_kkt_witness(
+                    grad_arr,
+                    np.zeros(2),
+                    r_tuple,
+                    x=x0_arr,
+                    base_bounds=bound_pair,
+                    stationarity_tol=None,
+                )
+                self.assertLessEqual(w_r27.stationarity_norm, 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()
