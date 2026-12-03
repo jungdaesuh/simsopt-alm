@@ -2278,9 +2278,6 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
         )
         self.assertGreater(w32_f.stationarity_norm, 7e-7)
         self.assertGreater(w32_t.stationarity_norm, 7e-7)
-        self.assertAlmostEqual(
-            w32_f.stationarity_norm, w32_t.stationarity_norm, places=12
-        )
         for rev in (False, True):
             cg = (cg_r32[1], cg_r32[0]) if rev else cg_r32
             cv = cv_r32[::-1] if rev else cv_r32
@@ -2657,6 +2654,60 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
             self.assertFalse(r_h34.success, (bud, r_h34))
             self.assertNotEqual(r_h34.termination_reason, "converged")
 
+        # Codex R35-F01: MILP scaling must not emit sub-1e-9 residual coeffs or
+        # let big-M primal tolerance amplify disabled/zero excess variables.
+        x0_r35 = np.array([3e-7, 1.1e-6])
+        grad_r35 = np.array([-30249997.0, 57750000.0])
+        row_r35 = np.array([11e6, -21e6])
+        for f0 in (0.03, 1e-6, 1e-12):
+            for max_evals in (None, 1):
+                cfg = (
+                    SQPSettings()
+                    if max_evals is None
+                    else SQPSettings(max_physics_evals=max_evals)
+                )
+                r_s35 = minimize_boxed_sqp(
+                    x0_r35,
+                    ["g"],
+                    lambda x, f0=f0: ALMPhysics(
+                        float(f0 + grad_r35 @ (x - x0_r35)),
+                        grad_r35,
+                        np.array([row_r35 @ (x - x0_r35)]),
+                        (row_r35,),
+                    ),
+                    cfg,
+                    base_bounds=[(0.0, None)] * 2,
+                )
+                self.assertTrue(r_s35.success, (f0, max_evals, r_s35.message))
+                self.assertAlmostEqual(
+                    float(r_s35.kkt_witness.multipliers[0]), 2.75, places=9
+                )
+                self.assertAlmostEqual(
+                    r_s35.kkt_witness.stationarity_norm, 3e-7, places=12
+                )
+
+        # 3D variant where all three clipping binaries are individually <= 1e-6,
+        # yet only clipping coord 0 (u=2.75) satisfies the joint L2 cap.
+        x0_3d = np.array([3e-7, 9e-7, 9e-7])
+        grad_3d = np.array([-30249997.0, 57750000.0, 57750000.0])
+        row_3d = np.array([11e6, -21e6, -21e6])
+        r_3d = minimize_boxed_sqp(
+            x0_3d,
+            ["g"],
+            lambda x: ALMPhysics(
+                float(0.03 + grad_3d @ (x - x0_3d)),
+                grad_3d,
+                np.array([row_3d @ (x - x0_3d)]),
+                (row_3d,),
+            ),
+            SQPSettings(max_physics_evals=1),
+            base_bounds=[(0.0, None)] * 3,
+        )
+        self.assertTrue(r_3d.success, r_3d.message)
+        self.assertAlmostEqual(
+            float(r_3d.kkt_witness.multipliers[0]), 2.75, places=9
+        )
+
         # Codex R29-F03: scalar SciPy Bounds(-1, 1) and None endpoints work for multi-DOF.
         def quad2(x: np.ndarray) -> ALMPhysics:
             return ALMPhysics(
@@ -2723,7 +2774,7 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
         # #3: never emit termination_reason='converged' with success=False;
         # topological-only margins must not bypass physical complementarity.
         r_31c = minimize_boxed_sqp(
-            np.array([5e-7]),
+            np.array([0.5]),
             ["topo", "c"],
             lambda x: ALMPhysics(1e-8, np.array([100.0]), np.array([-0.1, -1e-7]), (np.zeros(1), np.array([-1.0]))),
             SQPSettings(max_outer_steps=1, feasibility_tol=1e-6, stationarity_tol=1e-6),

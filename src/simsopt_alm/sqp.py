@@ -813,15 +813,27 @@ def _milp_bound_projected_candidates(
             sq_idx[i] = idx_cur
             idx_cur += 1
             if hi_fin:
-                p_idx[i] = idx_cur
-                idx_cur += 1
-                if hi_s[i] > 0.0:
+                if hi_s[i] <= 0.0:
+                    p_idx[i] = idx_cur
+                    idx_cur += 1
+                elif (
+                    stationarity_tol is None
+                    or hi_diff[i] <= stationarity_tol * (1.0 + 1e-12)
+                ):
+                    p_idx[i] = idx_cur
+                    idx_cur += 1
                     y_hi_idx[i] = idx_cur
                     idx_cur += 1
             if lo_fin:
-                q_idx[i] = idx_cur
-                idx_cur += 1
-                if lo_s[i] < 0.0:
+                if lo_s[i] >= 0.0:
+                    q_idx[i] = idx_cur
+                    idx_cur += 1
+                elif (
+                    stationarity_tol is None
+                    or -lo_diff[i] <= stationarity_tol * (1.0 + 1e-12)
+                ):
+                    q_idx[i] = idx_cur
+                    idx_cur += 1
                     y_lo_idx[i] = idx_cur
                     idx_cur += 1
         n_vars = idx_cur
@@ -854,12 +866,18 @@ def _milp_bound_projected_candidates(
             con_ub.append(float(hi_v))
             r_id += 1
 
+        p_caps: List[Tuple[int, float]] = []
         for i in range(n):
             if z_pos_idx[i] < 0:
                 continue
             rs_eq = float(row_s_eq[i])
             rs_raw = float(row_s[i])
-            z_coeff = r_scale / rs_eq
+            # Keep z coefficients >= 1e-5 so HiGHS's 1e-9 small_matrix_value
+            # cutoff never silently drops residual variables from equality rows.
+            z_unit = max(r_scale, rs_eq * 1e-5)
+            z_coeff = z_unit / rs_eq
+            z_ratio = z_unit / r_scale
+            z_tan_scale = min(z_ratio, 1e4)
             entries = [
                 (j, float(a_phys_v[i, j]) / rs_eq)
                 for j in range(m)
@@ -867,89 +885,121 @@ def _milp_bound_projected_candidates(
             ]
             entries.append((int(z_pos_idx[i]), -z_coeff))
             entries.append((int(z_neg_idx[i]), z_coeff))
-            c_obj[z_pos_idx[i]] = 1e-4
-            c_obj[z_neg_idx[i]] = 1e-4
-            c_obj[sq_idx[i]] = 1.0
+            c_obj[z_pos_idx[i]] = 1e-4 * z_tan_scale
+            c_obj[z_neg_idx[i]] = 1e-4 * z_tan_scale
+            c_obj[sq_idx[i]] = z_tan_scale * z_tan_scale
             for ck in tangent_pts:
+                ck_eff = ck / z_tan_scale
                 _add_row(
                     [
-                        (int(z_pos_idx[i]), 2.0 * ck),
-                        (int(z_neg_idx[i]), 2.0 * ck),
+                        (int(z_pos_idx[i]), 2.0 * ck_eff),
+                        (int(z_neg_idx[i]), 2.0 * ck_eff),
                         (int(sq_idx[i]), -1.0),
                     ],
                     -np.inf,
-                    ck * ck,
+                    ck_eff * ck_eff,
                 )
+            hi_fin = bool(np.isfinite(hi_s[i]))
+            lo_fin = bool(np.isfinite(lo_s[i]))
+            # Scale excess variables p/q in rs_eq units (coefficient +/-1.0 in
+            # the equality row) so a 1e-7 big-M primal tolerance cannot be
+            # amplified by rs_raw/rs_eq into huge phantom residual slack.
+            big_m_eq = big_m * (rs_raw / rs_eq)
             if p_idx[i] >= 0:
-                entries.append((int(p_idx[i]), -rs_raw / rs_eq))
+                entries.append((int(p_idx[i]), -1.0))
                 if y_hi_idx[i] >= 0:
                     yi = int(y_hi_idx[i])
                     hi_si = float(hi_s[i])
+                    hi_zu = float(hi_diff[i]) / z_unit
                     integrality[yi] = 1
                     ub[yi] = 1.0
                     hi_cap = min(hi_si, 1e3)
                     c_obj[yi] = hi_cap * hi_cap + 1e-4 * hi_cap
-                    entries.append((yi, -float(hi_diff[i]) / rs_eq))
-                    _add_row([(int(p_idx[i]), 1.0), (yi, -big_m)], -np.inf, 0.0)
-                    ub[z_pos_idx[i]] = hi_si
-                    sz = max(1.0, hi_si)
+                    hi_eq_coeff = float(hi_diff[i]) / rs_eq
+                    if abs(hi_eq_coeff) >= 1e-8:
+                        entries.append((yi, -hi_eq_coeff))
                     _add_row(
-                        [(int(z_pos_idx[i]), 1.0 / sz), (yi, hi_si / sz)],
+                        [(int(p_idx[i]), 1.0), (yi, -big_m_eq)],
                         -np.inf,
-                        hi_si / sz,
+                        0.0,
                     )
+                    p_caps.append((int(p_idx[i]), big_m_eq))
+                    ub[z_pos_idx[i]] = hi_zu
+                    sz = max(1.0, hi_zu)
+                    if hi_zu >= 1e-8:
+                        _add_row(
+                            [(int(z_pos_idx[i]), 1.0 / sz), (yi, hi_zu / sz)],
+                            -np.inf,
+                            hi_zu / sz,
+                        )
                 else:
                     ub[z_pos_idx[i]] = 0.0
+            elif hi_fin:
+                # Clipping forbidden (> stationarity_tol): cap interior residual.
+                ub[z_pos_idx[i]] = max(0.0, float(hi_diff[i]) / z_unit)
             if q_idx[i] >= 0:
-                entries.append((int(q_idx[i]), rs_raw / rs_eq))
+                entries.append((int(q_idx[i]), 1.0))
                 if y_lo_idx[i] >= 0:
                     yi = int(y_lo_idx[i])
                     lo_mag = float(-lo_s[i])
+                    lo_zu = float(-lo_diff[i]) / z_unit
                     integrality[yi] = 1
                     ub[yi] = 1.0
                     lo_cap = min(lo_mag, 1e3)
                     c_obj[yi] = lo_cap * lo_cap + 1e-4 * lo_cap
-                    entries.append((yi, -float(lo_diff[i]) / rs_eq))
-                    _add_row([(int(q_idx[i]), 1.0), (yi, -big_m)], -np.inf, 0.0)
-                    ub[z_neg_idx[i]] = lo_mag
-                    sz = max(1.0, lo_mag)
+                    lo_eq_coeff = float(lo_diff[i]) / rs_eq
+                    if abs(lo_eq_coeff) >= 1e-8:
+                        entries.append((yi, -lo_eq_coeff))
                     _add_row(
-                        [(int(z_neg_idx[i]), 1.0 / sz), (yi, lo_mag / sz)],
+                        [(int(q_idx[i]), 1.0), (yi, -big_m_eq)],
                         -np.inf,
-                        lo_mag / sz,
+                        0.0,
                     )
+                    p_caps.append((int(q_idx[i]), big_m_eq))
+                    ub[z_neg_idx[i]] = lo_zu
+                    sz = max(1.0, lo_zu)
+                    if lo_zu >= 1e-8:
+                        _add_row(
+                            [(int(z_neg_idx[i]), 1.0 / sz), (yi, lo_zu / sz)],
+                            -np.inf,
+                            lo_zu / sz,
+                        )
                 else:
                     ub[z_neg_idx[i]] = 0.0
+            elif lo_fin:
+                ub[z_neg_idx[i]] = max(0.0, float(-lo_diff[i]) / z_unit)
             if y_hi_idx[i] >= 0 and y_lo_idx[i] >= 0:
                 yhi = int(y_hi_idx[i])
                 ylo = int(y_lo_idx[i])
-                hi_si = float(hi_s[i])
-                lo_mag = float(-lo_s[i])
+                hi_zu = float(hi_diff[i]) / z_unit
+                lo_zu = float(-lo_diff[i]) / z_unit
                 _add_row([(yhi, 1.0), (ylo, 1.0)], -np.inf, 1.0)
-                sz_h = max(1.0, hi_si)
-                _add_row(
-                    [
-                        (int(z_pos_idx[i]), 1.0 / sz_h),
-                        (yhi, hi_si / sz_h),
-                        (ylo, hi_si / sz_h),
-                    ],
-                    -np.inf,
-                    hi_si / sz_h,
-                )
-                sz_l = max(1.0, lo_mag)
-                _add_row(
-                    [
-                        (int(z_neg_idx[i]), 1.0 / sz_l),
-                        (yhi, lo_mag / sz_l),
-                        (ylo, lo_mag / sz_l),
-                    ],
-                    -np.inf,
-                    lo_mag / sz_l,
-                )
+                if hi_zu >= 1e-8:
+                    sz_h = max(1.0, hi_zu)
+                    _add_row(
+                        [
+                            (int(z_pos_idx[i]), 1.0 / sz_h),
+                            (yhi, hi_zu / sz_h),
+                            (ylo, hi_zu / sz_h),
+                        ],
+                        -np.inf,
+                        hi_zu / sz_h,
+                    )
+                if lo_zu >= 1e-8:
+                    sz_l = max(1.0, lo_zu)
+                    _add_row(
+                        [
+                            (int(z_neg_idx[i]), 1.0 / sz_l),
+                            (yhi, lo_zu / sz_l),
+                            (ylo, lo_zu / sz_l),
+                        ],
+                        -np.inf,
+                        lo_zu / sz_l,
+                    )
             _add_row(entries, -float(grad[i]) / rs_eq, -float(grad[i]) / rs_eq)
 
         if complementarity_tol is not None and np.any(slack_s > 0.0):
-            c_sc = complementarity_tol if complementarity_tol > 1e-30 else 1.0
+            c_sc = complementarity_tol if complementarity_tol > 1e-300 else 1.0
             _add_row(
                 [
                     (j, float(slack_s[j]) / c_sc)
@@ -969,21 +1019,13 @@ def _milp_bound_projected_candidates(
             )
             for i in range(n):
                 if y_hi_idx[i] >= 0:
-                    if hi_diff[i] > stationarity_tol * (1.0 + 1e-12):
-                        ub[y_hi_idx[i]] = 0.0
-                        ub[p_idx[i]] = 0.0
-                    else:
-                        cap_entries.append(
-                            (int(y_hi_idx[i]), (float(hi_diff[i]) ** 2) / cap_scale)
-                        )
+                    cap_entries.append(
+                        (int(y_hi_idx[i]), (float(hi_diff[i]) ** 2) / cap_scale)
+                    )
                 if y_lo_idx[i] >= 0:
-                    if -lo_diff[i] > stationarity_tol * (1.0 + 1e-12):
-                        ub[y_lo_idx[i]] = 0.0
-                        ub[q_idx[i]] = 0.0
-                    else:
-                        cap_entries.append(
-                            (int(y_lo_idx[i]), (float(lo_diff[i]) ** 2) / cap_scale)
-                        )
+                    cap_entries.append(
+                        (int(y_lo_idx[i]), (float(lo_diff[i]) ** 2) / cap_scale)
+                    )
             if cap_entries:
                 _add_row(cap_entries, -np.inf, 1.0 + 1e-9)
 
@@ -1011,23 +1053,21 @@ def _milp_bound_projected_candidates(
             [bool(y_lo_idx[i] >= 0 and res.x[y_lo_idx[i]] > 0.5) for i in range(n)],
             dtype=bool,
         )
-        pq_indices = np.concatenate(
-            [p_idx[y_hi_idx >= 0], q_idx[y_lo_idx >= 0]]
-        )
-        hit_big_m = bool(
-            pq_indices.size > 0
-            and float(np.max(res.x[pq_indices])) >= 0.85 * big_m
+        hit_big_m = any(
+            float(res.x[p_i]) >= 0.85 * cap_i for p_i, cap_i in p_caps
         )
         return u_sol, clip_hi_mask, clip_lo_mask, hit_big_m
 
     candidates: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-    has_distinct_row_s = not np.array_equal(row_s_tight, row_s)
     for step_idx, big_m in enumerate((2.0, 50.0, 1e4, 1e7)):
         certified = False
         any_ok = False
         any_hit_m = False
+        # Keep big_m * (rs_raw / rs_eq) <= 1e8 so HiGHS stays well-conditioned.
+        row_s_step = np.maximum(row_s_tight, row_s * (big_m * 1e-8))
+        has_distinct_row_s = not np.array_equal(row_s_step, row_s)
         scales_to_try = (
-            (row_s_tight, row_s) if has_distinct_row_s else (row_s_tight,)
+            (row_s_step, row_s) if has_distinct_row_s else (row_s_step,)
         )
         for row_scale_vec in scales_to_try:
             u_cand, clip_hi_m, clip_lo_m, hit_m = _solve_once(
@@ -2424,7 +2464,7 @@ def minimize_boxed_sqp(
             stationarity_tol=(
                 eff_stationarity_tol
                 if apply_margins
-                else eff_stationarity_tol * initial_reference
+                else eff_stationarity_tol * max(1.0, initial_reference)
             ),
             complementarity_tol=(
                 shifted_comp_tol if apply_margins else eff_comp_tol
