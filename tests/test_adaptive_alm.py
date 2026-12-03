@@ -12,6 +12,7 @@ from simsopt_alm.adaptive import (
     fourier_sobolev_scales,
     minimize_adaptive_alm,
 )
+from simsopt_alm.sqp import minimize_alm_sqp_hybrid
 
 
 def quadratic_physics(x):
@@ -1203,6 +1204,36 @@ class AdaptiveHardeningTests(unittest.TestCase):
         )
         self.assertTrue(resumed.success, resumed.termination_reason)
         self.assertAlmostEqual(float(resumed.x[0]), 1.0, places=4)
+
+    def test_legacy_feasibility_and_dual_update_channels_are_honored(self):
+        # R25-F01: legacy feasibility_values / dual_update_values extras must
+        # gate convergence in both minimize_adaptive_alm and minimize_alm_sqp_hybrid.
+        def legacy_extras_physics(_x):
+            return ALMPhysics(
+                base_value=1.0,
+                base_grad=np.array([0.0]),
+                constraint_values=np.array([-0.1]),
+                constraint_grads=(np.array([0.0]),),
+                extras={"feasibility_values": [0.2], "dual_update_values": [0.2]},
+            )
+
+        res_a = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["c0"],
+            legacy_extras_physics,
+            AdaptiveALMSettings(max_physics_evals=3),
+        )
+        self.assertFalse(res_a.success)
+        self.assertNotEqual(res_a.termination_reason, "converged")
+
+        res_h = minimize_alm_sqp_hybrid(
+            np.array([0.0]),
+            ["c0"],
+            legacy_extras_physics,
+            alm_settings=AdaptiveALMSettings(max_physics_evals=3),
+        )
+        self.assertFalse(res_h.success)
+        self.assertNotEqual(res_h.termination_reason, "converged")
 
 
 if __name__ == "__main__":

@@ -465,7 +465,10 @@ def stage2_spec_from_simsopt(
     if len(dof_sizes) != 1:
         raise ValueError("every base curve must have the same number of dofs")
     dof_size = dof_sizes.pop()
-    order = _curve_order(base_curves[0], dof_size)
+    orders = {_curve_order(curve, dof_size) for curve in base_curves}
+    if len(orders) != 1:
+        raise ValueError("every base curve must have the same order")
+    order = orders.pop()
     if dof_size != 3 * (2 * order + 1):
         raise ValueError(
             f"curve dof count {dof_size} does not match order {order}"

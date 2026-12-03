@@ -18,6 +18,7 @@ from simsopt._core import Optimizable
 from simsopt.field import BiotSavart, Current, ScaledCurrent, coils_via_symmetries
 from simsopt.geo import (
     CurveLength,
+    CurveXYZFourier,
     MeanSquaredCurvature,
     SurfaceRZFourier,
     create_equally_spaced_curves,
@@ -710,6 +711,19 @@ class Stage2JAXControlValidationTests(unittest.TestCase):
                     before,
                     msg="invalid controls must not trigger JIT compilation",
                 )
+
+    def test_extract_stellarator_data_validates_every_curve_order(self):
+        # R25-F03: an order-1 curve followed by an order-2 curve with 6 fixed
+        # higher-harmonic coefficients exposes 9 free dofs on both, and must
+        # raise ValueError in either order instead of silently dropping fixed dofs.
+        c1 = CurveXYZFourier(16, 1)
+        c2 = CurveXYZFourier(16, 2)
+        for idx in range(9, 15):
+            c2.fix(idx)
+        surf = SurfaceRZFourier(nfp=2, stellsym=True)
+        for pair in ([c1, c2], [c2, c1]):
+            with self.assertRaises(ValueError):
+                stage2_spec_from_simsopt(pair, [1.0, 1.0], surf)
 
 
 if __name__ == "__main__":

@@ -2063,6 +2063,36 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
         self.assertLessEqual(w_r24_zero.stationarity_norm, 1e-6)
         self.assertEqual(w_r24_zero.complementarity_gap, 0.0)
 
+        # R25-F02: identical rows with unequal positive slacks must solve the
+        # normalized polish QP with the shared complementarity budget instead of
+        # scaling uniformly.
+        for bound_pair, sign in (
+            ([(0.0, None), (None, None)], 1.0),
+            ([(None, 0.0), (None, None)], -1.0),
+        ):
+            x0_r25 = np.array([sign * 5e-7, 0.0], dtype=float)
+            grad_r25 = np.array([sign * 1000.0, -1e-5], dtype=float)
+            row_r25 = np.array([sign * 1.0, 1e-7], dtype=float)
+            for c_vals in (
+                np.array([-1.04e-8, -2e-8]),
+                np.array([-2e-8, -1.04e-8]),
+            ):
+                res = minimize_boxed_sqp(
+                    x0_r25,
+                    ["c0", "c1"],
+                    lambda x, cv=c_vals, r=row_r25, g0=grad_r25, xr=x0_r25: ALMPhysics(
+                        base_value=float(1.0 + np.dot(g0, x - xr)),
+                        base_grad=g0.copy(),
+                        constraint_values=cv + np.array([float(np.dot(r, x - xr)), float(np.dot(r, x - xr))]),
+                        constraint_grads=(r.copy(), r.copy()),
+                    ),
+                    SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+                    base_bounds=bound_pair,
+                )
+                self.assertTrue(res.success, (sign, c_vals, res.message))
+                self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
+                self.assertLessEqual(res.kkt_witness.complementarity_gap, 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -771,10 +771,63 @@ def nonnegative_kkt_witness(
                     pos_c = constraint_slack > 0.0
                     s_next = float(np.dot(slack_scaled, v_next))
                     if s_next > complementarity_tol and s_next > 0.0:
-                        sc = np.nextafter(complementarity_tol / s_next, 0.0)
-                        v_next[pos_c] *= max(0.0, float(sc))
-                        if float(np.dot(slack_scaled, v_next)) > complementarity_tol:
-                            v_next[pos_c] *= 1.0 - 1e-14
+                        # Solve the unit-normalized polish QP with the shared
+                        # complementarity budget so multiplier weight can shift
+                        # toward the tighter-slack row instead of uniform scaling.
+                        a_norm = a_sub / col_scale[np.newaxis, :]
+                        b_normed = b_sub / b_norm
+                        w_init = v_next[free_pol] * (col_scale / b_norm)
+                        s_sub = slack_scaled[free_pol] * (b_norm / col_scale)
+                        s_w = float(np.dot(s_sub, w_init))
+                        if s_w > complementarity_tol and s_w > 0.0:
+                            w_init = w_init * (complementarity_tol / s_w)
+                        c_pol_scale = (
+                            complementarity_tol if complementarity_tol > 1e-30 else 1.0
+                        )
+                        try:
+                            qp_pol = minimize(
+                                lambda w: 0.5
+                                * float(np.sum((a_norm @ w - b_normed) ** 2)),
+                                w_init,
+                                jac=lambda w: a_norm.T @ (a_norm @ w - b_normed),
+                                bounds=[
+                                    (
+                                        0.0,
+                                        None
+                                        if not np.isfinite(ub_i)
+                                        else float(ub_i),
+                                    )
+                                    for ub_i in ub_sub
+                                ],
+                                constraints=(
+                                    {
+                                        "type": "ineq",
+                                        "fun": lambda w: (
+                                            complementarity_tol
+                                            - float(np.dot(s_sub, w))
+                                        )
+                                        / c_pol_scale,
+                                        "jac": lambda _w: -s_sub / c_pol_scale,
+                                    },
+                                ),
+                                method="SLSQP",
+                                options={"maxiter": 200, "ftol": 1e-15},
+                            )
+                            if qp_pol.x is not None:
+                                v_next = np.zeros(n_active, dtype=float)
+                                v_next[free_pol] = np.maximum(
+                                    0.0,
+                                    np.asarray(qp_pol.x, dtype=float)
+                                    * (b_norm / col_scale),
+                                )
+                        except (RuntimeError, ValueError):
+                            pass
+                        s_next = float(np.dot(slack_scaled, v_next))
+                        if s_next > complementarity_tol and s_next > 0.0:
+                            sc = np.nextafter(complementarity_tol / s_next, 0.0)
+                            v_next[pos_c] *= max(0.0, float(sc))
+                            if float(np.dot(slack_scaled, v_next)) > complementarity_tol:
+                                v_next[pos_c] *= 1.0 - 1e-14
                 if _proj_obj(v_next) < _proj_obj(v_pol):
                     v_pol = v_next
                     u_cand = v_pol * v_scale

@@ -666,6 +666,8 @@ def _validate_physics(
         "hard_violation_values",
         "hard_dual_update_values",
         "surrogate_signed_constraint_values",
+        "feasibility_values",
+        "dual_update_values",
     ):
         if key in extras:
             values = np.asarray(extras[key], dtype=float)
@@ -684,15 +686,25 @@ def _validate_physics(
 def _hard_channels(physics: ALMPhysics) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     extras = physics.extras
     hard_signed = np.asarray(
-        extras.get("hard_signed_constraint_values", physics.constraint_values),
+        extras.get(
+            "hard_signed_constraint_values",
+            extras.get("dual_update_values", physics.constraint_values),
+        ),
         dtype=float,
     )
     hard_violation = np.asarray(
-        extras.get("hard_violation_values", np.maximum(hard_signed, 0.0)),
+        extras.get(
+            "hard_violation_values",
+            extras.get("feasibility_values", np.maximum(hard_signed, 0.0)),
+        ),
         dtype=float,
     )
     dual_values = np.asarray(
-        extras.get("hard_dual_update_values", hard_signed), dtype=float
+        extras.get(
+            "hard_dual_update_values",
+            extras.get("dual_update_values", hard_signed),
+        ),
+        dtype=float,
     )
     return hard_signed, hard_violation, dual_values
 
