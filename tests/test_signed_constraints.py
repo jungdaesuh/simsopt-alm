@@ -1312,6 +1312,22 @@ class DistanceKernelTelemetryTests(unittest.TestCase):
         for grad in grads:
             self.assertTrue(np.all(np.isfinite(grad)))
 
+    def test_dense_pair_weights_preserve_gradient_multiplicities_at_tiny_temperature(self):
+        # R17-F02: adding T * log(w) to distances before subtracting m_min rounds
+        # away pair_weights at small supported temperatures like T=1e-20.
+        points = [
+            np.array([[0.0, 0.0, 0.0]]),
+            np.array([[1.0, 0.0, 0.0]]),
+            np.array([[0.0, 1.0, 0.0]]),
+        ]
+        hard_min, soft_min, grads = signed_constraints.soft_min_pair_distance(
+            points, [(0, 1), (0, 2)], 1e-20, pair_weights=[2.0, 1.0]
+        )
+        self.assertAlmostEqual(hard_min, 1.0, places=12)
+        self.assertAlmostEqual(soft_min, 1.0, places=12)
+        self.assertAlmostEqual(float(np.linalg.norm(grads[1])), 2.0 / 3.0, places=12)
+        self.assertAlmostEqual(float(np.linalg.norm(grads[2])), 1.0 / 3.0, places=12)
+
 
 class SignedConstraintsImportBoundaryTests(unittest.TestCase):
     def test_the_rows_import_nothing_from_the_solver(self):

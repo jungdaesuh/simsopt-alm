@@ -157,7 +157,8 @@ def soft_min_pair_distance(point_sets, set_pairs, temperature: float, *, pair_we
 
 def _dense_pair_distance(point_sets, set_pairs, temperature, pair_weights=None):
     gradients = [np.zeros_like(points) for points in point_sets]
-    shift = np.inf
+    shift_dist = np.inf
+    shift_log_w = 0.0
     hard_min = np.inf
     weight_sum = 0.0
     for pair_index, (left_index, right_index) in enumerate(set_pairs):
@@ -191,16 +192,26 @@ def _dense_pair_distance(point_sets, set_pairs, temperature, pair_weights=None):
                 log_weight = (
                     0.0 if pair_weights is None else float(np.log(pair_weight))
                 )
-                block_eff = block_min - temperature * log_weight
-                if block_eff < shift:
-                    # Re-reference the sums to the new minimum (0 on the first block).
-                    rescale = float(np.exp((block_eff - shift) / temperature))
-                    weight_sum *= rescale
-                    for gradient in gradients:
-                        gradient *= rescale
-                    shift = block_eff
-                weights = np.subtract(shift + temperature * log_weight, distances)
+                if not np.isfinite(shift_dist):
+                    shift_dist = block_min
+                    shift_log_w = log_weight
+                else:
+                    delta_exponent = (block_min - shift_dist) / temperature - (
+                        log_weight - shift_log_w
+                    )
+                    if delta_exponent < 0.0:
+                        # Re-reference the sums to the new minimum without adding
+                        # temperature * log_weight to distances before subtraction.
+                        rescale = float(np.exp(delta_exponent))
+                        weight_sum *= rescale
+                        for gradient in gradients:
+                            gradient *= rescale
+                        shift_dist = block_min
+                        shift_log_w = log_weight
+                weights = np.subtract(shift_dist, distances)
                 weights /= temperature
+                if pair_weights is not None:
+                    weights += log_weight - shift_log_w
                 np.exp(weights, out=weights)
                 weight_sum += float(np.sum(weights))
                 # d(s_ij)/d(left_i) = (left_i - right_j) / r_ij, a vector no
@@ -215,7 +226,7 @@ def _dense_pair_distance(point_sets, set_pairs, temperature, pair_weights=None):
                     )
     for gradient in gradients:
         gradient /= weight_sum
-    soft_min = shift - temperature * float(np.log(weight_sum))
+    soft_min = shift_dist - temperature * (shift_log_w + float(np.log(weight_sum)))
     return hard_min, soft_min, gradients
 
 
