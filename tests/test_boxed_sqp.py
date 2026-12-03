@@ -1748,6 +1748,31 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
                 self.assertTrue(res.success, (sign, reverse, res.message))
                 self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
 
+        # R15-F01: unsuccessful certificate search must not crash when BFS
+        # reaches singleton subsets (n_slacks <= 1) or exhausts lp_budget.
+        for bound_pair, sign in (([(0.0, None)] * 3, 1.0), ([(None, 0.0)] * 3, -1.0)):
+            for reverse in (False, True):
+                r_mat = sign * rows_r14
+                if reverse:
+                    r_mat = r_mat[::-1]
+                x0_arr = np.full(3, sign * 3e-6, dtype=float)
+                grad_arr = np.full(3, sign * 10.0)
+                r_tuple = tuple(r_mat[i].copy() for i in range(2))
+                for max_evals, expect_ok in ((1, False), (5, True)):
+                    res = minimize_boxed_sqp(
+                        x0_arr,
+                        ["c0", "c1"],
+                        lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
+                            base_value=float(1.0 + np.dot(g0, x - xr)),
+                            base_grad=g0.copy(),
+                            constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
+                            constraint_grads=rt,
+                        ),
+                        SQPSettings(max_outer_steps=5, max_physics_evals=max_evals, global_step_box=None),
+                        base_bounds=bound_pair,
+                    )
+                    self.assertEqual(res.success, expect_ok, (sign, reverse, max_evals, res.message))
+
 
 if __name__ == "__main__":
     unittest.main()

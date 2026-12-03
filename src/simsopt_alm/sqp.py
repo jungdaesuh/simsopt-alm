@@ -890,7 +890,7 @@ def nonnegative_kkt_witness(
                             if key in drop_cache:
                                 return drop_cache[key]
                             if lp_budget <= 0:
-                                return []
+                                return ([], [])
                             s_rows = []
                             s_rhs = []
                             s_slack_idx = []
@@ -919,8 +919,8 @@ def nonnegative_kkt_witness(
                                         s_slack_idx.append(m)
                             n_slacks = len(s_map)
                             if n_slacks <= 1:
-                                drop_cache[key] = []
-                                return []
+                                drop_cache[key] = ([], [])
+                                return ([], [])
                             s_mat = np.zeros((len(s_rows), n_slacks), dtype=float)
                             s_mat[np.arange(len(s_rows)), s_slack_idx] = -1.0
                             a_sl = np.hstack([np.vstack(s_rows), s_mat])
