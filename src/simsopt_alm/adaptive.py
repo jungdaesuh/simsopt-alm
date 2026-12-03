@@ -357,6 +357,68 @@ class AdaptiveALMOuterRecord:
     inner_status: str
     inner_message: str
 
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "outer_iteration",
+            _positive_integer(
+                "AdaptiveALMOuterRecord.outer_iteration", self.outer_iteration
+            ),
+        )
+        object.__setattr__(
+            self,
+            "reference",
+            _positive("AdaptiveALMOuterRecord.reference", self.reference),
+        )
+        object.__setattr__(
+            self,
+            "penalty_physical",
+            _positive(
+                "AdaptiveALMOuterRecord.penalty_physical", self.penalty_physical
+            ),
+        )
+        for name in (
+            "penalty_scaled",
+            "relative_penalty",
+            "smooth_max_violation",
+            "hard_max_violation",
+            "shifted_violation",
+            "stationarity_physical",
+            "complementarity_gap",
+        ):
+            val = _finite(f"AdaptiveALMOuterRecord.{name}", getattr(self, name))
+            if val < 0.0:
+                raise ValueError(
+                    f"AdaptiveALMOuterRecord.{name} must be nonnegative"
+                )
+            object.__setattr__(self, name, val)
+        object.__setattr__(
+            self,
+            "objective",
+            _finite("AdaptiveALMOuterRecord.objective", self.objective),
+        )
+        for name in ("inner_nit", "inner_nfev", "physics_evals_total"):
+            val_i = _integer(f"AdaptiveALMOuterRecord.{name}", getattr(self, name))
+            if val_i < 0:
+                raise ValueError(
+                    f"AdaptiveALMOuterRecord.{name} must be nonnegative"
+                )
+            object.__setattr__(self, name, val_i)
+        object.__setattr__(
+            self,
+            "effective_maxcor",
+            _positive_integer(
+                "AdaptiveALMOuterRecord.effective_maxcor", self.effective_maxcor
+            ),
+        )
+        if not isinstance(self.dual_updated, (bool, np.bool_)):
+            raise ValueError("AdaptiveALMOuterRecord.dual_updated must be bool")
+        object.__setattr__(self, "dual_updated", bool(self.dual_updated))
+        for name in ("inner_status", "inner_message"):
+            val_s = getattr(self, name)
+            if not isinstance(val_s, str):
+                raise ValueError(f"AdaptiveALMOuterRecord.{name} must be str")
+
 
 @set_module("simsopt_alm.adaptive")
 @dataclass(frozen=True)
@@ -621,45 +683,117 @@ class AdaptiveALMResult:
     last_objective: float
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "x", _readonly(self.x))
-        object.__setattr__(self, "last_x", _readonly(self.last_x))
-        object.__setattr__(
-            self, "constraint_names", tuple(str(name) for name in self.constraint_names)
+        x_arr = _real_array("AdaptiveALMResult.x", self.x, expected_ndim=1)
+        if x_arr.size == 0:
+            raise ValueError("AdaptiveALMResult.x must be nonempty")
+        last_x_arr = _real_array(
+            "AdaptiveALMResult.last_x", self.last_x, expected_ndim=1
         )
+        if last_x_arr.shape != x_arr.shape:
+            raise ValueError(
+                f"AdaptiveALMResult.last_x shape {last_x_arr.shape} != {x_arr.shape}"
+            )
+        names = _validate_constraint_names(self.constraint_names)
+        count = len(names)
+        c_vals = _real_array(
+            "AdaptiveALMResult.constraint_values",
+            self.constraint_values,
+            expected_ndim=1,
+        )
+        h_vals = _real_array(
+            "AdaptiveALMResult.hard_constraint_values",
+            self.hard_constraint_values,
+            expected_ndim=1,
+        )
+        mults = _real_array(
+            "AdaptiveALMResult.multipliers", self.multipliers, expected_ndim=1
+        )
+        if c_vals.shape != (count,):
+            raise ValueError(
+                f"AdaptiveALMResult.constraint_values shape {c_vals.shape} != ({count},)"
+            )
+        if h_vals.shape != (count,):
+            raise ValueError(
+                f"AdaptiveALMResult.hard_constraint_values shape {h_vals.shape} != ({count},)"
+            )
+        if mults.shape != (count,):
+            raise ValueError(
+                f"AdaptiveALMResult.multipliers shape {mults.shape} != ({count},)"
+            )
+        if np.any(mults < 0.0):
+            raise ValueError("AdaptiveALMResult.multipliers must be nonnegative")
+        if isinstance(self.history, (str, bytes, Mapping, set, frozenset)):
+            raise ValueError(
+                "AdaptiveALMResult.history must be an ordered sequence of AdaptiveALMOuterRecord"
+            )
+        try:
+            history_tuple = tuple(self.history)
+        except TypeError as exc:
+            raise ValueError(
+                "AdaptiveALMResult.history must be an ordered sequence of AdaptiveALMOuterRecord"
+            ) from exc
+        for index, rec in enumerate(history_tuple):
+            if not isinstance(rec, AdaptiveALMOuterRecord):
+                raise ValueError(
+                    f"AdaptiveALMResult.history[{index}] must be an AdaptiveALMOuterRecord"
+                )
+        if not isinstance(self.checkpoint, AdaptiveALMCheckpoint):
+            raise ValueError(
+                "AdaptiveALMResult.checkpoint must be an AdaptiveALMCheckpoint"
+            )
+        for name in ("termination_reason", "message"):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f"AdaptiveALMResult.{name} must be str")
+        if self.restored_best_feasible_reason is not None and not isinstance(
+            self.restored_best_feasible_reason, str
+        ):
+            raise ValueError(
+                "AdaptiveALMResult.restored_best_feasible_reason must be str or None"
+            )
+        for name in ("success", "restored_best_feasible"):
+            val_b = getattr(self, name)
+            if not isinstance(val_b, (bool, np.bool_)):
+                raise ValueError(f"AdaptiveALMResult.{name} must be bool")
+            object.__setattr__(self, name, bool(val_b))
+        object.__setattr__(self, "x", _readonly(x_arr))
+        object.__setattr__(self, "last_x", _readonly(last_x_arr))
+        object.__setattr__(self, "constraint_names", names)
+        object.__setattr__(self, "constraint_values", _readonly(c_vals))
+        object.__setattr__(self, "hard_constraint_values", _readonly(h_vals))
+        object.__setattr__(self, "multipliers", _readonly(mults))
+        object.__setattr__(self, "history", history_tuple)
         object.__setattr__(
-            self, "constraint_values", _readonly(self.constraint_values)
+            self, "objective", _finite("AdaptiveALMResult.objective", self.objective)
         )
         object.__setattr__(
             self,
-            "hard_constraint_values",
-            _readonly(self.hard_constraint_values),
-        )
-        object.__setattr__(self, "multipliers", _readonly(self.multipliers))
-        object.__setattr__(self, "history", tuple(self.history))
-        object.__setattr__(self, "objective", float(self.objective))
-        object.__setattr__(self, "penalty", float(self.penalty))
-        object.__setattr__(self, "relative_penalty", float(self.relative_penalty))
-        object.__setattr__(
-            self, "stationarity_norm", float(self.stationarity_norm)
+            "last_objective",
+            _finite("AdaptiveALMResult.last_objective", self.last_objective),
         )
         object.__setattr__(
-            self, "complementarity_gap", float(self.complementarity_gap)
+            self, "penalty", _positive("AdaptiveALMResult.penalty", self.penalty)
         )
-        object.__setattr__(self, "max_violation", float(self.max_violation))
-        object.__setattr__(
-            self, "hard_max_violation", float(self.hard_max_violation)
-        )
+        for name in (
+            "relative_penalty",
+            "stationarity_norm",
+            "complementarity_gap",
+            "max_violation",
+            "hard_max_violation",
+        ):
+            val_f = _finite(f"AdaptiveALMResult.{name}", getattr(self, name))
+            if val_f < 0.0:
+                raise ValueError(f"AdaptiveALMResult.{name} must be nonnegative")
+            object.__setattr__(self, name, val_f)
         for name in (
             "nit",
             "outer_iterations",
             "n_physics_evals",
             "accepted_steps",
         ):
-            object.__setattr__(self, name, int(getattr(self, name)))
-        object.__setattr__(self, "success", bool(self.success))
-        object.__setattr__(
-            self, "restored_best_feasible", bool(self.restored_best_feasible)
-        )
+            val_i = _integer(f"AdaptiveALMResult.{name}", getattr(self, name))
+            if val_i < 0:
+                raise ValueError(f"AdaptiveALMResult.{name} must be nonnegative")
+            object.__setattr__(self, name, val_i)
 
 
 class _BudgetExhausted(Exception):
@@ -1127,13 +1261,27 @@ def _exact_linear_residual(
     return out
 
 
+def _complementarity_dot(shift_vec: np.ndarray, slack_vec: np.ndarray) -> float:
+    """Exact complementarity ``sum(shift_i * slack_i)`` skipping zero-slack rows.
+
+    Structurally inactive rows (``slack_i <= 0``) contribute identically zero
+    even when ``shift_i`` overflows float64, avoiding ``inf * 0 -> NaN``.
+    """
+    s_arr = np.asarray(shift_vec, dtype=float).reshape(-1)
+    k_arr = np.asarray(slack_vec, dtype=float).reshape(-1)
+    pos = k_arr > 0.0
+    if not np.any(pos):
+        return 0.0
+    return _exact_dot(s_arr[pos], k_arr[pos], 0.0)
+
+
 def _safe_l2_norm(vec: np.ndarray) -> float:
     """Overflow- and underflow-safe Euclidean norm of a 1D real vector."""
     arr = np.asarray(vec, dtype=float).reshape(-1)
     if arr.size == 0:
         return 0.0
     if not np.all(np.isfinite(arr)):
-        return float(np.linalg.norm(arr))
+        return float(np.nan) if np.any(np.isnan(arr)) else float(np.inf)
     peak = float(np.max(np.abs(arr)))
     if peak == 0.0:
         return 0.0
@@ -1160,7 +1308,10 @@ def _safe_col_norms(mat: np.ndarray) -> np.ndarray:
             )
     nonfinite = ~np.isfinite(peaks)
     if np.any(nonfinite):
-        out[nonfinite] = np.linalg.norm(arr[:, nonfinite], axis=0)
+        sub_nf = arr[:, nonfinite]
+        out[nonfinite] = np.where(
+            np.any(np.isnan(sub_nf), axis=0), np.nan, np.inf
+        )
     return out
 
 
@@ -1296,20 +1447,20 @@ def _measure(
         )
         grad = _exact_linear_residual(grad, grads.T, shift[active])
     projected = _bound_projected_gradient(grad, x_phys, base_bounds)
-    complementarity = _exact_dot(
-        shift[active], np.maximum(0.0, -solver_smooth[active]), 0.0
+    complementarity = _complementarity_dot(
+        shift[active], np.maximum(0.0, -solver_smooth[active])
     )
-    solver_hard_complementarity = _exact_dot(
-        shift[active], np.maximum(0.0, -solver_hard[active]), 0.0
+    solver_hard_complementarity = _complementarity_dot(
+        shift[active], np.maximum(0.0, -solver_hard[active])
     )
-    hard_complementarity = _exact_dot(
-        shift[active], np.maximum(0.0, -hard_signed[active]), 0.0
+    hard_complementarity = _complementarity_dot(
+        shift[active], np.maximum(0.0, -hard_signed[active])
     )
-    solver_surrogate_complementarity = _exact_dot(
-        shift[active], np.maximum(0.0, -solver_surrogate[active]), 0.0
+    solver_surrogate_complementarity = _complementarity_dot(
+        shift[active], np.maximum(0.0, -solver_surrogate[active])
     )
-    surrogate_complementarity = _exact_dot(
-        shift[active], np.maximum(0.0, -surrogate_signed[active]), 0.0
+    surrogate_complementarity = _complementarity_dot(
+        shift[active], np.maximum(0.0, -surrogate_signed[active])
     )
     return {
         "objective": float(physics.base_value),
@@ -1962,6 +2113,14 @@ def minimize_adaptive_alm(
         else:
             penalty_physical = float(scaled)
 
+    def _measure_is_finite(m_dict: Dict[str, object]) -> bool:
+        return bool(
+            np.isfinite(m_dict["stationarity_physical"])
+            and np.isfinite(m_dict["complementarity_gap"])
+            and np.isfinite(m_dict["smooth_max_violation"])
+            and np.isfinite(m_dict["hard_max_violation"])
+        )
+
     # Re-certify any resumed checkpoint incumbent up front (before the outer
     # loop can consume the remaining budget) unless the starting iterate is
     # already KKT-converged.
@@ -1978,6 +2137,10 @@ def minimize_adaptive_alm(
         margins,
         topological_indices,
     )
+    if not _measure_is_finite(first_measure):
+        raise ValueError(
+            "augmented Lagrangian diagnostics overflowed float64 at the initial iterate"
+        )
     first_measure["x_phys"] = x_phys
     first_measure["topological_fn_ok"] = first_topo_fn_ok
     first_already_converged = _is_kkt_converged(first_measure, first_ref)
@@ -2111,7 +2274,7 @@ def minimize_adaptive_alm(
         def _augmented_from_physics(physics: ALMPhysics) -> Tuple[float, np.ndarray]:
             values = np.asarray(physics.constraint_values, dtype=float)
             reference_value = float(reference)
-            with np.errstate(over="ignore", invalid="ignore"):
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
                 penalty_scaled = float(penalty_physical) / reference_value
                 active_values = values[non_topological_indices] + active_margins
                 active_multipliers_scaled = (
@@ -2131,9 +2294,10 @@ def minimize_adaptive_alm(
                 total = float(physics.base_value) / reference_value
                 if active_values.size > 0:
                     total += float(np.sum(terms))
-                gradient_x = np.asarray(physics.base_grad, dtype=float).copy()
+                gradient_scaled = (
+                    np.asarray(physics.base_grad, dtype=float) / reference_value
+                )
                 if active_values.size > 0:
-                    shift_physical = shift_scaled * reference_value
                     grads = np.stack(
                         [
                             np.asarray(
@@ -2143,10 +2307,10 @@ def minimize_adaptive_alm(
                         ],
                         axis=0,
                     )
-                    gradient_x += np.tensordot(
-                        shift_physical, grads, axes=(0, 0)
+                    gradient_scaled = gradient_scaled + np.tensordot(
+                        shift_scaled, grads, axes=(0, 0)
                     )
-                gradient_z = gradient_x * scale / reference_value
+                gradient_z = gradient_scaled * scale
             return float(total), gradient_z
 
         # Seed the good-trial anchor directly from the already-evaluated outer
@@ -2383,6 +2547,14 @@ def minimize_adaptive_alm(
             margins,
             topological_indices,
         )
+        if not _measure_is_finite(measure):
+            nonfinite_iterate = True
+            termination_reason = "nonfinite_inner_iterate"
+            message = (
+                "augmented Lagrangian diagnostics overflowed float64 at the "
+                "inner iterate; the previous certified state is retained"
+            )
+            break
         measure["x_phys"] = x_trial
         measure["topological_fn_ok"] = trial_topo_fn_ok
         converged = _is_kkt_converged(measure, reference)
@@ -2392,7 +2564,7 @@ def minimize_adaptive_alm(
         solver_dual = np.array(dual_values, dtype=float, copy=True)
         if non_topological_indices.size > 0:
             solver_dual[non_topological_indices] += active_margins
-            with np.errstate(over="ignore", invalid="ignore"):
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
                 shifted_violation = float(
                     _max_value(
                         np.abs(
@@ -2406,6 +2578,14 @@ def minimize_adaptive_alm(
                 )
         else:
             shifted_violation = 0.0
+        if not np.isfinite(shifted_violation):
+            nonfinite_iterate = True
+            termination_reason = "nonfinite_inner_iterate"
+            message = (
+                "shifted violation overflowed float64 at the inner iterate; "
+                "the previous certified state is retained"
+            )
+            break
         if not converged and non_topological_indices.size > 0:
             if settings.use_dual_update_gate:
                 if use_scale_relative_tol:
@@ -2478,16 +2658,23 @@ def minimize_adaptive_alm(
                 dual_updated = bool(np.any(updated != multipliers))
                 multipliers = updated
 
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            rec_pen_scaled = float(penalty_physical / reference)
+            rec_rel_pen = float(
+                relative_penalty
+                if settings.adaptive_penalty
+                else penalty_physical / fixed_reference
+            )
+        if not np.isfinite(rec_pen_scaled):
+            rec_pen_scaled = _MAX_FINITE_SCALE
+        if not np.isfinite(rec_rel_pen):
+            rec_rel_pen = _MAX_FINITE_SCALE
         record = AdaptiveALMOuterRecord(
             outer_iteration=outer_iteration,
             reference=float(reference),
             penalty_physical=float(penalty_physical),
-            penalty_scaled=float(penalty_physical / reference),
-            relative_penalty=float(
-                relative_penalty
-                if settings.adaptive_penalty
-                else penalty_physical / fixed_reference
-            ),
+            penalty_scaled=rec_pen_scaled,
+            relative_penalty=rec_rel_pen,
             inner_nit=int(inner_nit),
             inner_nfev=int(inner_nfev),
             physics_evals_total=int(cache.count),
@@ -2542,6 +2729,7 @@ def minimize_adaptive_alm(
             )
             break
 
+        prev_penalty_state = (penalty_physical, relative_penalty)
         if shifted_violation <= settings.relax_feasibility_tol:
             if settings.adaptive_penalty:
                 relative_penalty = max(
@@ -2597,6 +2785,23 @@ def minimize_adaptive_alm(
                     "convergence"
                 )
                 break
+        next_state_measure = _measure(
+            trial_physics,
+            x_trial,
+            multipliers,
+            penalty_physical,
+            physical_bounds,
+            margins,
+            topological_indices,
+        )
+        if not _measure_is_finite(next_state_measure):
+            penalty_physical, relative_penalty = prev_penalty_state
+            termination_reason = "penalty_cap_reached"
+            message = (
+                "penalty or dual update would overflow float64 augmented "
+                "Lagrangian diagnostics; retaining the last finite state"
+            )
+            break
 
     # A resumed run can start at or beyond max_outer_iterations: evaluate the
     # terminal state once and check KKT there using the same scale-adjusted
@@ -2666,6 +2871,20 @@ def minimize_adaptive_alm(
         margins,
         topological_indices,
     )
+    if restored and not _measure_is_finite(final_measure):
+        restored = False
+        restore_reason = None
+        result_x = last_x
+        result_physics = last_physics
+        final_measure = _measure(
+            result_physics,
+            result_x,
+            multipliers,
+            penalty_physical,
+            physical_bounds,
+            margins,
+            topological_indices,
+        )
     final_hard_signed, _, _ = _hard_channels(result_physics)
     success = (
         termination_reason == "converged"

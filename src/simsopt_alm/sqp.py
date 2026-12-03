@@ -39,6 +39,7 @@ from ._src.public_api import set_module
 from .adaptive import (
     AdaptiveALMResult,
     AdaptiveALMSettings,
+    _complementarity_dot,
     _exact_dot,
     _exact_fsum,
     _exact_linear_residual,
@@ -322,6 +323,53 @@ class SQPOuterRecord:
     step_norm_scaled: float
     reason: str
 
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "outer_step",
+            _finite_int("SQPOuterRecord.outer_step", self.outer_step, 0),
+        )
+        object.__setattr__(
+            self,
+            "trust_radius",
+            _positive_float("SQPOuterRecord.trust_radius", self.trust_radius),
+        )
+        object.__setattr__(
+            self,
+            "objective",
+            _finite_float("SQPOuterRecord.objective", self.objective),
+        )
+        for name in (
+            "smooth_max_violation",
+            "hard_max_violation",
+            "step_norm_scaled",
+        ):
+            object.__setattr__(
+                self,
+                name,
+                _nonnegative_float(
+                    f"SQPOuterRecord.{name}", getattr(self, name)
+                ),
+            )
+        for name in ("topological_ok", "accepted"):
+            val_b = getattr(self, name)
+            if not isinstance(val_b, (bool, np.bool_)):
+                raise ValueError(f"SQPOuterRecord.{name} must be bool")
+            object.__setattr__(self, name, bool(val_b))
+        object.__setattr__(
+            self,
+            "slsqp_status",
+            _finite_int("SQPOuterRecord.slsqp_status", self.slsqp_status),
+        )
+        for name in ("slsqp_nit", "physics_evals_total"):
+            object.__setattr__(
+                self,
+                name,
+                _finite_int(f"SQPOuterRecord.{name}", getattr(self, name), 0),
+            )
+        if not isinstance(self.reason, str):
+            raise ValueError("SQPOuterRecord.reason must be str")
+
 
 @set_module("simsopt_alm.sqp")
 @dataclass(frozen=True)
@@ -352,12 +400,108 @@ class SQPResult:
     last_objective: float
 
     def __post_init__(self) -> None:
-        for name in ("x", "constraint_values", "hard_constraint_values", "last_x"):
-            array = np.array(getattr(self, name), dtype=float, copy=True)
-            array.setflags(write=False)
-            object.__setattr__(self, name, array)
-        object.__setattr__(self, "history", tuple(self.history))
-        object.__setattr__(self, "constraint_names", tuple(self.constraint_names))
+        x_arr = _real_array("SQPResult.x", self.x, expected_ndim=1)
+        if x_arr.size == 0:
+            raise ValueError("SQPResult.x must be nonempty")
+        last_x_arr = _real_array("SQPResult.last_x", self.last_x, expected_ndim=1)
+        if last_x_arr.shape != x_arr.shape:
+            raise ValueError(
+                f"SQPResult.last_x shape {last_x_arr.shape} != {x_arr.shape}"
+            )
+        names = _validate_constraint_names(self.constraint_names)
+        count = len(names)
+        c_vals = _real_array(
+            "SQPResult.constraint_values",
+            self.constraint_values,
+            expected_ndim=1,
+        )
+        h_vals = _real_array(
+            "SQPResult.hard_constraint_values",
+            self.hard_constraint_values,
+            expected_ndim=1,
+        )
+        if c_vals.shape != (count,):
+            raise ValueError(
+                f"SQPResult.constraint_values shape {c_vals.shape} != ({count},)"
+            )
+        if h_vals.shape != (count,):
+            raise ValueError(
+                f"SQPResult.hard_constraint_values shape {h_vals.shape} != ({count},)"
+            )
+        if isinstance(self.history, (str, bytes, Mapping, set, frozenset)):
+            raise ValueError(
+                "SQPResult.history must be an ordered sequence of SQPOuterRecord"
+            )
+        try:
+            history_tuple = tuple(self.history)
+        except TypeError as exc:
+            raise ValueError(
+                "SQPResult.history must be an ordered sequence of SQPOuterRecord"
+            ) from exc
+        for index, rec in enumerate(history_tuple):
+            if not isinstance(rec, SQPOuterRecord):
+                raise ValueError(
+                    f"SQPResult.history[{index}] must be an SQPOuterRecord"
+                )
+        if not isinstance(self.kkt_witness, KKTWitness):
+            raise ValueError("SQPResult.kkt_witness must be a KKTWitness")
+        for name in ("termination_reason", "message"):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f"SQPResult.{name} must be str")
+        if self.restored_best_feasible_reason is not None and not isinstance(
+            self.restored_best_feasible_reason, str
+        ):
+            raise ValueError(
+                "SQPResult.restored_best_feasible_reason must be str or None"
+            )
+        for name in ("success", "topological_ok", "restored_best_feasible"):
+            val_b = getattr(self, name)
+            if not isinstance(val_b, (bool, np.bool_)):
+                raise ValueError(f"SQPResult.{name} must be bool")
+            object.__setattr__(self, name, bool(val_b))
+        for name, arr in (
+            ("x", x_arr),
+            ("constraint_values", c_vals),
+            ("hard_constraint_values", h_vals),
+            ("last_x", last_x_arr),
+        ):
+            owned = np.array(arr, dtype=float, copy=True)
+            owned.setflags(write=False)
+            object.__setattr__(self, name, owned)
+        object.__setattr__(self, "constraint_names", names)
+        object.__setattr__(self, "history", history_tuple)
+        object.__setattr__(
+            self, "objective", _finite_float("SQPResult.objective", self.objective)
+        )
+        object.__setattr__(
+            self,
+            "last_objective",
+            _finite_float("SQPResult.last_objective", self.last_objective),
+        )
+        object.__setattr__(
+            self,
+            "max_violation",
+            _nonnegative_float("SQPResult.max_violation", self.max_violation),
+        )
+        object.__setattr__(
+            self,
+            "hard_max_violation",
+            _nonnegative_float(
+                "SQPResult.hard_max_violation", self.hard_max_violation
+            ),
+        )
+        for name in (
+            "nit",
+            "outer_steps",
+            "n_physics_evals",
+            "accepted_steps",
+            "rejected_steps",
+        ):
+            object.__setattr__(
+                self,
+                name,
+                _finite_int(f"SQPResult.{name}", getattr(self, name), 0),
+            )
 
 
 def _validate_witness_inputs(base_grad, constraint_values, constraint_grads):
@@ -2379,9 +2523,15 @@ def _fit_nonnegative_kkt_witness(
                         s_qp = s_ext * v_scale
                         v_start = np.where(v_scale > 0.0, u_cap / v_scale, 0.0)
                     if np.all(np.isfinite(s_qp)) and np.all(np.isfinite(v_start)):
-                        s_dot = float(np.dot(s_qp, v_start))
+                        with np.errstate(
+                            over="ignore", under="ignore", invalid="ignore"
+                        ):
+                            s_dot = float(np.dot(s_qp, v_start))
                         if s_dot > complementarity_tol and s_dot > 0.0:
-                            v_start[pos_slack] *= complementarity_tol / s_dot
+                            with np.errstate(
+                                over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                            ):
+                                v_start[pos_slack] *= complementarity_tol / s_dot
                         c_scale = max(
                             float(complementarity_tol),
                             _finite_vec_mag(s_qp),
@@ -2553,9 +2703,15 @@ def _fit_nonnegative_kkt_witness(
                 if not np.all(np.isfinite(slack_scaled)):
                     can_proj = False
                 else:
-                    s_dot = float(np.dot(slack_scaled, v_start))
+                    with np.errstate(
+                        over="ignore", under="ignore", invalid="ignore"
+                    ):
+                        s_dot = float(np.dot(slack_scaled, v_start))
                     if s_dot > complementarity_tol and s_dot > 0.0:
-                        v_start[pos_c_slack] *= complementarity_tol / s_dot
+                        with np.errstate(
+                            over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                        ):
+                            v_start[pos_c_slack] *= complementarity_tol / s_dot
                     c_scale = max(
                         float(complementarity_tol),
                         _finite_vec_mag(slack_scaled),
@@ -2584,15 +2740,17 @@ def _fit_nonnegative_kkt_witness(
                     )
 
         def _proj_obj(v_vec):
-            r_vec = g_scaled + a_scaled @ v_vec
-            clipped = np.clip(r_vec, lo_scaled, hi_scaled)
-            return 0.5 * float(np.dot(clipped, clipped))
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                r_vec = g_scaled + a_scaled @ v_vec
+                clipped = np.clip(r_vec, lo_scaled, hi_scaled)
+                return 0.5 * float(np.dot(clipped, clipped))
 
         def _proj_grad(v_vec):
-            r_vec = g_scaled + a_scaled @ v_vec
-            clipped = np.clip(r_vec, lo_scaled, hi_scaled)
-            interior = (r_vec > lo_scaled) & (r_vec < hi_scaled)
-            return a_scaled.T @ np.where(interior, clipped, 0.0)
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                r_vec = g_scaled + a_scaled @ v_vec
+                clipped = np.clip(r_vec, lo_scaled, hi_scaled)
+                interior = (r_vec > lo_scaled) & (r_vec < hi_scaled)
+                return a_scaled.T @ np.where(interior, clipped, 0.0)
 
         def _run_proj_from(seed_v: np.ndarray) -> Tuple[np.ndarray, float, float]:
             seed = np.maximum(0.0, np.asarray(seed_v, dtype=float).copy())
@@ -2601,9 +2759,13 @@ def _fit_nonnegative_kkt_witness(
             if complementarity_tol is not None:
                 pos_c = constraint_slack > 0.0
                 seed = np.minimum(seed, ub_v)
-                s_d = float(np.dot(slack_scaled, seed))
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    s_d = float(np.dot(slack_scaled, seed))
                 if s_d > complementarity_tol and s_d > 0.0:
-                    seed[pos_c] *= complementarity_tol / s_d
+                    with np.errstate(
+                        over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                    ):
+                        seed[pos_c] *= complementarity_tol / s_d
             seed_obj = _proj_obj(seed)
             eff_ftol = max(1e-30, min(1e-15, 1e-12 * seed_obj))
             try:
@@ -2685,7 +2847,8 @@ def _fit_nonnegative_kkt_witness(
                     break
                 if complementarity_tol is not None:
                     pos_c = constraint_slack > 0.0
-                    s_next = float(np.dot(slack_scaled, v_next))
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        s_next = float(np.dot(slack_scaled, v_next))
                     if s_next > complementarity_tol and s_next > 0.0:
                         # Solve the unit-normalized polish QP with the shared
                         # complementarity budget so multiplier weight can shift
@@ -2698,9 +2861,15 @@ def _fit_nonnegative_kkt_witness(
                             w_init = v_next[free_pol] * (col_scale / b_norm)
                             s_sub = slack_scaled[free_pol] * (b_norm / col_scale)
                         if np.all(np.isfinite(w_init)) and np.all(np.isfinite(s_sub)):
-                            s_w = float(np.dot(s_sub, w_init))
+                            with np.errstate(
+                                over="ignore", under="ignore", invalid="ignore"
+                            ):
+                                s_w = float(np.dot(s_sub, w_init))
                             if s_w > complementarity_tol and s_w > 0.0:
-                                w_init = w_init * (complementarity_tol / s_w)
+                                with np.errstate(
+                                    over="ignore", under="ignore", divide="ignore", invalid="ignore"
+                                ):
+                                    w_init = w_init * (complementarity_tol / s_w)
                             c_pol_scale = max(
                                 float(complementarity_tol),
                                 _finite_vec_mag(s_sub),
@@ -2749,7 +2918,8 @@ def _fit_nonnegative_kkt_witness(
                                         v_next = v_try_q
                             except (RuntimeError, ValueError):
                                 pass
-                        s_next = float(np.dot(slack_scaled, v_next))
+                        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                            s_next = float(np.dot(slack_scaled, v_next))
                         if s_next > complementarity_tol and s_next > 0.0:
                             with np.errstate(
                                 over="ignore", under="ignore", divide="ignore", invalid="ignore"
@@ -2757,7 +2927,11 @@ def _fit_nonnegative_kkt_witness(
                                 sc = _safe_nextafter(complementarity_tol / s_next, 0.0)
                             if np.isfinite(sc):
                                 v_next[pos_c] *= max(0.0, float(sc))
-                                if float(np.dot(slack_scaled, v_next)) > complementarity_tol:
+                                with np.errstate(
+                                    over="ignore", under="ignore", invalid="ignore"
+                                ):
+                                    s_check = float(np.dot(slack_scaled, v_next))
+                                if s_check > complementarity_tol:
                                     v_next[pos_c] *= 1.0 - 1e-14
                 if _proj_obj(v_next) < _proj_obj(v_pol):
                     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
@@ -4265,9 +4439,50 @@ class HybridALMSQPResult:
     sqp_result: Optional[SQPResult]
 
     def __post_init__(self) -> None:
-        x_arr = np.array(self.x, dtype=float, copy=True)
-        x_arr.setflags(write=False)
-        object.__setattr__(self, "x", x_arr)
+        x_arr = _real_array("HybridALMSQPResult.x", self.x, expected_ndim=1)
+        if x_arr.size == 0:
+            raise ValueError("HybridALMSQPResult.x must be nonempty")
+        owned_x = np.array(x_arr, dtype=float, copy=True)
+        owned_x.setflags(write=False)
+        object.__setattr__(self, "x", owned_x)
+        if not isinstance(self.selected, str) or self.selected not in ("alm", "sqp"):
+            raise ValueError("HybridALMSQPResult.selected must be 'alm' or 'sqp'")
+        for name in ("success", "topological_ok"):
+            val_b = getattr(self, name)
+            if not isinstance(val_b, (bool, np.bool_)):
+                raise ValueError(f"HybridALMSQPResult.{name} must be bool")
+            object.__setattr__(self, name, bool(val_b))
+        if not isinstance(self.termination_reason, str):
+            raise ValueError("HybridALMSQPResult.termination_reason must be str")
+        object.__setattr__(
+            self,
+            "objective",
+            _finite_float("HybridALMSQPResult.objective", self.objective),
+        )
+        object.__setattr__(
+            self,
+            "hard_max_violation",
+            _nonnegative_float(
+                "HybridALMSQPResult.hard_max_violation", self.hard_max_violation
+            ),
+        )
+        object.__setattr__(
+            self,
+            "n_physics_evals",
+            _finite_int(
+                "HybridALMSQPResult.n_physics_evals", self.n_physics_evals, 0
+            ),
+        )
+        if not isinstance(self.alm_result, AdaptiveALMResult):
+            raise ValueError(
+                "HybridALMSQPResult.alm_result must be an AdaptiveALMResult"
+            )
+        if self.sqp_result is not None and not isinstance(
+            self.sqp_result, SQPResult
+        ):
+            raise ValueError(
+                "HybridALMSQPResult.sqp_result must be an SQPResult or None"
+            )
 
 
 @set_module("simsopt_alm.sqp")
@@ -4468,26 +4683,24 @@ def minimize_alm_sqp_hybrid(
             ):
                 alm_hard_comp_ok = False
             else:
-                alm_shifted_hard_comp = _exact_dot(
+                alm_shifted_hard_comp = _complementarity_dot(
                     alm_eff_u,
                     np.maximum(0.0, -(alm_h_vals + margins[smooth_idx_arr])),
-                    0.0,
                 )
-                alm_shifted_surr_comp = _exact_dot(
+                alm_shifted_surr_comp = _complementarity_dot(
                     alm_eff_u,
                     np.maximum(
                         0.0, -(alm_surr_vals + margins[smooth_idx_arr])
                     ),
-                    0.0,
                 )
                 if max(alm_shifted_hard_comp, alm_shifted_surr_comp) > shifted_hard_tol:
                     alm_hard_comp_ok = False
                 elif not has_smooth_margins:
-                    alm_hard_comp = _exact_dot(
-                        alm_eff_u, np.maximum(0.0, -alm_h_vals), 0.0
+                    alm_hard_comp = _complementarity_dot(
+                        alm_eff_u, np.maximum(0.0, -alm_h_vals)
                     )
-                    alm_surr_comp = _exact_dot(
-                        alm_eff_u, np.maximum(0.0, -alm_surr_vals), 0.0
+                    alm_surr_comp = _complementarity_dot(
+                        alm_eff_u, np.maximum(0.0, -alm_surr_vals)
                     )
                     if max(alm_hard_comp, alm_surr_comp) > sqp_cfg.feasibility_tol:
                         alm_hard_comp_ok = False

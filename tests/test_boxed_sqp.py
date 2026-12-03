@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -20,6 +21,7 @@ from simsopt_alm.adaptive import (
 from simsopt_alm.sqp import (
     HybridALMSQPResult,
     KKTWitness,
+    SQPOuterRecord,
     SQPSettings,
     _exact_dot,
     _exact_fsum,
@@ -3587,6 +3589,52 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
             )
             self.assertTrue(res_kkt_162.success)
             self.assertLessEqual(res_kkt_162.kkt_witness.stationarity_norm, 2.01e-7)
+
+            # Exact Codex d231ccc findings #1 & #3: non-finite trial norm must
+            # not emit dot-overflow warnings, and SQPResult/HybridALMSQPResult/
+            # SQPOuterRecord constructors enforce the domain contract.
+            w_dot = nonnegative_kkt_witness(
+                [0.0, 1e305], [0.0, 0.0], [[-1.0, -1.0], [-1.0, 1e162]]
+            )
+            self.assertTrue(np.all(np.isfinite(w_dot.multipliers)))
+            self.assertTrue(np.isfinite(w_dot.stationarity_norm))
+            r_dot = minimize_boxed_sqp(
+                [0.0, 0.0],
+                ["c0", "c1"],
+                lambda x: ALMPhysics(
+                    1e305,
+                    np.array([0.0, 1e305]),
+                    np.array([0.0, 0.0]),
+                    (np.array([-1.0, -1.0]), np.array([-1.0, 1e162])),
+                ),
+                SQPSettings(max_physics_evals=1),
+            )
+            self.assertFalse(r_dot.success)
+
+            p_zero = lambda x: ALMPhysics(0.0, [0.0, 0.0], [0.0], ([0.0, 0.0],))
+            r_sqp_ok = minimize_boxed_sqp([0.0, 0.0], ["a"], p_zero)
+            r_hyb_ok = minimize_alm_sqp_hybrid([0.0, 0.0], ["a"], p_zero)
+            for bad_kw in (
+                {"x": [True, 0.0]},
+                {"x": [float("nan"), 0.0]},
+                {"constraint_names": {"a"}},
+                {"history": set()},
+                {"objective": float("nan")},
+            ):
+                with self.assertRaises(ValueError):
+                    replace(r_sqp_ok, **bad_kw)
+            for bad_kw in (
+                {"x": [True, 0.0]},
+                {"x": [float("nan"), 0.0]},
+                {"selected": "other"},
+                {"objective": float("nan")},
+            ):
+                with self.assertRaises(ValueError):
+                    replace(r_hyb_ok, **bad_kw)
+            with self.assertRaises(ValueError):
+                SQPOuterRecord(
+                    0, 0.5, float("nan"), 0.0, 0.0, True, True, 0, 1, 1, 0.0, "ok"
+                )
 
 
 if __name__ == "__main__":

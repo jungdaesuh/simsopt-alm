@@ -1,5 +1,6 @@
 """Tests for the opt-in adaptive PHR ALM and Fourier coordinate scaling."""
 
+from dataclasses import replace
 import json
 import unittest
 import warnings
@@ -10,6 +11,7 @@ from scipy.optimize import Bounds
 from simsopt_alm import ALMPhysics
 from simsopt_alm.adaptive import (
     AdaptiveALMCheckpoint,
+    AdaptiveALMOuterRecord,
     AdaptiveALMSettings,
     _safe_col_norms,
     _safe_l2_norm,
@@ -1623,9 +1625,61 @@ class AdaptiveHardeningTests(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter("error", RuntimeWarning)
             self.assertEqual(_safe_l2_norm(np.full(4, 1e308)), np.inf)
+            self.assertEqual(_safe_l2_norm(np.array([np.inf, 1e305])), np.inf)
+            self.assertTrue(np.isnan(_safe_l2_norm(np.array([np.nan, 1e305]))))
             self.assertTrue(
                 np.all(_safe_col_norms(np.full((4, 2), 1e308)) == np.inf)
             )
+            col_nf = _safe_col_norms(np.array([[np.inf, np.nan], [1e305, 1e305]]))
+            self.assertEqual(col_nf[0], np.inf)
+            self.assertTrue(np.isnan(col_nf[1]))
+
+            # Exact Codex d231ccc finding #2: overflowing penalty*constraint must
+            # not leak NaN complementarity or inf stationarity diagnostics.
+            p200 = lambda x: ALMPhysics(1e200, [0.0], [1e200 * x[0]], [[1e200]])
+            with self.assertRaises(ValueError):
+                minimize_adaptive_alm(
+                    [1.0],
+                    ["c"],
+                    p200,
+                    AdaptiveALMSettings(max_outer_iterations=1, max_physics_evals=2),
+                )
+            r_small_pen = minimize_adaptive_alm(
+                [1.0],
+                ["c"],
+                p200,
+                AdaptiveALMSettings(
+                    max_outer_iterations=2,
+                    max_physics_evals=5,
+                    adaptive_penalty=False,
+                ),
+                initial_penalty=1e-100,
+            )
+            self.assertTrue(np.isfinite(r_small_pen.stationarity_norm))
+            self.assertTrue(np.isfinite(r_small_pen.complementarity_gap))
+
+            # Exact Codex d231ccc finding #3: AdaptiveALMResult and
+            # AdaptiveALMOuterRecord enforce the input domain contract.
+            r_ok = minimize_adaptive_alm(
+                [0.0, 0.0],
+                ["a"],
+                lambda x: ALMPhysics(0.0, [0.0, 0.0], [0.0], ([0.0, 0.0],)),
+            )
+            for bad_kw in (
+                {"x": [True, 0.0]},
+                {"x": [float("nan"), 0.0]},
+                {"constraint_names": {"a"}},
+                {"stationarity_norm": float("inf")},
+                {"complementarity_gap": float("nan")},
+                {"history": set()},
+            ):
+                with self.assertRaises(ValueError):
+                    replace(r_ok, **bad_kw)
+            with self.assertRaises(ValueError):
+                AdaptiveALMOuterRecord(
+                    1, 1.0, 1.0, 1.0, 1.0, 0, 1, 1, 0.0, 0.0, 0.0, 0.0,
+                    float("inf"), 0.0, False, 1, "0", "",
+                )
             for use_gate in (False, True):
                 for bounds in (None, [(0.0, 2.0)]):
                     res = minimize_adaptive_alm(
