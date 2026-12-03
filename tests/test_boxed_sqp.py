@@ -3376,6 +3376,48 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
             )
             self.assertAlmostEqual(w_op03_near.stationarity_norm, 0.5, places=12)
 
+            # Exact Codex f847bf2 blocker: complementarity_tol without
+            # stationarity_tol must not prune bound-projected minimum-stationarity
+            # candidates across any constraint permutation, while still lowering
+            # complementarity on the optimal face when feasible.
+            grad_c = np.array([-7.0, 6.0, -3.0])
+            vals_c = np.array([-1e-4] * 3)
+            rows_c = (
+                np.array([3.0, 0.0, 2.0]),
+                np.array([-4.0, 2.0, -3.0]),
+                np.array([1.0, -2.0, 5.0]),
+            )
+            kw_c = dict(x=[1.0, 1.0, 2.0], base_bounds=[(0.0, None)] * 3)
+            for perm in (
+                (0, 1, 2),
+                (0, 2, 1),
+                (1, 0, 2),
+                (1, 2, 0),
+                (2, 0, 1),
+                (2, 1, 0),
+            ):
+                r_p = tuple(rows_c[i] for i in perm)
+                v_p = vals_c[list(perm)]
+                w0_c = nonnegative_kkt_witness(grad_c, v_p, r_p, **kw_c)
+                w1_c = nonnegative_kkt_witness(
+                    grad_c, v_p, r_p, complementarity_tol=1e-6, **kw_c
+                )
+                self.assertAlmostEqual(w0_c.stationarity_norm, 1.0, places=12)
+                self.assertAlmostEqual(w1_c.stationarity_norm, 1.0, places=12)
+                self.assertLessEqual(
+                    w1_c.stationarity_norm, w0_c.stationarity_norm
+                )
+
+            w_face_b = nonnegative_kkt_witness(
+                grad_c,
+                np.array([-1e-4, -1e-4, -1e-4, 0.0, 0.0]),
+                rows_c + (rows_c[0], rows_c[1]),
+                complementarity_tol=1e-6,
+                **kw_c,
+            )
+            self.assertAlmostEqual(w_face_b.stationarity_norm, 1.0, places=12)
+            self.assertLessEqual(w_face_b.complementarity_gap, 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

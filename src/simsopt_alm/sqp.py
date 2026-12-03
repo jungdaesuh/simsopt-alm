@@ -1949,6 +1949,47 @@ def _fit_nonnegative_kkt_witness(
             multipliers, _stationarity(grad.copy()), 0.0
         )
 
+    # OP-03: when complementarity_tol is supplied without stationarity_tol,
+    # complementarity caps must never prune minimum-stationarity candidates.
+    # Solve the unconstrained minimum-stationarity witness first, then try to
+    # reduce complementarity without worsening stationarity_norm.
+    if stationarity_tol is None and complementarity_tol is not None:
+        w_min = _fit_nonnegative_kkt_witness(
+            base_grad,
+            constraint_values,
+            constraint_grads,
+            x=x,
+            base_bounds=base_bounds,
+            active_tol=active_tol_f,
+            stationarity_tol=None,
+            complementarity_tol=None,
+            residual_scale=scale_r,
+            allow_nonfinite=allow_nonfinite,
+        )
+        if (
+            w_min.complementarity_gap <= complementarity_tol
+            or not np.isfinite(w_min.stationarity_norm)
+        ):
+            return w_min
+        w_joint = _fit_nonnegative_kkt_witness(
+            base_grad,
+            constraint_values,
+            constraint_grads,
+            x=x,
+            base_bounds=base_bounds,
+            active_tol=active_tol_f,
+            stationarity_tol=w_min.stationarity_norm,
+            complementarity_tol=complementarity_tol,
+            residual_scale=scale_r,
+            allow_nonfinite=allow_nonfinite,
+        )
+        if (w_joint.stationarity_norm < w_min.stationarity_norm) or (
+            w_joint.stationarity_norm == w_min.stationarity_norm
+            and w_joint.complementarity_gap < w_min.complementarity_gap
+        ):
+            return w_joint
+        return w_min
+
     active_idx_arr = np.asarray(active_indices, dtype=int)
     n_active = int(active_idx_arr.size)
     constraint_slack = np.maximum(0.0, -values[active_idx_arr])
