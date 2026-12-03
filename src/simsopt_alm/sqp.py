@@ -879,15 +879,70 @@ def nonnegative_kkt_witness(
                 if not _accept_lp(_solve_ent_lp(ent_hi, ent_lo)):
                     n_ent = int(ent_hi.size + ent_lo.size)
                     if 1 < n_ent <= 16:
-                        for drop_k in range(int(ent_hi.size)):
-                            sub_hi = np.delete(ent_hi, drop_k)
-                            if _accept_lp(_solve_ent_lp(sub_hi, ent_lo)):
-                                break
-                        else:
-                            for drop_k in range(int(ent_lo.size)):
-                                sub_lo = np.delete(ent_lo, drop_k)
-                                if _accept_lp(_solve_ent_lp(ent_hi, sub_lo)):
+                        queue = [(ent_hi, ent_lo)]
+                        seen_sets = {(tuple(ent_hi.tolist()), tuple(ent_lo.tolist()))}
+                        lp_budget = 32
+                        found_ok = False
+                        while queue and lp_budget > 0 and not found_ok:
+                            cur_hi, cur_lo = queue.pop(0)
+                            # Find conflicting coordinates via L1 slack LP.
+                            s_rows = []
+                            s_rhs = []
+                            s_map = []
+                            if cur_hi.size > 0:
+                                s_rows.append(a_scaled[cur_hi])
+                                s_rhs.append(hi_scaled[cur_hi] - g_scaled[cur_hi])
+                                s_map.extend(("hi", int(k)) for k in range(int(cur_hi.size)))
+                            if cur_lo.size > 0:
+                                s_rows.append(-a_scaled[cur_lo])
+                                s_rhs.append(g_scaled[cur_lo] - lo_scaled[cur_lo])
+                                s_map.extend(("lo", int(k)) for k in range(int(cur_lo.size)))
+                            n_slacks = len(s_map)
+                            if n_slacks <= 1:
+                                continue
+                            a_sl = np.hstack([np.vstack(s_rows), -np.eye(n_slacks)])
+                            b_sl = np.concatenate(s_rhs)
+                            if complementarity_tol is not None and np.any(constraint_slack > 0.0):
+                                comp_r = np.concatenate([slack_scaled / c_scale, np.zeros(n_slacks)])
+                                a_sl = np.vstack([a_sl, comp_r[np.newaxis, :]])
+                                b_sl = np.concatenate([b_sl, np.array([complementarity_tol / c_scale])])
+                            c_sl = np.concatenate([np.zeros(n_active), np.ones(n_slacks)])
+                            sl_res = linprog(
+                                c_sl,
+                                A_ub=a_sl,
+                                b_ub=b_sl,
+                                bounds=list(proj_bounds) + [(0.0, None)] * n_slacks,
+                                method="highs",
+                            )
+                            lp_budget -= 1
+                            if not (sl_res.success and sl_res.x is not None):
+                                continue
+                            slacks = sl_res.x[n_active:]
+                            drop_order = [
+                                s_map[m]
+                                for m in np.argsort(-slacks)
+                                if slacks[m] > 1e-12
+                            ]
+                            if not drop_order:
+                                drop_order = s_map
+                            for kind, pos in drop_order:
+                                if lp_budget <= 0:
                                     break
+                                if kind == "hi":
+                                    nxt_hi = np.delete(cur_hi, pos)
+                                    nxt_lo = cur_lo
+                                else:
+                                    nxt_hi = cur_hi
+                                    nxt_lo = np.delete(cur_lo, pos)
+                                key = (tuple(nxt_hi.tolist()), tuple(nxt_lo.tolist()))
+                                if key in seen_sets or (nxt_hi.size + nxt_lo.size == 0):
+                                    continue
+                                seen_sets.add(key)
+                                lp_budget -= 1
+                                if _accept_lp(_solve_ent_lp(nxt_hi, nxt_lo)):
+                                    found_ok = True
+                                    break
+                                queue.append((nxt_hi, nxt_lo))
 
         if stat_proj > stat_target:
             # Fallback ray along summed individual escape steps.
