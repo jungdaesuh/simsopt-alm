@@ -1475,8 +1475,13 @@ def _polish_clip_pattern(
                     return None
 
                 def _obj(d_vec: np.ndarray) -> Tuple[float, np.ndarray]:
-                    res_v = r0_d + a_d @ d_vec
-                    return 0.5 * float(np.dot(res_v, res_v)), a_d.T @ res_v
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        res_v = r0_d + a_d @ d_vec
+                        return 0.5 * float(np.dot(res_v, res_v)), a_d.T @ res_v
+
+                def _safe_dot_ineq(d_vec: np.ndarray, coeff: np.ndarray, rhs: float, sign: float) -> float:
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        return rhs + sign * float(np.dot(coeff, d_vec))
 
                 cons = []
                 if complementarity_tol is not None and np.any(constraint_slack > 0.0):
@@ -1491,8 +1496,9 @@ def _polish_clip_pattern(
                     cons.append(
                         {
                             "type": "ineq",
-                            "fun": lambda d_vec, sd=s_d / c_sc, rem=s_rem / c_sc: rem
-                            - float(np.dot(sd, d_vec)),
+                            "fun": lambda d_vec, sd=s_d / c_sc, rem=s_rem / c_sc: _safe_dot_ineq(
+                                d_vec, sd, rem, -1.0
+                            ),
                             "jac": lambda _d, sd=s_d / c_sc: -sd,
                         }
                     )
@@ -1506,8 +1512,9 @@ def _polish_clip_pattern(
                     cons.append(
                         {
                             "type": "ineq",
-                            "fun": lambda d_vec, ad=a_row_d / sc_i, rm=rem_i / sc_i: rm
-                            + float(np.dot(ad, d_vec)),
+                            "fun": lambda d_vec, ad=a_row_d / sc_i, rm=rem_i / sc_i: _safe_dot_ineq(
+                                d_vec, ad, rm, 1.0
+                            ),
                             "jac": lambda _d, ad=a_row_d / sc_i: ad,
                         }
                     )
@@ -1521,8 +1528,9 @@ def _polish_clip_pattern(
                     cons.append(
                         {
                             "type": "ineq",
-                            "fun": lambda d_vec, ad=a_row_d / sc_i, rm=rem_i / sc_i: rm
-                            + float(np.dot(ad, d_vec)),
+                            "fun": lambda d_vec, ad=a_row_d / sc_i, rm=rem_i / sc_i: _safe_dot_ineq(
+                                d_vec, ad, rm, 1.0
+                            ),
                             "jac": lambda _d, ad=a_row_d / sc_i: ad,
                         }
                     )
@@ -1968,17 +1976,17 @@ def _milp_bound_projected_candidates(
             tol_f = float(stationarity_tol)
             for i in range(n):
                 if y_hi_idx[i] >= 0:
-                    ratio_hi = float(hi_diff[i]) / tol_f
-                    if np.isfinite(ratio_hi):
-                        cap_entries.append(
-                            (int(y_hi_idx[i]), ratio_hi * ratio_hi)
-                        )
+                    with np.errstate(over="ignore", under="ignore", divide="ignore"):
+                        ratio_hi = float(hi_diff[i]) / tol_f
+                        sq_hi = ratio_hi * ratio_hi
+                    if np.isfinite(sq_hi):
+                        cap_entries.append((int(y_hi_idx[i]), sq_hi))
                 if y_lo_idx[i] >= 0:
-                    ratio_lo = float(-lo_diff[i]) / tol_f
-                    if np.isfinite(ratio_lo):
-                        cap_entries.append(
-                            (int(y_lo_idx[i]), ratio_lo * ratio_lo)
-                        )
+                    with np.errstate(over="ignore", under="ignore", divide="ignore"):
+                        ratio_lo = float(-lo_diff[i]) / tol_f
+                        sq_lo = ratio_lo * ratio_lo
+                    if np.isfinite(sq_lo):
+                        cap_entries.append((int(y_lo_idx[i]), sq_lo))
             if cap_entries:
                 _add_row(cap_entries, -np.inf, 1.0 + 1e-9)
 
@@ -1997,14 +2005,17 @@ def _milp_bound_projected_candidates(
             return None, None, None, True
         if not (res.success and res.x is not None):
             return None, None, None, True
-        if u_anc is not None:
-            du_vec = (
-                np.asarray(res.x[:m], dtype=float)
-                - np.asarray(res.x[m : 2 * m], dtype=float)
-            ) * v_scale
-            u_sol = np.maximum(0.0, u_anc + du_vec)
-        else:
-            u_sol = np.maximum(0.0, np.asarray(res.x[:m], dtype=float) * v_scale)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            if u_anc is not None:
+                du_vec = (
+                    np.asarray(res.x[:m], dtype=float)
+                    - np.asarray(res.x[m : 2 * m], dtype=float)
+                ) * v_scale
+                u_sol = np.maximum(0.0, u_anc + du_vec)
+            else:
+                u_sol = np.maximum(0.0, np.asarray(res.x[:m], dtype=float) * v_scale)
+        if not np.all(np.isfinite(u_sol)):
+            return None, None, None, True
         clip_hi_mask = np.array(
             [bool(y_hi_idx[i] >= 0 and res.x[y_hi_idx[i]] > 0.5) for i in range(n)],
             dtype=bool,
@@ -2540,14 +2551,17 @@ def _fit_nonnegative_kkt_witness(
                         comp_rhs_norm = float(complementarity_tol) / c_scale
 
                         def _qp_obj(v_vec):
-                            diff = r_qp @ v_vec - g_qp
-                            return 0.5 * float(np.dot(diff, diff))
+                            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                diff = r_qp @ v_vec - g_qp
+                                return 0.5 * float(np.dot(diff, diff))
 
                         def _qp_grad(v_vec):
-                            return r_qp.T @ (r_qp @ v_vec - g_qp)
+                            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                return r_qp.T @ (r_qp @ v_vec - g_qp)
 
                         def _qp_budget(v_vec):
-                            return comp_rhs_norm - float(np.dot(s_qp_norm, v_vec))
+                            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                return comp_rhs_norm - float(np.dot(s_qp_norm, v_vec))
 
                         def _qp_budget_jac(v_vec):
                             return -s_qp_norm
@@ -2728,12 +2742,14 @@ def _fit_nonnegative_kkt_witness(
                         (0.0, None if not np.isfinite(ub_i) else float(ub_i))
                         for ub_i in ub_v
                     ]
+                    def _proj_comp_fun(v_vec, sn=slack_norm, rhs=comp_proj_rhs):
+                        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                            return rhs - float(np.dot(sn, v_vec))
+
                     proj_constraints = (
                         {
                             "type": "ineq",
-                            "fun": lambda v_vec, sn=slack_norm, rhs=comp_proj_rhs: (
-                                rhs - float(np.dot(sn, v_vec))
-                            ),
+                            "fun": _proj_comp_fun,
                             "jac": lambda _v_vec, sn=slack_norm: -sn,
                         },
                     )
@@ -2806,7 +2822,8 @@ def _fit_nonnegative_kkt_witness(
             for _ in range(3):
                 if free_pol.size == 0 or not np.all(np.isfinite(v_pol)):
                     break
-                r_pol = g_scaled + a_scaled @ v_pol
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    r_pol = g_scaled + a_scaled @ v_pol
                 interior_pol = (r_pol > lo_scaled) & (r_pol < hi_scaled)
                 if not np.any(interior_pol):
                     break
@@ -2876,12 +2893,24 @@ def _fit_nonnegative_kkt_witness(
                             )
                             s_sub_norm = s_sub / c_pol_scale
                             comp_pol_rhs = float(complementarity_tol) / c_pol_scale
+                            def _qp_pol_obj(w, a_n=a_norm, b_n=b_normed):
+                                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                    d_w = a_n @ w - b_n
+                                    return 0.5 * float(np.dot(d_w, d_w))
+
+                            def _qp_pol_jac(w, a_n=a_norm, b_n=b_normed):
+                                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                    return a_n.T @ (a_n @ w - b_n)
+
+                            def _qp_pol_con(w, sn=s_sub_norm, rhs=comp_pol_rhs):
+                                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                    return rhs - float(np.dot(sn, w))
+
                             try:
                                 qp_pol = minimize(
-                                    lambda w: 0.5
-                                    * float(np.sum((a_norm @ w - b_normed) ** 2)),
+                                    _qp_pol_obj,
                                     w_init,
-                                    jac=lambda w: a_norm.T @ (a_norm @ w - b_normed),
+                                    jac=_qp_pol_jac,
                                     bounds=[
                                         (
                                             0.0,
@@ -2894,9 +2923,7 @@ def _fit_nonnegative_kkt_witness(
                                     constraints=(
                                         {
                                             "type": "ineq",
-                                            "fun": lambda w, sn=s_sub_norm, rhs=comp_pol_rhs: (
-                                                rhs - float(np.dot(sn, w))
-                                            ),
+                                            "fun": _qp_pol_con,
                                             "jac": lambda _w, sn=s_sub_norm: -sn,
                                         },
                                     ),

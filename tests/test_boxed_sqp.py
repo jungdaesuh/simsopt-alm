@@ -265,6 +265,16 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
                 stationarity_tol=1e-6, complementarity_tol=1e-6,
             )
             self.assertLessEqual(w_lo.stationarity_norm, 1e-6)
+            # MILP fallback candidate rescaling overflow (f9d4a2d finding) must not warn.
+            w_milp_ov = nonnegative_kkt_witness(
+                [0.0, -1e305, 0.0, 0.0],
+                [0.0, 0.0],
+                [[1.0, 0.0, 0.0, 0.0], [-1.0, 1e-5, 0.0, 0.0]],
+                x=[0.0] * 4,
+                base_bounds=[(-1.0, 1.0)] * 4,
+            )
+            self.assertTrue(np.all(np.isfinite(w_milp_ov.multipliers)))
+            self.assertTrue(np.isfinite(w_milp_ov.stationarity_norm))
 
     def test_settings_inputs_and_result_dataclass_validation(self) -> None:
         for kwargs in (
