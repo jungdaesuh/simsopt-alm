@@ -736,6 +736,23 @@ def nonnegative_kkt_witness(
             return u_cand, s_c, c_c
 
         u_proj, stat_proj, comp_proj = _run_proj_from(v_start)
+        if np.any(v_start > 0.0):
+            u_zero_raw = np.zeros(n_active, dtype=float)
+            s_z0, c_z0 = _metrics(u_zero_raw)
+            u_z, s_z, c_z = _run_proj_from(u_zero_raw)
+            for cand_u, cand_s, cand_c in ((u_zero_raw, s_z0, c_z0), (u_z, s_z, c_z)):
+                cand_ok = (
+                    (stationarity_tol is None or cand_s <= stationarity_tol)
+                    and (complementarity_tol is None or cand_c <= complementarity_tol)
+                )
+                cur_ok = (
+                    (stationarity_tol is None or stat_proj <= stationarity_tol)
+                    and (complementarity_tol is None or comp_proj <= complementarity_tol)
+                )
+                if (cand_ok and not cur_ok) or (
+                    cand_ok == cur_ok and (cand_s, cand_c) < (stat_proj, comp_proj)
+                ):
+                    u_proj, stat_proj, comp_proj = cand_u, cand_s, cand_c
         stat_target = 0.0 if stationarity_tol is None else stationarity_tol
         for _sweep in range(2):
             if stat_proj <= stat_target and (

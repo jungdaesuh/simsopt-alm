@@ -1934,6 +1934,33 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
                 )
                 self.assertLessEqual(w_r20.stationarity_norm, 1e-6)
 
+        # R21-F01: witness must test zero multipliers when the least-squares
+        # seed lands on a flat clipped region (single row, mirrored, and
+        # proportional duplicate rows in both orders).
+        for bound_pair, sign in (([(0.0, None)] * 2, 1.0), ([(None, 0.0)] * 2, -1.0)):
+            x0_r21 = sign * np.array([5e-7, 1.0], dtype=float)
+            grad_r21 = sign * np.array([10.0, 0.0], dtype=float)
+            row_base = sign * np.array([-1.0, 1.0], dtype=float)
+            for r_tuple in (
+                (row_base.copy(),),
+                (row_base.copy(), 2.0 * row_base.copy()),
+                (2.0 * row_base.copy(), row_base.copy()),
+            ):
+                res = minimize_boxed_sqp(
+                    x0_r21,
+                    [f"c{i}" for i in range(len(r_tuple))],
+                    lambda x, rt=r_tuple, g0=grad_r21, xr=x0_r21: ALMPhysics(
+                        base_value=float(1.0 + np.dot(g0, x - xr)),
+                        base_grad=g0.copy(),
+                        constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
+                        constraint_grads=rt,
+                    ),
+                    SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+                    base_bounds=bound_pair,
+                )
+                self.assertTrue(res.success, (sign, len(r_tuple), res.message))
+                self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()
