@@ -375,11 +375,12 @@ def _iterative_refine_free_rows(
     grad: np.ndarray,
     active_constraint_matrix: np.ndarray,
     constraint_slack: np.ndarray,
-    lo_diff: np.ndarray,
-    hi_diff: np.ndarray,
+    lo_raw: np.ndarray,
+    hi_raw: np.ndarray,
     free_rows: np.ndarray,
     u_init: np.ndarray,
     complementarity_tol: Optional[float],
+    residual_scale: float = 1.0,
 ) -> np.ndarray:
     """Apply exact-residual SVD iterative refinement + 1-ULP polish on interior rows.
 
@@ -389,16 +390,21 @@ def _iterative_refine_free_rows(
     a_f = active_constraint_matrix[free_rows]
     g_f = grad[free_rows]
     m = active_constraint_matrix.shape[1]
+    scale_r = float(residual_scale)
+
+    def _score_stat(u_vec: np.ndarray) -> float:
+        r_phys = _exact_linear_residual(grad, active_constraint_matrix, u_vec)
+        if scale_r == 1.0:
+            r_sc = r_phys
+        else:
+            with np.errstate(over="ignore"):
+                r_sc = r_phys / scale_r
+        return _safe_l2_norm(np.clip(r_sc, lo_raw, hi_raw))
+
     best_u = u_init.copy()
     best_comp = _exact_dot(constraint_slack, best_u, 0.0)
     best_ok = complementarity_tol is None or best_comp <= complementarity_tol
-    best_s = _safe_l2_norm(
-        np.clip(
-            _exact_linear_residual(grad, active_constraint_matrix, best_u),
-            lo_diff,
-            hi_diff,
-        )
-    )
+    best_s = _score_stat(best_u)
     col_norms = _safe_col_norms(a_f)
     col_scale = np.where(col_norms > 1e-300, col_norms, 1.0)
 
@@ -408,15 +414,7 @@ def _iterative_refine_free_rows(
             return
         comp_try = _exact_dot(constraint_slack, u_try, 0.0)
         ok_try = complementarity_tol is None or comp_try <= complementarity_tol
-        s_try = _safe_l2_norm(
-            np.clip(
-                _exact_linear_residual(
-                    grad, active_constraint_matrix, u_try
-                ),
-                lo_diff,
-                hi_diff,
-            )
-        )
+        s_try = _score_stat(u_try)
         if (ok_try and not best_ok) or (
             ok_try == best_ok and (s_try, comp_try) < (best_s, best_comp)
         ):
@@ -567,6 +565,9 @@ def _polish_clip_pattern(
     u_seed: np.ndarray,
     r_scale: float,
     complementarity_tol: Optional[float],
+    lo_raw: Optional[np.ndarray] = None,
+    hi_raw: Optional[np.ndarray] = None,
+    residual_scale: float = 1.0,
 ) -> List[np.ndarray]:
     """Polish multipliers to machine precision for a fixed MILP clipping pattern."""
     _n, m = active_constraint_matrix.shape
@@ -707,17 +708,20 @@ def _polish_clip_pattern(
         pass
 
     refined: List[np.ndarray] = []
+    lo_score = lo_diff if lo_raw is None else lo_raw
+    hi_score = hi_diff if hi_raw is None else hi_raw
     for u_item in [u_seed] + cands:
         refined.append(
             _iterative_refine_free_rows(
                 grad,
                 active_constraint_matrix,
                 constraint_slack,
-                lo_diff,
-                hi_diff,
+                lo_score,
+                hi_score,
                 free_rows,
                 u_item,
                 complementarity_tol,
+                residual_scale=residual_scale,
             )
         )
     cands.extend(refined)
@@ -732,6 +736,10 @@ def _milp_bound_projected_candidates(
     hi_diff: np.ndarray,
     stationarity_tol: Optional[float],
     complementarity_tol: Optional[float],
+    lo_raw: Optional[np.ndarray] = None,
+    hi_raw: Optional[np.ndarray] = None,
+    residual_scale: float = 1.0,
+    stationarity_tol_scaled: Optional[float] = None,
 ) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """Solve exact row-scaled HiGHS MILPs for bound-projected KKT multipliers.
 
@@ -1032,11 +1040,23 @@ def _milp_bound_projected_candidates(
                 r_cand = _exact_linear_residual(
                     grad, active_constraint_matrix, u_cand
                 )
-                stat_cand = _safe_l2_norm(np.clip(r_cand, lo_diff, hi_diff))
+                lo_chk = lo_diff if lo_raw is None else lo_raw
+                hi_chk = hi_diff if hi_raw is None else hi_raw
+                if residual_scale == 1.0:
+                    r_chk = r_cand
+                else:
+                    with np.errstate(over="ignore"):
+                        r_chk = r_cand / residual_scale
+                stat_cand = _safe_l2_norm(np.clip(r_chk, lo_chk, hi_chk))
                 comp_cand = _exact_dot(constraint_slack, u_cand, 0.0)
+                stat_limit = (
+                    stationarity_tol
+                    if stationarity_tol_scaled is None
+                    else stationarity_tol_scaled
+                )
                 if (
-                    stationarity_tol is not None
-                    and stat_cand <= stationarity_tol
+                    stat_limit is not None
+                    and stat_cand <= stat_limit
                     and (
                         complementarity_tol is None
                         or comp_cand <= complementarity_tol
@@ -1074,7 +1094,32 @@ def nonnegative_kkt_witness(
     the bound-projected gradient norm at ``x`` (the same projection ALM uses);
     otherwise it is the plain L2 norm.
     """
+    return _fit_nonnegative_kkt_witness(
+        base_grad,
+        constraint_values,
+        constraint_grads,
+        x=x,
+        base_bounds=base_bounds,
+        active_tol=active_tol,
+        stationarity_tol=stationarity_tol,
+        complementarity_tol=complementarity_tol,
+        residual_scale=1.0,
+    )
 
+
+def _fit_nonnegative_kkt_witness(
+    base_grad,
+    constraint_values,
+    constraint_grads,
+    *,
+    x=None,
+    base_bounds=None,
+    active_tol: float = 1e-4,
+    stationarity_tol: Optional[float] = None,
+    complementarity_tol: Optional[float] = None,
+    residual_scale: float = 1.0,
+) -> KKTWitness:
+    """Internal witness fitter computing exact physical residuals before scaling."""
     active_tol_f = _optional_nonnegative_tol("active_tol", active_tol)
     stationarity_tol = _optional_nonnegative_tol(
         "stationarity_tol", stationarity_tol
@@ -1082,6 +1127,9 @@ def nonnegative_kkt_witness(
     complementarity_tol = _optional_nonnegative_tol(
         "complementarity_tol", complementarity_tol
     )
+    scale_r = float(residual_scale)
+    if not np.isfinite(scale_r) or scale_r <= 0.0:
+        raise ValueError("residual_scale must be finite and positive")
     grad, values, rows = _validate_witness_inputs(
         base_grad, constraint_values, constraint_grads
     )
@@ -1095,11 +1143,16 @@ def nonnegative_kkt_witness(
     max_violation = _max_violation(values)
 
     def _stationarity(residual: np.ndarray) -> float:
+        if scale_r == 1.0:
+            scaled_r = residual
+        else:
+            with np.errstate(over="ignore"):
+                scaled_r = residual / scale_r
         if checked_bounds is None:
-            return _safe_l2_norm(residual)
+            return _safe_l2_norm(scaled_r)
         x_array, bounds = checked_bounds
         return _safe_l2_norm(
-            _bound_projected_gradient(residual, x_array, bounds)
+            _bound_projected_gradient(scaled_r, x_array, bounds)
         )
 
     # Fast path: without active rows every multiplier is zero, so there is no
@@ -1231,7 +1284,7 @@ def nonnegative_kkt_witness(
                     0.0, np.asarray(lp_res.x, dtype=float) / col_scale
                 )
                 s_lp, c_lp = _metrics(u_lp)
-                s_scale = max(1.0, s_sol, _safe_l2_norm(grad))
+                s_scale = max(1.0, s_sol, _safe_l2_norm(grad) / scale_r)
                 s_within = (
                     stationarity_tol is None
                     or s_sol > stationarity_tol
@@ -1365,20 +1418,23 @@ def nonnegative_kkt_witness(
         or (complementarity_tol is not None and comp_best > complementarity_tol)
     ):
         x_array, bounds = checked_bounds
-        lo_diff = np.array(
+        lo_raw = np.array(
             [
                 -np.inf if hi_i is None else float(x_array[i]) - float(hi_i)
                 for i, (_, hi_i) in enumerate(bounds)
             ],
             dtype=float,
         )
-        hi_diff = np.array(
+        hi_raw = np.array(
             [
                 np.inf if lo_i is None else float(x_array[i]) - float(lo_i)
                 for i, (lo_i, _) in enumerate(bounds)
             ],
             dtype=float,
         )
+        with np.errstate(over="ignore"):
+            lo_diff = lo_raw if scale_r == 1.0 else lo_raw * scale_r
+            hi_diff = hi_raw if scale_r == 1.0 else hi_raw * scale_r
         grad_norm_val = _safe_l2_norm(grad)
         g_scale = grad_norm_val if grad_norm_val > 1e-300 else 1.0
         row_norms = _safe_col_norms(active_constraint_matrix)
@@ -1605,20 +1661,32 @@ def nonnegative_kkt_witness(
         if stat_proj > stat_target or (
             complementarity_tol is not None and comp_proj > complementarity_tol
         ):
+            with np.errstate(over="ignore"):
+                stat_tol_phys = (
+                    None
+                    if stationarity_tol is None
+                    else float(stationarity_tol) * scale_r
+                )
+            if stat_tol_phys is not None and not np.isfinite(stat_tol_phys):
+                stat_tol_phys = None
             milp_candidates = _milp_bound_projected_candidates(
                 grad,
                 active_constraint_matrix,
                 constraint_slack,
                 lo_diff,
                 hi_diff,
-                stationarity_tol,
+                stat_tol_phys,
                 complementarity_tol,
+                lo_raw=lo_raw,
+                hi_raw=hi_raw,
+                residual_scale=scale_r,
+                stationarity_tol_scaled=stationarity_tol,
             )
             has_near_hi_w = np.isfinite(hi_diff) & (hi_diff > 0.0)
             has_near_lo_w = np.isfinite(lo_diff) & (lo_diff < 0.0)
             pol_r_scale = (
-                float(stationarity_tol)
-                if (stationarity_tol is not None and stationarity_tol > 0.0)
+                float(stat_tol_phys)
+                if (stat_tol_phys is not None and stat_tol_phys > 0.0)
                 else max(_safe_l2_norm(grad) * 1e-6, 1e-300)
             )
             for u_milp, clip_hi_y, clip_lo_y in milp_candidates:
@@ -1635,6 +1703,9 @@ def nonnegative_kkt_witness(
                         u_milp,
                         pol_r_scale,
                         complementarity_tol,
+                        lo_raw=lo_raw,
+                        hi_raw=hi_raw,
+                        residual_scale=scale_r,
                     )
                 )
                 r_milp = _exact_linear_residual(
@@ -1658,6 +1729,9 @@ def nonnegative_kkt_witness(
                             u_milp,
                             pol_r_scale,
                             complementarity_tol,
+                            lo_raw=lo_raw,
+                            hi_raw=hi_raw,
+                            residual_scale=scale_r,
                         )
                     )
                 for u_raw_c in raw_cands:
@@ -1751,7 +1825,12 @@ def nonnegative_kkt_witness(
                 r_cur = _exact_linear_residual(
                     grad, active_constraint_matrix, u_best_active
                 )
-                free_ref = (r_cur > lo_ref) & (r_cur < hi_ref)
+                if scale_r == 1.0:
+                    r_cur_sc = r_cur
+                else:
+                    with np.errstate(over="ignore"):
+                        r_cur_sc = r_cur / scale_r
+                free_ref = (r_cur_sc > lo_ref) & (r_cur_sc < hi_ref)
             if np.any(free_ref):
                 u_ref = _iterative_refine_free_rows(
                     grad,
@@ -1762,6 +1841,7 @@ def nonnegative_kkt_witness(
                     free_ref,
                     u_best_active,
                     complementarity_tol,
+                    residual_scale=scale_r,
                 )
                 stat_ref, comp_ref = _metrics(u_ref)
                 ref_ok = (
@@ -2291,7 +2371,7 @@ def minimize_boxed_sqp(
     )
     eff_stationarity_tol = float(settings.stationarity_tol)
     eff_comp_tol = float(settings.feasibility_tol)
-    shifted_comp_tol = eff_comp_tol / max(1.0, initial_reference)
+    shifted_comp_tol = eff_comp_tol * min(1.0, initial_reference)
     if settings.max_objective_drift is not None:
         drift_limit[0] = initial_objective + abs(initial_objective) * float(
             settings.max_objective_drift
@@ -2335,8 +2415,8 @@ def minimize_boxed_sqp(
         smooth_grads = tuple(
             physics_obj.constraint_grads[idx] for idx in smooth_indices
         )
-        sub_witness = nonnegative_kkt_witness(
-            np.asarray(physics_obj.base_grad, dtype=float) / grad_scale,
+        sub_witness = _fit_nonnegative_kkt_witness(
+            np.asarray(physics_obj.base_grad, dtype=float),
             smooth_vals,
             smooth_grads,
             x=x_phys,
@@ -2349,6 +2429,7 @@ def minimize_boxed_sqp(
             complementarity_tol=(
                 shifted_comp_tol if apply_margins else eff_comp_tol
             ),
+            residual_scale=grad_scale,
         )
         full_multipliers = np.zeros(count, dtype=float)
         if smooth_idx_arr.size > 0:

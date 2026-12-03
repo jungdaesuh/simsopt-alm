@@ -2614,6 +2614,49 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
             self.assertFalse(r_h33.success, (bud, r_h33))
             self.assertNotEqual(r_h33.termination_reason, "converged")
 
+        # Codex R34-F01: SQP and hybrid must compute exact KKT residuals in
+        # original physical units before dividing by the objective reference.
+        def r34_ref_phys(x: np.ndarray) -> ALMPhysics:
+            v = float(x[0])
+            return ALMPhysics(
+                base_value=3.3 - 8.25e11 * v,
+                base_grad=np.array([-8.25e11]),
+                constraint_values=np.array([1e12 * v]),
+                constraint_grads=(np.array([1e12]),),
+            )
+
+        for max_evals in (None, 1):
+            for marg in (None, [1e-8]):
+                cfg = (
+                    SQPSettings()
+                    if max_evals is None
+                    else SQPSettings(max_physics_evals=max_evals)
+                )
+                r_s34 = minimize_boxed_sqp(
+                    np.array([0.0]),
+                    ["g"],
+                    r34_ref_phys,
+                    cfg,
+                    constraint_margins=marg,
+                )
+                self.assertFalse(r_s34.success, (max_evals, marg, r_s34))
+                self.assertNotEqual(r_s34.termination_reason, "converged")
+                self.assertAlmostEqual(
+                    r_s34.kkt_witness.stationarity_norm,
+                    4.440892098500626e-5,
+                    places=12,
+                )
+
+        for bud in (2, 5):
+            r_h34 = minimize_alm_sqp_hybrid(
+                np.array([0.0]),
+                ["g"],
+                r34_ref_phys,
+                max_physics_evals=bud,
+            )
+            self.assertFalse(r_h34.success, (bud, r_h34))
+            self.assertNotEqual(r_h34.termination_reason, "converged")
+
         # Codex R29-F03: scalar SciPy Bounds(-1, 1) and None endpoints work for multi-DOF.
         def quad2(x: np.ndarray) -> ALMPhysics:
             return ALMPhysics(
