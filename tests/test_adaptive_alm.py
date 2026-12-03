@@ -4,6 +4,7 @@ import json
 import unittest
 
 import numpy as np
+from scipy.optimize import Bounds
 
 from simsopt_alm import ALMPhysics
 from simsopt_alm.adaptive import (
@@ -1234,6 +1235,229 @@ class AdaptiveHardeningTests(unittest.TestCase):
         )
         self.assertFalse(res_h.success)
         self.assertNotEqual(res_h.termination_reason, "converged")
+
+    def test_audit_extras_scaling_resume_and_checkpoint_regressions(self):
+        # #1 & #2: max_violation honors feasibility_values, clamps negative
+        # hard violations, and enforces surrogate_signed / signal_mismatch / bool flags.
+        r_leg = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["c"],
+            lambda x: ALMPhysics(
+                float(x[0] ** 2),
+                np.array([2.0 * x[0]]),
+                np.array([-0.1]),
+                (np.zeros(1),),
+                extras={"feasibility_values": [0.2], "dual_update_values": [0.2]},
+            ),
+            AdaptiveALMSettings(max_outer_iterations=1),
+        )
+        self.assertAlmostEqual(r_leg.max_violation, 0.2, places=12)
+        self.assertAlmostEqual(r_leg.hard_max_violation, 0.2, places=12)
+
+        r_neg = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["c"],
+            lambda x: ALMPhysics(
+                1.0,
+                np.zeros(1),
+                np.array([0.2]),
+                (np.zeros(1),),
+                extras={"feasibility_values": [-0.5], "dual_update_values": [0.2]},
+            ),
+            AdaptiveALMSettings(max_outer_iterations=1),
+        )
+        self.assertGreaterEqual(r_neg.hard_max_violation, 0.2)
+        self.assertIsNone(r_neg.checkpoint.best_feasible_x)
+
+        r_surr = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["c"],
+            lambda x: ALMPhysics(
+                float(x[0]),
+                np.array([1.0]),
+                np.array([-1e-9]),
+                (np.array([-1.0]),),
+                extras={
+                    "hard_signed_constraint_values": [-0.5],
+                    "hard_violation_values": [0.0],
+                    "surrogate_signed_constraint_values": [-1e-9],
+                    "hard_dual_update_values": [-0.5],
+                },
+            ),
+            AdaptiveALMSettings(max_outer_iterations=1),
+            initial_multipliers=np.array([1.0]),
+        )
+        self.assertFalse(r_surr.success)
+
+        with self.assertRaises(ValueError):
+            minimize_adaptive_alm(
+                np.array([0.0]),
+                ["c"],
+                lambda x: ALMPhysics(
+                    1.0,
+                    np.zeros(1),
+                    np.array([-0.1]),
+                    (np.zeros(1),),
+                    extras={"search_step_success": "false"},
+                ),
+            )
+
+        # #5 & #18: resumed incumbent survives max_physics_evals exhaustion, and
+        # already-converged resume does not burn an extra eval on best_feasible_x.
+        ckpt = AdaptiveALMCheckpoint(
+            x=np.array([1.0]),
+            multipliers_physical=np.array([0.0]),
+            penalty_physical=1.0,
+            relative_penalty=1.0,
+            fixed_reference=1.0,
+            previous_shifted_violation=0.5,
+            completed_outer_iterations=1,
+            total_inner_iterations=1,
+            total_physics_evals=5,
+            best_feasible_x=np.array([0.0]),
+            best_feasible_objective=10.0,
+        )
+
+        def res_phys(x):
+            if abs(float(x[0])) < 1e-12:
+                return ALMPhysics(10.0, np.zeros(1), np.array([-0.1]), (np.zeros(1),))
+            return ALMPhysics(
+                1.0 + float((x[0] - 2.0) ** 2),
+                np.array([2.0 * (x[0] - 2.0)]),
+                np.array([0.5]),
+                (np.zeros(1),),
+            )
+
+        r_res = minimize_adaptive_alm(
+            np.array([1.0]),
+            ["c"],
+            res_phys,
+            AdaptiveALMSettings(max_outer_iterations=5, max_physics_evals=7),
+            resume_from=ckpt,
+        )
+        self.assertTrue(r_res.restored_best_feasible)
+        self.assertAlmostEqual(float(r_res.x[0]), 0.0, places=12)
+        self.assertIsNotNone(r_res.checkpoint.best_feasible_x)
+
+        eval_xs = []
+        ckpt_done = AdaptiveALMCheckpoint(
+            x=np.array([0.0]),
+            multipliers_physical=np.array([0.0]),
+            penalty_physical=1.0,
+            relative_penalty=1.0,
+            fixed_reference=1.0,
+            previous_shifted_violation=0.0,
+            completed_outer_iterations=5,
+            total_inner_iterations=5,
+            total_physics_evals=5,
+            best_feasible_x=np.array([1.0]),
+            best_feasible_objective=1.0,
+        )
+        r_done = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["c"],
+            lambda x: (
+                eval_xs.append(float(x[0]))
+                or ALMPhysics(float(x[0] ** 2), np.array([2.0 * x[0]]), np.array([-1.0]), (np.zeros(1),))
+            ),
+            AdaptiveALMSettings(max_outer_iterations=5),
+            resume_from=ckpt_done,
+        )
+        self.assertTrue(r_done.success)
+        self.assertEqual(eval_xs, [0.0])
+
+        # #6: schema shape error on inner call 2 propagates loudly.
+        calls = [0]
+
+        def bad_call2(x):
+            calls[0] += 1
+            if calls[0] == 1:
+                return ALMPhysics(float((x[0] - 1.0) ** 2), np.array([2.0 * (x[0] - 1.0)]), np.zeros(0), ())
+            return ALMPhysics(1.0, np.zeros(2), np.zeros(0), ())
+
+        with self.assertRaises(ValueError):
+            minimize_adaptive_alm(np.array([0.0]), [], bad_call2)
+
+        # #7: small variable_scales converges rather than stopping at nit=0.
+        r_sc = minimize_adaptive_alm(
+            np.array([1.0 + 1e-4]),
+            [],
+            lambda x: ALMPhysics(1.0 + 0.5 * float((x[0] - 1.0) ** 2), np.array([float(x[0] - 1.0)]), np.zeros(0), ()),
+            AdaptiveALMSettings(max_outer_iterations=3, stationarity_tol=1e-6, relative_stationarity_tol=1e-10),
+            variable_scales=np.array([1e-6]),
+        )
+        self.assertTrue(r_sc.success)
+        self.assertLessEqual(r_sc.stationarity_norm, 1e-6)
+
+        # #8 & #18: Bounds accepted; (inf, inf), bool bounds, scale overflow, and corrupt checkpoints rejected.
+        r_b = minimize_adaptive_alm(
+            np.array([0.0]),
+            [],
+            lambda x: ALMPhysics(float((x[0] - 2.0) ** 2), np.array([2.0 * (x[0] - 2.0)]), np.zeros(0), ()),
+            base_bounds=Bounds(-1.0, 1.0),
+        )
+        self.assertTrue(r_b.success)
+        self.assertAlmostEqual(float(r_b.x[0]), 1.0, places=5)
+
+        for bad_b in ([(np.inf, np.inf)], [(-np.inf, -np.inf)], [(False, True)]):
+            with self.assertRaises(ValueError):
+                minimize_adaptive_alm(
+                    np.array([0.0]),
+                    [],
+                    lambda x: ALMPhysics(0.0, np.zeros(1), np.zeros(0), ()),
+                    base_bounds=bad_b,
+                )
+        with self.assertRaises(ValueError):
+            minimize_adaptive_alm(
+                np.array([1.0]),
+                [],
+                lambda x: ALMPhysics(0.0, np.zeros(1), np.zeros(0), ()),
+                variable_scales=[1e-310],
+                base_bounds=[(0.0, 2.0)],
+            )
+        with self.assertRaises(ValueError):
+            AdaptiveALMCheckpoint(
+                x=np.array([0.0]),
+                multipliers_physical=np.zeros(0),
+                penalty_physical=1.0,
+                relative_penalty=1.0,
+                fixed_reference=1.0,
+                previous_shifted_violation=0.0,
+                completed_outer_iterations=0,
+                total_inner_iterations=0,
+                total_physics_evals=0,
+                best_feasible_x=None,
+                best_feasible_objective=42.0,
+            )
+
+        # #13: penalty refreshed, overflow guarded, and unscaled dual gate works.
+        r_pen = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["c"],
+            lambda x: ALMPhysics(1.0, np.zeros(1), np.array([0.5]), (np.zeros(1),)),
+            AdaptiveALMSettings(max_outer_iterations=1, penalty_scale=4.0, relative_penalty_init=1.0),
+        )
+        self.assertAlmostEqual(r_pen.penalty, 4.0, places=12)
+        self.assertAlmostEqual(r_pen.checkpoint.penalty_physical, 4.0, places=12)
+
+        r_gate = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["c"],
+            lambda x: ALMPhysics(
+                1e-8 + 1e-7 * np.sin(float(x[0])),
+                np.array([1e-7 * np.cos(float(x[0]))]),
+                np.array([0.05]),
+                (np.zeros(1),),
+            ),
+            AdaptiveALMSettings(
+                max_outer_iterations=1,
+                dynamic_reference=False,
+                adaptive_penalty=False,
+                use_dual_update_gate=True,
+            ),
+            initial_penalty=10.0,
+        )
+        self.assertTrue(r_gate.history[0].dual_updated)
 
 
 if __name__ == "__main__":

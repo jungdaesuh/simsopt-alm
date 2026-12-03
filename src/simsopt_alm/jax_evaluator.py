@@ -63,10 +63,7 @@ _FLUX_DEFINITIONS = {
 
 
 def _require_finite(name: str, value) -> np.ndarray:
-    array = np.asarray(value, dtype=float)
-    if not np.all(np.isfinite(array)):
-        raise ValueError(f"{name} must be finite")
-    return array
+    return _require_real_array(name, value)
 
 
 def _require_real_array(name: str, value) -> np.ndarray:
@@ -183,8 +180,8 @@ class Stage2JAXSpec:
             raise ValueError(
                 f"use_symmetry_cc must be a bool; got {self.use_symmetry_cc!r}"
             )
-        quadpoints = _require_finite("quadpoints", self.quadpoints).reshape(-1)
-        if quadpoints.shape != (n_quad,):
+        quadpoints = _require_finite("quadpoints", self.quadpoints)
+        if quadpoints.ndim != 1 or quadpoints.shape != (n_quad,):
             raise ValueError(
                 f"quadpoints must have shape ({n_quad},); got {quadpoints.shape}"
             )
@@ -203,6 +200,10 @@ class Stage2JAXSpec:
         normal_norm = _require_finite("surface_normal_norm", self.surface_normal_norm)
         if unitnormal.shape != surface_gamma.shape:
             raise ValueError("surface_unitnormal must match surface_gamma's shape")
+        if not np.allclose(
+            np.linalg.norm(unitnormal, axis=2), 1.0, rtol=1e-6, atol=1e-6
+        ):
+            raise ValueError("surface_unitnormal must have unit length")
         if normal_norm.shape != (n_phi, n_theta):
             raise ValueError(
                 "surface_normal_norm must have shape (n_phi, n_theta)"
@@ -215,16 +216,18 @@ class Stage2JAXSpec:
                 f"free_current_mask must have shape ({base_count},); got {mask.shape}"
             )
         if mask.dtype != np.bool_:
-            if not np.all((mask == 0) | (mask == 1)):
+            if mask.dtype.kind not in ("i", "u") or not np.all(
+                (mask == 0) | (mask == 1)
+            ):
                 raise ValueError("free_current_mask must be boolean")
             mask = mask.astype(bool)
-        currents = _require_finite("fixed_currents", self.fixed_currents).reshape(-1)
-        if currents.shape != (base_count,):
+        currents = _require_finite("fixed_currents", self.fixed_currents)
+        if currents.ndim != 1 or currents.shape != (base_count,):
             raise ValueError(
                 f"fixed_currents must have shape ({base_count},); got {currents.shape}"
             )
-        length_weight = float(self.length_weight)
-        if not (np.isfinite(length_weight) and length_weight >= 0.0):
+        length_weight = _require_real_float("length_weight", self.length_weight)
+        if length_weight < 0.0:
             raise ValueError(
                 f"length_weight must be finite and nonnegative; got {self.length_weight!r}"
             )
@@ -254,8 +257,8 @@ class Stage2JAXSpec:
         if self.current_scales is None:
             scales_arr = np.ones((base_count,), dtype=float)
         else:
-            scales_arr = _require_finite("current_scales", self.current_scales).reshape(-1)
-            if scales_arr.shape != (base_count,):
+            scales_arr = _require_finite("current_scales", self.current_scales)
+            if scales_arr.ndim != 1 or scales_arr.shape != (base_count,):
                 raise ValueError(
                     f"current_scales must have shape ({base_count},); got {scales_arr.shape}"
                 )
@@ -386,9 +389,12 @@ def _unwrap_scaled_current(current):
         inner = getattr(node, "current_to_scale", None)
         scale_attr = getattr(node, "scale", None)
         if inner is not None and scale_attr is not None:
-            scale_f = float(scale_attr)
-            if not np.isfinite(scale_f):
-                raise ValueError(f"current scale must be finite; got {scale_attr!r}")
+            parents = getattr(node, "parents", ())
+            if len(parents) > 1:
+                raise ValueError(
+                    "ScaledCurrent with extra parent dependencies is not supported"
+                )
+            scale_f = _require_real_float("current scale", scale_attr)
             total_scale *= scale_f
             node = inner
         else:
@@ -407,29 +413,49 @@ def _current_dof_and_scale(current) -> Tuple[float, float, object]:
             "composite current expressions (such as CurrentSum) are not supported; "
             "use Current or ScaledCurrent"
         )
+    if hasattr(root, "dofs") and type(root).__name__ != "Current":
+        raise ValueError(
+            f"unsupported current type {type(root).__name__!r}; "
+            "use Current or ScaledCurrent"
+        )
     root_x = getattr(root, "x", None)
-    if root_x is not None and np.size(np.asarray(root_x)) == 1:
-        root_x_val = float(np.asarray(root_x, dtype=float).reshape(-1)[0])
-        root_phys = _current_value(root)
-        if not np.isclose(root_x_val, root_phys, rtol=1e-12, atol=1e-15):
+    root_x_arr = None
+    if root_x is not None:
+        root_x_arr = _require_real_array("current dofs", root_x).reshape(-1)
+        if root_x_arr.size > 1:
             raise ValueError(
-                "composite or offset current expressions are not supported; "
-                "use Current or ScaledCurrent"
+                f"multi-DOF currents (got {root_x_arr.size} dofs) are not supported"
             )
     if root is not current:
-        if root_x is not None and np.size(np.asarray(root_x)) == 1:
-            return float(np.asarray(root_x, dtype=float).reshape(-1)[0]), total_scale, root
+        if root_x_arr is not None and root_x_arr.size == 1:
+            root_x_val = float(root_x_arr[0])
+            root_phys = _current_value(root)
+            if not np.isclose(root_x_val, root_phys, rtol=1e-12, atol=1e-15):
+                raise ValueError(
+                    "composite or offset current expressions are not supported; "
+                    "use Current or ScaledCurrent"
+                )
+            return root_x_val, total_scale, root
         root_val = _current_value(root)
         return root_val, total_scale, root
     scale_attr = getattr(current, "scale", None)
     if scale_attr is not None:
-        scale_f = float(scale_attr)
-        if not np.isfinite(scale_f):
-            raise ValueError(f"current scale must be finite; got {scale_attr!r}")
-        x = getattr(current, "x", None)
-        if x is not None and np.size(np.asarray(x)) == 1:
-            return float(np.asarray(x, dtype=float).reshape(-1)[0]), scale_f, root
-        return (0.0 if scale_f == 0.0 else physical / scale_f), scale_f, root
+        scale_f = _require_real_float("current scale", scale_attr)
+        if root_x_arr is not None and root_x_arr.size == 1:
+            x_val = float(root_x_arr[0])
+            if not np.isclose(x_val * scale_f, physical, rtol=1e-12, atol=1e-15):
+                raise ValueError(
+                    "scaled current value does not match scale * x"
+                )
+            return x_val, scale_f, root
+        return physical, 1.0, root
+    if root_x_arr is not None and root_x_arr.size == 1:
+        root_x_val = float(root_x_arr[0])
+        if not np.isclose(root_x_val, physical, rtol=1e-12, atol=1e-15):
+            raise ValueError(
+                "composite or offset current expressions are not supported; "
+                "use Current or ScaledCurrent"
+            )
     return physical, 1.0, root
 
 
@@ -469,6 +495,23 @@ def stage2_spec_from_simsopt(
             f"{len(currents)} currents for {len(base_curves)} curves"
         )
     n_basecurves = len(base_curves)
+    seen_curve_dofs = set()
+    curve_dofs_refs = []
+    for index, curve in enumerate(base_curves):
+        if getattr(curve, "parents", ()):
+            raise ValueError(
+                f"base_curves[{index}] has parent dependencies (e.g. RotatedCurve); "
+                "Stage2JAXSpec requires direct CurveXYZFourier base curves"
+            )
+        storage = getattr(curve, "dofs", curve)
+        storage_key = id(storage)
+        if storage_key in seen_curve_dofs:
+            raise ValueError(
+                f"base_curves[{index}] duplicates or shares DOFs with an earlier base curve; "
+                "Stage2JAXSpec requires independent base curves"
+            )
+        seen_curve_dofs.add(storage_key)
+        curve_dofs_refs.append(storage)
     dof_sizes = {int(np.size(np.asarray(curve.x))) for curve in base_curves}
     if len(dof_sizes) != 1:
         raise ValueError("every base curve must have the same number of dofs")
@@ -481,6 +524,34 @@ def stage2_spec_from_simsopt(
         raise ValueError(
             f"curve dof count {dof_size} does not match order {order}"
         )
+    expected_local_names = [
+        name
+        for axis in ("x", "y", "z")
+        for name in (
+            [f"{axis}c(0)"]
+            + [
+                term
+                for mode in range(1, order + 1)
+                for term in (f"{axis}s({mode})", f"{axis}c({mode})")
+            ]
+        )
+    ]
+    for index, curve in enumerate(base_curves):
+        free_status = getattr(curve, "dofs_free_status", None)
+        if free_status is not None and not np.all(free_status):
+            raise ValueError(
+                f"base_curves[{index}] has fixed DOFs; Stage2JAXSpec requires all CurveXYZFourier DOFs free"
+            )
+        full_x = getattr(curve, "full_x", None)
+        if full_x is not None and int(np.size(np.asarray(full_x))) != dof_size:
+            raise ValueError(
+                f"base_curves[{index}] full_x size does not match free dof count {dof_size}"
+            )
+        local_names = getattr(curve, "local_dof_names", None)
+        if local_names is not None and list(local_names) != expected_local_names:
+            raise ValueError(
+                f"base_curves[{index}] DOF layout is not CurveXYZFourier(order={order})"
+            )
     quadpoints = None
     for curve in base_curves:
         points = getattr(curve, "quadpoints", None)
@@ -494,15 +565,12 @@ def stage2_spec_from_simsopt(
         ):
             raise ValueError("every base curve must share the same quadpoints")
     n_quad = int(quadpoints.size)
-    nfp = int(getattr(surface, "nfp"))
-    stellsym = bool(getattr(surface, "stellsym"))
-    if coils is not None:
-        expected = n_basecurves * nfp * (1 + int(stellsym))
-        if len(coils) != expected:
-            raise ValueError(
-                f"coils has {len(coils)} entries; the symmetry expansion of "
-                f"{n_basecurves} base curves gives {expected}"
-            )
+    raw_nfp = getattr(surface, "nfp")
+    nfp = _require_count("nfp", raw_nfp, 1, 64)
+    raw_stellsym = getattr(surface, "stellsym")
+    if not isinstance(raw_stellsym, (bool, np.bool_)):
+        raise ValueError(f"surface.stellsym must be a bool; got {raw_stellsym!r}")
+    stellsym = bool(raw_stellsym)
     surface_gamma = _require_finite("surface_gamma", surface.gamma())
     if surface_gamma.ndim != 3 or surface_gamma.shape[2] != 3:
         raise ValueError("surface.gamma() must have shape (n_phi, n_theta, 3)")
@@ -520,20 +588,20 @@ def stage2_spec_from_simsopt(
     curve_dofs = [
         _require_finite("curve dofs", curve.x).reshape(-1) for curve in base_curves
     ]
-    angles = (
-        2.0
-        * np.pi
-        * quadpoints[:, None]
-        * np.arange(1, order + 1, dtype=float)[None, :]
-    )
+    modes = np.arange(1, order + 1, dtype=float)
+    angles = 2.0 * np.pi * quadpoints[:, None] * modes[None, :]
     sines = np.sin(angles)
     cosines = np.cos(angles)
+    freqs = 2.0 * np.pi * modes
+    base_gammas = []
     for index, (curve, dofs) in enumerate(zip(base_curves, curve_dofs)):
         coeffs = dofs.reshape(3, 2 * order + 1)
+        sin_c = coeffs[:, 1 : 2 * order : 2]
+        cos_c = coeffs[:, 2 : 2 * order + 1 : 2]
         expected_gamma = (
             coeffs[:, 0][None, :]
-            + sines @ coeffs[:, 1 : 2 * order : 2].T
-            + cosines @ coeffs[:, 2 : 2 * order + 1 : 2].T
+            + sines @ sin_c.T
+            + cosines @ cos_c.T
         )
         actual_gamma = _require_finite("curve gamma", curve.gamma())
         if actual_gamma.shape != expected_gamma.shape or not np.allclose(
@@ -542,6 +610,20 @@ def stage2_spec_from_simsopt(
             raise ValueError(
                 f"base_curves[{index}] geometry does not match CurveXYZFourier(order={order}) dofs"
             )
+        gammadash_getter = getattr(curve, "gammadash", None)
+        if gammadash_getter is not None:
+            expected_dash = (
+                (cosines * freqs[None, :]) @ sin_c.T
+                - (sines * freqs[None, :]) @ cos_c.T
+            )
+            actual_dash = _require_finite("curve gammadash", gammadash_getter())
+            if actual_dash.shape != expected_dash.shape or not np.allclose(
+                actual_dash, expected_dash, rtol=1e-9, atol=1e-11
+            ):
+                raise ValueError(
+                    f"base_curves[{index}] tangent does not match CurveXYZFourier(order={order}) dofs"
+                )
+        base_gammas.append(expected_gamma)
     current_triples = [_current_dof_and_scale(current) for current in currents]
     current_dofs = np.array([item[0] for item in current_triples], dtype=float)
     current_scales = np.array([item[1] for item in current_triples], dtype=float)
@@ -551,16 +633,76 @@ def stage2_spec_from_simsopt(
         [_current_is_free(current) for current in currents], dtype=bool
     )
     seen_free_roots = set()
+    free_root_refs = []
     for index, (is_free, item) in enumerate(zip(free_current_mask, current_triples)):
         if is_free:
             root_obj = item[2]
-            storage_key = id(getattr(root_obj, "dofs", root_obj))
+            storage = getattr(root_obj, "dofs", root_obj)
+            storage_key = id(storage)
             if storage_key in seen_free_roots:
                 raise ValueError(
                     f"currents[{index}] shares an underlying free Current with "
                     "another base coil; Stage2JAXSpec requires independent base currents"
                 )
             seen_free_roots.add(storage_key)
+            free_root_refs.append(storage)
+    if coils is not None:
+        coils_list = list(coils)
+        expected = n_basecurves * nfp * (1 + int(stellsym))
+        if len(coils_list) != expected:
+            raise ValueError(
+                f"coils has {len(coils_list)} entries; the symmetry expansion of "
+                f"{n_basecurves} base curves gives {expected}"
+            )
+        flip_mat = np.diag([1.0, -1.0, -1.0])
+        phys_currents = current_dofs * current_scales
+        expected_pairs = []
+        for period in range(nfp):
+            angle = _TWO_PI * period / nfp
+            rot = np.array(
+                [
+                    [math.cos(angle), -math.sin(angle), 0.0],
+                    [math.sin(angle), math.cos(angle), 0.0],
+                    [0.0, 0.0, 1.0],
+                ],
+                dtype=float,
+            )
+            for flip in ((False, True) if stellsym else (False,)):
+                mat = rot.T @ flip_mat if flip else rot.T
+                sign = -1.0 if flip else 1.0
+                for base_idx in range(n_basecurves):
+                    g_exp = (
+                        base_gammas[base_idx]
+                        if (period == 0 and not flip)
+                        else base_gammas[base_idx] @ mat
+                    )
+                    expected_pairs.append((g_exp, sign * float(phys_currents[base_idx])))
+        unmatched = list(range(len(expected_pairs)))
+        for c_idx, coil in enumerate(coils_list):
+            coil_curve = getattr(coil, "curve", None)
+            coil_curr = getattr(coil, "current", None)
+            if coil_curve is None or coil_curr is None:
+                raise ValueError(
+                    f"coils[{c_idx}] must expose .curve and .current"
+                )
+            c_gamma = _require_finite("coil gamma", coil_curve.gamma())
+            c_val = _current_value(coil_curr)
+            matched_pos = None
+            for pos, exp_i in enumerate(unmatched):
+                exp_gamma, exp_curr = expected_pairs[exp_i]
+                if (
+                    c_gamma.shape == exp_gamma.shape
+                    and np.isclose(c_val, exp_curr, rtol=1e-9, atol=1e-11)
+                    and np.allclose(c_gamma, exp_gamma, rtol=1e-9, atol=1e-11)
+                ):
+                    matched_pos = pos
+                    break
+            if matched_pos is None:
+                raise ValueError(
+                    f"coils[{c_idx}] does not match the symmetry expansion of "
+                    "(base_curves, currents, nfp, stellsym)"
+                )
+            unmatched.pop(matched_pos)
     x0 = np.concatenate(
         curve_dofs + [current_dofs[free_current_mask]]
     )
@@ -599,11 +741,15 @@ def _smooth_distance(distance, temperature):
 
 
 def _pair_distances(left, right):
-    """Return sampled distances with a zero derivative at coincident points."""
+    """Return sampled distances with a zero derivative at coincident points,
+    avoiding unscaled squaring underflow/overflow."""
     difference = left[:, None, :] - right[None, :, :]
-    squared = jnp.sum(difference * difference, axis=-1)
-    positive = squared > 0.0
-    return jnp.where(positive, jnp.sqrt(jnp.where(positive, squared, 1.0)), 0.0)
+    nonzero = jnp.any(difference != 0.0, axis=-1)
+    safe_diff = jnp.where(nonzero[..., None], difference, 1.0)
+    dist = jnp.hypot(
+        jnp.hypot(safe_diff[..., 0], safe_diff[..., 1]), safe_diff[..., 2]
+    )
+    return jnp.where(nonzero, dist, 0.0)
 
 
 def _weighted_soft_min(distance_blocks, weights, temperature):
@@ -832,28 +978,43 @@ class Stage2JAXEvaluator:
         return 0.5 * jnp.sum(b_normal * b_normal * normal_norm) / point_count
 
     def _base_terms(self, x):
+        spec = self.spec
         gamma, gammadash, gammadashdash, currents = self._base_geometry(x)
         gammas, dashes, expanded_currents = self._expand_symmetries(
             gamma, gammadash, currents
         )
         b_field = self._biot_savart(gammas, dashes, expanded_currents)
-        lengths = jnp.mean(
-            jnp.linalg.norm(gammadash, axis=-1), axis=-1
+        need_lengths = (
+            spec.length_weight != 0.0
+            or spec.total_length_threshold is not None
         )
-        cross = jnp.cross(gammadash, gammadashdash)
-        speed_sq = jnp.sum(gammadash * gammadash, axis=-1)
-        arc_length = jnp.sqrt(speed_sq)
-        # Scale cross by speed_sq before squaring so large-radius curves never
-        # overflow speed_sq**3 while keeping inflection derivatives finite.
-        cross_over_speed_sq = cross / speed_sq[..., None]
-        cross_ratio_sq = jnp.sum(
-            cross_over_speed_sq * cross_over_speed_sq, axis=-1
+        lengths = (
+            jnp.mean(jnp.linalg.norm(gammadash, axis=-1), axis=-1)
+            if need_lengths
+            else jnp.zeros((spec.n_basecurves,), dtype=gamma.dtype)
         )
-        curvature_sq = cross_ratio_sq / speed_sq
-        curvature = jnp.sqrt(jnp.maximum(cross_ratio_sq, 0.0)) / arc_length
-        mean_squared_curvature = jnp.mean(
-            curvature_sq * arc_length, axis=-1
-        ) / jnp.mean(arc_length, axis=-1)
+        need_curv = (
+            spec.curvature_threshold is not None
+            or spec.msc_threshold is not None
+        )
+        if need_curv:
+            cross = jnp.cross(gammadash, gammadashdash)
+            speed_sq = jnp.sum(gammadash * gammadash, axis=-1)
+            arc_length = jnp.sqrt(speed_sq)
+            # Scale cross by speed_sq before squaring so large-radius curves never
+            # overflow speed_sq**3 while keeping inflection derivatives finite.
+            cross_over_speed_sq = cross / speed_sq[..., None]
+            cross_ratio_sq = jnp.sum(
+                cross_over_speed_sq * cross_over_speed_sq, axis=-1
+            )
+            curvature_sq = cross_ratio_sq / speed_sq
+            curvature = jnp.sqrt(jnp.maximum(cross_ratio_sq, 0.0)) / arc_length
+            mean_squared_curvature = jnp.mean(
+                curvature_sq * arc_length, axis=-1
+            ) / jnp.mean(arc_length, axis=-1)
+        else:
+            curvature = jnp.zeros((spec.n_basecurves, spec.n_quad), dtype=gamma.dtype)
+            mean_squared_curvature = jnp.zeros((spec.n_basecurves,), dtype=gamma.dtype)
         return (
             gamma,
             gammadash,
@@ -881,7 +1042,10 @@ class Stage2JAXEvaluator:
             _msc,
             b_field,
         ) = self._base_terms(x)
-        return self._flux(b_field) + spec.length_weight * jnp.sum(lengths)
+        flux_val = self._flux(b_field)
+        if spec.length_weight == 0.0:
+            return flux_val
+        return flux_val + spec.length_weight * jnp.sum(lengths)
 
     def _coil_pair_distances(self, gammas, pair_indices):
         return [_pair_distances(gammas[first], gammas[second])
@@ -1107,10 +1271,12 @@ class Stage2JAXEvaluator:
             value, grad = jax.value_and_grad(self._scaled_phr_value)(
                 z, scales, multipliers, penalty, reference
             )
-            step_nonfinite = jnp.logical_not(
-                jnp.isfinite(value) & jnp.all(jnp.isfinite(grad))
-            )
             grad_norm_sq = jnp.sum(grad * grad)
+            step_nonfinite = jnp.logical_not(
+                jnp.isfinite(value)
+                & jnp.all(jnp.isfinite(grad))
+                & jnp.isfinite(grad_norm_sq)
+            )
             dz = z - prev_z
             dg = grad - prev_grad
             sy = jnp.sum(dz * dg)

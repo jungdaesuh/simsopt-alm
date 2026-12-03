@@ -13,6 +13,7 @@ from simsopt.geo import CurveXYZFourier
 
 from simsopt_alm import continuation
 from simsopt_alm.continuation import (
+    ContinuationResult,
     ContinuationStage,
     StageResult,
     anneal_temperature_schedule,
@@ -581,3 +582,53 @@ def test_continuation_validates_callback_results(field, value):
     outcome[field] = value
     with pytest.raises(ValueError, match=field):
         run_continuation([stage], [0.0], lambda *args: outcome)
+
+
+def test_transfer_with_temporary_dofs_property_does_not_collide():
+    class _TempDofsCurve:
+        def __init__(self, order, x):
+            self.order = order
+            self.x = np.array(x, dtype=float)
+
+        @property
+        def dofs(self):
+            return object()
+
+    srcs = [_TempDofsCurve(1, np.arange(9, dtype=float)), _TempDofsCurve(1, np.arange(9, dtype=float) + 1.0)]
+    dsts = [_TempDofsCurve(1, np.zeros(9)), _TempDofsCurve(1, np.zeros(9))]
+    transfer_curve_and_current_dofs(srcs, dsts)
+    assert_array_equal(dsts[0].x, srcs[0].x)
+    assert_array_equal(dsts[1].x, srcs[1].x)
+
+
+def test_continuation_domain_guards_and_zero_eval_stage():
+    stage = ContinuationStage("s0", 1, 1e-2)
+    with pytest.raises(ValueError, match="max_violation"):
+        StageResult(stage, np.array([0.0]), 1.0, -0.1, None, 1, 0.1, True, "ok")
+    with pytest.raises(ValueError, match="multipliers"):
+        StageResult(stage, np.array([0.0]), 1.0, 0.0, np.array([-1.0]), 1, 0.1, True, "ok")
+    with pytest.raises(ValueError, match="objective"):
+        StageResult(stage, np.array([0.0]), True, 0.0, None, 1, 0.1, True, "ok")
+    with pytest.raises(ValueError, match="max_violation"):
+        ContinuationResult(np.array([0.0]), 1.0, -1.0, True, 0, 0.0, ())
+    with pytest.raises(ValueError, match="temperature"):
+        anneal_temperature_schedule(True, True, 2)
+    with pytest.raises(ValueError, match="temperature"):
+        anneal_temperature_schedule("1e-2", "1e-3", 2)
+    with pytest.raises(ValueError, match="initial_multipliers"):
+        run_continuation([stage], [0.0], lambda *a: None, initial_multipliers=[-1.0])
+
+    cr = ContinuationResult(np.array([0.0]), 1.0, 0.0, np.bool_(True), 0, 0.0, ())
+    assert cr.success is True
+
+    s0 = ContinuationStage("s0", 1, 1e-2, max_evals=2)
+    s1 = ContinuationStage("s1", 1, 1e-3, max_evals=0)
+    res = run_continuation(
+        [s0, s1],
+        [0.0],
+        lambda st, x, m, b: _stage_output(x, n_evals=b),
+        total_eval_budget=2,
+    )
+    assert len(res.stages) == 2
+    assert res.success is True
+    assert res.total_evals == 2

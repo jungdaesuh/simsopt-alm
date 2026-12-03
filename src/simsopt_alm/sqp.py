@@ -22,7 +22,16 @@ from numbers import Integral, Real
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.optimize import linprog, lsq_linear, minimize, nnls
+from scipy.optimize import (
+    Bounds,
+    LinearConstraint,
+    linprog,
+    lsq_linear,
+    milp,
+    minimize,
+    nnls,
+)
+from scipy.sparse import csc_matrix
 
 from ._src.alm_math import _bound_projected_gradient
 from ._src.problem.physics import ALMPhysics
@@ -31,6 +40,10 @@ from .adaptive import (
     AdaptiveALMResult,
     AdaptiveALMSettings,
     _hard_channels,
+    _is_real_scalar,
+    _is_strict_int,
+    _normalize_base_bounds,
+    _real_array,
     _run_topological_check,
     _validate_constraint_margins as _validate_margins,
     _validate_constraint_names,
@@ -53,6 +66,8 @@ _TINY = 1e-14
 
 
 def _finite_float(name: str, value) -> float:
+    if not _is_real_scalar(value):
+        raise ValueError(f"{name} must be a finite real number")
     value_f = float(value)
     if not np.isfinite(value_f):
         raise ValueError(f"{name} must be finite")
@@ -60,7 +75,7 @@ def _finite_float(name: str, value) -> float:
 
 
 def _finite_int(name: str, value, minimum: Optional[int] = None) -> int:
-    if isinstance(value, bool) or not isinstance(value, Integral):
+    if not _is_strict_int(value):
         raise ValueError(f"{name} must be an integer")
     value_i = int(value)
     if minimum is not None and value_i < minimum:
@@ -112,11 +127,9 @@ class KKTWitness:
     active_indices: Tuple[int, ...]
 
     def __post_init__(self) -> None:
-        multipliers = np.array(self.multipliers, dtype=float, copy=True)
+        multipliers = _real_array("KKTWitness.multipliers", self.multipliers)
         if multipliers.ndim != 1:
             raise ValueError("KKTWitness.multipliers must be one-dimensional")
-        if not np.all(np.isfinite(multipliers)):
-            raise ValueError("KKTWitness.multipliers must be finite")
         if np.any(multipliers < 0.0):
             raise ValueError("KKTWitness.multipliers must be nonnegative")
         multipliers.setflags(write=False)
@@ -158,16 +171,21 @@ class SQPSettings:
     max_objective_drift: Optional[float] = None
 
     def __post_init__(self) -> None:
-        _finite_int("SQPSettings.max_outer_steps", self.max_outer_steps, 1)
-        _finite_int(
+        max_outer_steps = _finite_int(
+            "SQPSettings.max_outer_steps", self.max_outer_steps, 1
+        )
+        slsqp_maxiter_per_step = _finite_int(
             "SQPSettings.slsqp_maxiter_per_step",
             self.slsqp_maxiter_per_step,
             1,
         )
-        if self.max_physics_evals is not None:
-            _finite_int(
+        max_physics_evals = (
+            None
+            if self.max_physics_evals is None
+            else _finite_int(
                 "SQPSettings.max_physics_evals", self.max_physics_evals, 1
             )
+        )
         radius_init = _positive_float(
             "SQPSettings.trust_radius_init", self.trust_radius_init
         )
@@ -195,21 +213,56 @@ class SQPSettings:
         )
         if grow <= 1.0:
             raise ValueError("SQPSettings.trust_radius_grow must be > 1")
-        if self.global_step_box is not None:
-            _positive_float("SQPSettings.global_step_box", self.global_step_box)
-        _positive_float("SQPSettings.feasibility_tol", self.feasibility_tol)
-        _positive_float("SQPSettings.stationarity_tol", self.stationarity_tol)
-        _positive_float("SQPSettings.slsqp_ftol", self.slsqp_ftol)
-        _positive_float(
+        global_step_box = (
+            None
+            if self.global_step_box is None
+            else _positive_float(
+                "SQPSettings.global_step_box", self.global_step_box
+            )
+        )
+        feasibility_tol = _positive_float(
+            "SQPSettings.feasibility_tol", self.feasibility_tol
+        )
+        stationarity_tol = _positive_float(
+            "SQPSettings.stationarity_tol", self.stationarity_tol
+        )
+        slsqp_ftol = _positive_float(
+            "SQPSettings.slsqp_ftol", self.slsqp_ftol
+        )
+        objective_scale_floor = _positive_float(
             "SQPSettings.objective_scale_floor", self.objective_scale_floor
         )
         if type(self.dynamic_objective_scale) is not bool:
             raise ValueError("SQPSettings.dynamic_objective_scale must be bool")
-        _nonnegative_float("SQPSettings.merit_penalty", self.merit_penalty)
-        if self.max_objective_drift is not None:
-            _nonnegative_float(
+        merit_penalty = _nonnegative_float(
+            "SQPSettings.merit_penalty", self.merit_penalty
+        )
+        max_objective_drift = (
+            None
+            if self.max_objective_drift is None
+            else _nonnegative_float(
                 "SQPSettings.max_objective_drift", self.max_objective_drift
             )
+        )
+        object.__setattr__(self, "max_outer_steps", max_outer_steps)
+        object.__setattr__(
+            self, "slsqp_maxiter_per_step", slsqp_maxiter_per_step
+        )
+        object.__setattr__(self, "max_physics_evals", max_physics_evals)
+        object.__setattr__(self, "trust_radius_init", radius_init)
+        object.__setattr__(self, "trust_radius_min", radius_min)
+        object.__setattr__(self, "trust_radius_max", radius_max)
+        object.__setattr__(self, "trust_radius_shrink", shrink)
+        object.__setattr__(self, "trust_radius_grow", grow)
+        object.__setattr__(self, "global_step_box", global_step_box)
+        object.__setattr__(self, "feasibility_tol", feasibility_tol)
+        object.__setattr__(self, "stationarity_tol", stationarity_tol)
+        object.__setattr__(self, "slsqp_ftol", slsqp_ftol)
+        object.__setattr__(
+            self, "objective_scale_floor", objective_scale_floor
+        )
+        object.__setattr__(self, "merit_penalty", merit_penalty)
+        object.__setattr__(self, "max_objective_drift", max_objective_drift)
 
 
 @set_module("simsopt_alm.sqp")
@@ -299,29 +352,308 @@ def _validate_witness_bounds(base_bounds, dimension: int, x):
         return None
     if x is None:
         raise ValueError("x is required when base_bounds is given")
-    x_array = np.asarray(x, dtype=float).reshape(-1)
+    x_array = _real_array("x", x).reshape(-1)
     if x_array.size != dimension:
         raise ValueError("x length must match base_grad")
-    if len(base_bounds) != dimension:
-        raise ValueError("base_bounds length must match base_grad")
-    bounds = []
-    for index, pair in enumerate(base_bounds):
-        if len(pair) != 2:
-            raise ValueError("base_bounds[%d] must be a (lower, upper) pair" % index)
-        lower, upper = pair
-        lower_f = -np.inf if lower is None else float(lower)
-        upper_f = np.inf if upper is None else float(upper)
-        if np.isnan(lower_f) or np.isnan(upper_f):
-            raise ValueError("base_bounds[%d] must not be NaN" % index)
-        if lower_f > upper_f:
-            raise ValueError("base_bounds[%d] has lower > upper" % index)
-        bounds.append(
-            (
-                None if lower_f == -np.inf else lower_f,
-                None if upper_f == np.inf else upper_f,
-            )
+    normalized = _normalize_base_bounds(base_bounds, dimension)
+    bounds = [
+        (
+            None if lower_f == -np.inf else lower_f,
+            None if upper_f == np.inf else upper_f,
         )
+        for lower_f, upper_f in normalized
+    ]
     return x_array, bounds
+
+
+def _milp_bound_projected_candidates(
+    grad: np.ndarray,
+    active_constraint_matrix: np.ndarray,
+    constraint_slack: np.ndarray,
+    lo_diff: np.ndarray,
+    hi_diff: np.ndarray,
+    stationarity_tol: Optional[float],
+    complementarity_tol: Optional[float],
+) -> List[np.ndarray]:
+    """Solve exact row-normalized HiGHS MILPs for bound-projected KKT multipliers.
+
+    Models ``clip(grad + A u, lo_diff, hi_diff)`` with binary clipping indicators
+    on every finite near-bound coordinate and a 7-tangent L2-squared epigraph on
+    interior residuals, subject to ``u >= 0`` and ``slack @ u <= complementarity_tol``.
+    """
+    n, m = active_constraint_matrix.shape
+    if n == 0 or m == 0:
+        return []
+    if np.any(lo_diff > 0.0) or np.any(hi_diff < 0.0):
+        return []
+    has_near_hi = np.isfinite(hi_diff) & (hi_diff > 0.0)
+    has_near_lo = np.isfinite(lo_diff) & (lo_diff < 0.0)
+    if not (np.any(has_near_hi) or np.any(has_near_lo)):
+        return []
+
+    fin_b = np.concatenate([hi_diff[has_near_hi], -lo_diff[has_near_lo]])
+    if stationarity_tol is not None and stationarity_tol > 0.0:
+        r_scale = float(stationarity_tol)
+    elif fin_b.size > 0:
+        r_scale = float(np.median(fin_b))
+    else:
+        g_norm_tmp = float(np.linalg.norm(grad))
+        r_scale = g_norm_tmp if g_norm_tmp > 1e-30 else 1.0
+    r_scale = max(r_scale, 1e-30)
+
+    with np.errstate(over="ignore"):
+        lo_s = lo_diff / r_scale
+        hi_s = hi_diff / r_scale
+    col_norms = np.linalg.norm(active_constraint_matrix, axis=0)
+    col_scale = np.where(col_norms > 1e-30, col_norms, 1.0)
+    g_norm = float(np.linalg.norm(grad))
+    u_mag = max(g_norm, r_scale)
+    v_scale = u_mag / col_scale
+    a_phys_v = active_constraint_matrix * v_scale[np.newaxis, :]
+    row_s = np.maximum(
+        np.maximum(np.abs(grad), np.max(np.abs(a_phys_v), axis=1)),
+        r_scale,
+    )
+    slack_s = constraint_slack * v_scale
+    tangent_pts = (0.125, 0.25, 0.5, 0.75, 1.0, 2.0, 4.0, 8.0, 32.0, 128.0)
+
+    def _solve_once(big_m: float) -> Tuple[Optional[np.ndarray], bool]:
+        idx_cur = m
+        z_pos_idx = np.full(n, -1, dtype=int)
+        z_neg_idx = np.full(n, -1, dtype=int)
+        sq_idx = np.full(n, -1, dtype=int)
+        p_idx = np.full(n, -1, dtype=int)
+        q_idx = np.full(n, -1, dtype=int)
+        y_hi_idx = np.full(n, -1, dtype=int)
+        y_lo_idx = np.full(n, -1, dtype=int)
+        for i in range(n):
+            hi_fin = bool(np.isfinite(hi_s[i]))
+            lo_fin = bool(np.isfinite(lo_s[i]))
+            if hi_fin and lo_fin and hi_s[i] <= 0.0 and lo_s[i] >= 0.0:
+                continue
+            z_pos_idx[i] = idx_cur
+            idx_cur += 1
+            z_neg_idx[i] = idx_cur
+            idx_cur += 1
+            sq_idx[i] = idx_cur
+            idx_cur += 1
+            if hi_fin:
+                p_idx[i] = idx_cur
+                idx_cur += 1
+                if hi_s[i] > 0.0:
+                    y_hi_idx[i] = idx_cur
+                    idx_cur += 1
+            if lo_fin:
+                q_idx[i] = idx_cur
+                idx_cur += 1
+                if lo_s[i] < 0.0:
+                    y_lo_idx[i] = idx_cur
+                    idx_cur += 1
+        n_vars = idx_cur
+
+        lb = np.zeros(n_vars, dtype=float)
+        ub = np.full(n_vars, np.inf, dtype=float)
+        integrality = np.zeros(n_vars, dtype=int)
+        c_obj = np.zeros(n_vars, dtype=float)
+
+        if complementarity_tol is not None:
+            for j in range(m):
+                if slack_s[j] > 0.0:
+                    ub[j] = complementarity_tol / slack_s[j]
+
+        rows_i: List[int] = []
+        cols_j: List[int] = []
+        vals: List[float] = []
+        con_lb: List[float] = []
+        con_ub: List[float] = []
+        r_id = 0
+
+        def _add_row(entries, lo_v: float, hi_v: float) -> None:
+            nonlocal r_id
+            for col, val in entries:
+                if val != 0.0:
+                    rows_i.append(r_id)
+                    cols_j.append(col)
+                    vals.append(float(val))
+            con_lb.append(float(lo_v))
+            con_ub.append(float(hi_v))
+            r_id += 1
+
+        for i in range(n):
+            if z_pos_idx[i] < 0:
+                continue
+            rs = float(row_s[i])
+            z_coeff = r_scale / rs
+            entries = [
+                (j, float(a_phys_v[i, j]) / rs)
+                for j in range(m)
+                if a_phys_v[i, j] != 0.0
+            ]
+            entries.append((int(z_pos_idx[i]), -z_coeff))
+            entries.append((int(z_neg_idx[i]), z_coeff))
+            c_obj[z_pos_idx[i]] = 1e-4
+            c_obj[z_neg_idx[i]] = 1e-4
+            c_obj[sq_idx[i]] = 1.0
+            for ck in tangent_pts:
+                _add_row(
+                    [
+                        (int(z_pos_idx[i]), 2.0 * ck),
+                        (int(z_neg_idx[i]), 2.0 * ck),
+                        (int(sq_idx[i]), -1.0),
+                    ],
+                    -np.inf,
+                    ck * ck,
+                )
+            if p_idx[i] >= 0:
+                entries.append((int(p_idx[i]), -1.0))
+                if y_hi_idx[i] >= 0:
+                    yi = int(y_hi_idx[i])
+                    hi_si = float(hi_s[i])
+                    integrality[yi] = 1
+                    ub[yi] = 1.0
+                    hi_cap = min(hi_si, 1e3)
+                    c_obj[yi] = hi_cap * hi_cap + 1e-4 * hi_cap
+                    entries.append((yi, -float(hi_diff[i]) / rs))
+                    _add_row([(int(p_idx[i]), 1.0), (yi, -big_m)], -np.inf, 0.0)
+                    ub[z_pos_idx[i]] = hi_si
+                    sz = max(1.0, hi_si)
+                    _add_row(
+                        [(int(z_pos_idx[i]), 1.0 / sz), (yi, hi_si / sz)],
+                        -np.inf,
+                        hi_si / sz,
+                    )
+                else:
+                    ub[z_pos_idx[i]] = 0.0
+            if q_idx[i] >= 0:
+                entries.append((int(q_idx[i]), 1.0))
+                if y_lo_idx[i] >= 0:
+                    yi = int(y_lo_idx[i])
+                    lo_mag = float(-lo_s[i])
+                    integrality[yi] = 1
+                    ub[yi] = 1.0
+                    lo_cap = min(lo_mag, 1e3)
+                    c_obj[yi] = lo_cap * lo_cap + 1e-4 * lo_cap
+                    entries.append((yi, -float(lo_diff[i]) / rs))
+                    _add_row([(int(q_idx[i]), 1.0), (yi, -big_m)], -np.inf, 0.0)
+                    ub[z_neg_idx[i]] = lo_mag
+                    sz = max(1.0, lo_mag)
+                    _add_row(
+                        [(int(z_neg_idx[i]), 1.0 / sz), (yi, lo_mag / sz)],
+                        -np.inf,
+                        lo_mag / sz,
+                    )
+                else:
+                    ub[z_neg_idx[i]] = 0.0
+            if y_hi_idx[i] >= 0 and y_lo_idx[i] >= 0:
+                yhi = int(y_hi_idx[i])
+                ylo = int(y_lo_idx[i])
+                hi_si = float(hi_s[i])
+                lo_mag = float(-lo_s[i])
+                _add_row([(yhi, 1.0), (ylo, 1.0)], -np.inf, 1.0)
+                sz_h = max(1.0, hi_si)
+                _add_row(
+                    [
+                        (int(z_pos_idx[i]), 1.0 / sz_h),
+                        (yhi, hi_si / sz_h),
+                        (ylo, hi_si / sz_h),
+                    ],
+                    -np.inf,
+                    hi_si / sz_h,
+                )
+                sz_l = max(1.0, lo_mag)
+                _add_row(
+                    [
+                        (int(z_neg_idx[i]), 1.0 / sz_l),
+                        (yhi, lo_mag / sz_l),
+                        (ylo, lo_mag / sz_l),
+                    ],
+                    -np.inf,
+                    lo_mag / sz_l,
+                )
+            _add_row(entries, -float(grad[i]) / rs, -float(grad[i]) / rs)
+
+        if complementarity_tol is not None and np.any(slack_s > 0.0):
+            c_sc = complementarity_tol if complementarity_tol > 1e-30 else 1.0
+            _add_row(
+                [
+                    (j, float(slack_s[j]) / c_sc)
+                    for j in range(m)
+                    if slack_s[j] > 0.0
+                ],
+                -np.inf,
+                complementarity_tol / c_sc,
+            )
+
+        if stationarity_tol is not None:
+            cap_entries = []
+            cap_scale = (
+                stationarity_tol * stationarity_tol
+                if stationarity_tol > 1e-150
+                else 1.0
+            )
+            for i in range(n):
+                if y_hi_idx[i] >= 0:
+                    if hi_diff[i] > stationarity_tol * (1.0 + 1e-12):
+                        ub[y_hi_idx[i]] = 0.0
+                    else:
+                        cap_entries.append(
+                            (int(y_hi_idx[i]), (float(hi_diff[i]) ** 2) / cap_scale)
+                        )
+                if y_lo_idx[i] >= 0:
+                    if -lo_diff[i] > stationarity_tol * (1.0 + 1e-12):
+                        ub[y_lo_idx[i]] = 0.0
+                    else:
+                        cap_entries.append(
+                            (int(y_lo_idx[i]), (float(lo_diff[i]) ** 2) / cap_scale)
+                        )
+            if cap_entries:
+                _add_row(cap_entries, -np.inf, 1.0 + 1e-9)
+
+        if r_id == 0:
+            return None, False
+        a_csc = csc_matrix((vals, (rows_i, cols_j)), shape=(r_id, n_vars))
+        try:
+            res = milp(
+                c=c_obj,
+                integrality=integrality,
+                bounds=Bounds(lb, ub),
+                constraints=LinearConstraint(a_csc, con_lb, con_ub),
+                options={"time_limit": 0.5, "mip_rel_gap": 1e-9},
+            )
+        except (RuntimeError, ValueError):
+            return None, True
+        if not (res.success and res.x is not None):
+            return None, True
+        u_sol = np.maximum(0.0, np.asarray(res.x[:m], dtype=float) * v_scale)
+        pq_indices = np.concatenate(
+            [p_idx[y_hi_idx >= 0], q_idx[y_lo_idx >= 0]]
+        )
+        hit_big_m = bool(
+            pq_indices.size > 0
+            and float(np.max(res.x[pq_indices])) >= 0.85 * big_m
+        )
+        return u_sol, hit_big_m
+
+    candidates: List[np.ndarray] = []
+    for step_idx, big_m in enumerate((50.0, 1e4, 1e7)):
+        u_cand, hit_m = _solve_once(big_m)
+        if u_cand is not None:
+            candidates.append(u_cand)
+            r_cand = grad + active_constraint_matrix @ u_cand
+            stat_cand = float(np.linalg.norm(np.clip(r_cand, lo_diff, hi_diff)))
+            comp_cand = float(np.dot(constraint_slack, u_cand))
+            if (
+                stationarity_tol is not None
+                and stat_cand <= stationarity_tol
+                and (
+                    complementarity_tol is None
+                    or comp_cand <= complementarity_tol
+                )
+            ):
+                break
+        if step_idx == 1 and not hit_m and u_cand is not None:
+            break
+    return candidates
 
 
 @set_module("simsopt_alm.sqp")
@@ -729,7 +1061,6 @@ def nonnegative_kkt_witness(
             # Active-set lsq_linear polish handles extreme row anisotropy where
             # SLSQP's identity-initialized BFGS stalls on tiny interior gradients.
             v_pol = np.where(v_scale > 0.0, u_cand / v_scale, 0.0)
-            lb_pol = np.zeros(n_active, dtype=float)
             ub_pol = (
                 ub_v.copy()
                 if complementarity_tol is not None
@@ -747,6 +1078,10 @@ def nonnegative_kkt_witness(
                 b_sub = -g_scaled[interior_pol]
                 b_norm = float(np.linalg.norm(b_sub))
                 if b_norm <= 1e-300:
+                    v_next = np.zeros(n_active, dtype=float)
+                    if _proj_obj(v_next) < _proj_obj(v_pol):
+                        v_pol = v_next
+                        u_cand = v_pol * v_scale
                     break
                 col_norms = np.linalg.norm(a_sub, axis=0)
                 col_scale = np.where(col_norms > 1e-300, col_norms, 1.0)
@@ -863,142 +1198,40 @@ def nonnegative_kkt_witness(
                 ):
                     u_proj, stat_proj, comp_proj = cand_u, cand_s, cand_c
         stat_target = 0.0 if stationarity_tol is None else stationarity_tol
-        for _sweep in range(2):
-            if stat_proj <= stat_target and (
-                complementarity_tol is None or comp_proj <= complementarity_tol
-            ):
-                break
-            improved_in_sweep = False
-            for j in range(n_active):
-                r_cur = g_scaled + a_scaled @ np.where(
-                    v_scale > 0.0, u_proj / v_scale, 0.0
-                )
-                clipped_hi = np.flatnonzero(r_cur > hi_scaled)
-                clipped_lo = np.flatnonzero(r_cur < lo_scaled)
-                col_j = a_scaled[:, j]
-                cand_steps = []
-                for idx in clipped_hi:
-                    if col_j[idx] < -1e-15:
-                        cand_steps.append(-r_cur[idx] / col_j[idx])
-                for idx in clipped_lo:
-                    if col_j[idx] > 1e-15:
-                        cand_steps.append(-r_cur[idx] / col_j[idx])
-                if not cand_steps:
-                    continue
-                seed_v = np.where(v_scale > 0.0, u_proj / v_scale, 0.0)
-                seed_v[j] += float(min(cand_steps))
-                u_esc, stat_esc, comp_esc = _run_proj_from(seed_v)
-                esc_ok = (
-                    (stationarity_tol is None or stat_esc <= stationarity_tol)
-                    and (
-                        complementarity_tol is None
-                        or comp_esc <= complementarity_tol
-                    )
-                )
-                cur_ok = (
-                    (stationarity_tol is None or stat_proj <= stationarity_tol)
-                    and (
-                        complementarity_tol is None
-                        or comp_proj <= complementarity_tol
-                    )
-                )
-                if (esc_ok and not cur_ok) or (
-                    esc_ok == cur_ok
-                    and (stat_esc, comp_esc) < (stat_proj, comp_proj)
+        if stat_proj > stat_target or (
+            complementarity_tol is not None and comp_proj > complementarity_tol
+        ):
+            milp_candidates = _milp_bound_projected_candidates(
+                grad,
+                active_constraint_matrix,
+                constraint_slack,
+                lo_diff,
+                hi_diff,
+                stationarity_tol,
+                complementarity_tol,
+            )
+            for u_milp in milp_candidates:
+                u_milp_proj = u_milp.copy()
+                if complementarity_tol is not None:
+                    pos_c = constraint_slack > 0.0
+                    s_m = float(np.dot(constraint_slack, u_milp_proj))
+                    if s_m > complementarity_tol and s_m > 0.0:
+                        sc = np.nextafter(complementarity_tol / s_m, 0.0)
+                        u_milp_proj[pos_c] *= max(0.0, float(sc))
+                        if float(np.dot(constraint_slack, u_milp_proj)) > complementarity_tol:
+                            u_milp_proj[pos_c] *= 1.0 - 1e-14
+                s_m0, c_m0 = _metrics(u_milp_proj)
+                v_seed_m = np.where(v_scale > 0.0, u_milp_proj / v_scale, 0.0)
+                u_mp, s_mp, c_mp = _run_proj_from(v_seed_m)
+                for cand_u, cand_s, cand_c in (
+                    (u_milp_proj, s_m0, c_m0),
+                    (u_mp, s_mp, c_mp),
                 ):
-                    u_proj, stat_proj, comp_proj = u_esc, stat_esc, comp_esc
-                    improved_in_sweep = True
-                    if esc_ok:
-                        break
-            if not improved_in_sweep:
-                break
-
-        if stat_proj > stat_target:
-            # Coupled multi-constraint escape from u=0: solve an LP to pull
-            # every enterable clipped coordinate simultaneously into [lo, hi].
-            r_init = g_scaled
-            ent_hi = np.flatnonzero(
-                (r_init > hi_scaled) & np.any(a_scaled < -1e-15, axis=1)
-            )
-            ent_lo = np.flatnonzero(
-                (r_init < lo_scaled) & np.any(a_scaled > 1e-15, axis=1)
-            )
-            ent_hi_all = np.flatnonzero(
-                np.isfinite(hi_scaled)
-                & ((r_init > hi_scaled) | np.any(a_scaled > 1e-15, axis=1))
-            )
-            ent_lo_all = np.flatnonzero(
-                np.isfinite(lo_scaled)
-                & ((r_init < lo_scaled) | np.any(a_scaled < -1e-15, axis=1))
-            )
-            if (
-                ent_hi.size > 0
-                or ent_lo.size > 0
-                or ent_hi_all.size > 0
-                or ent_lo_all.size > 0
-            ):
-                def _solve_ent_lp(hi_idx: np.ndarray, lo_idx: np.ndarray):
-                    lp_rows = []
-                    lp_rhs_zero = []
-                    lp_rhs_box = []
-                    if hi_idx.size > 0:
-                        lp_rows.append(a_scaled[hi_idx])
-                        lp_rhs_zero.append(-g_scaled[hi_idx])
-                        lp_rhs_box.append(hi_scaled[hi_idx] - g_scaled[hi_idx])
-                        unbounded_lo = hi_idx[~np.isfinite(lo_scaled[hi_idx])]
-                        if unbounded_lo.size > 0:
-                            lp_rows.append(-a_scaled[unbounded_lo])
-                            lp_rhs_zero.append(g_scaled[unbounded_lo])
-                            lp_rhs_box.append(g_scaled[unbounded_lo])
-                    if lo_idx.size > 0:
-                        lp_rows.append(-a_scaled[lo_idx])
-                        lp_rhs_zero.append(g_scaled[lo_idx])
-                        lp_rhs_box.append(g_scaled[lo_idx] - lo_scaled[lo_idx])
-                        unbounded_hi = lo_idx[~np.isfinite(hi_scaled[lo_idx])]
-                        if unbounded_hi.size > 0:
-                            lp_rows.append(a_scaled[unbounded_hi])
-                            lp_rhs_zero.append(-g_scaled[unbounded_hi])
-                            lp_rhs_box.append(-g_scaled[unbounded_hi])
-                    if complementarity_tol is not None and np.any(
-                        constraint_slack > 0.0
-                    ):
-                        comp_row = (slack_scaled / c_scale)[np.newaxis, :]
-                        comp_rhs = np.array(
-                            [complementarity_tol / c_scale], dtype=float
-                        )
-                        lp_rows.append(comp_row)
-                        lp_rhs_zero.append(comp_rhs)
-                        lp_rhs_box.append(comp_rhs)
-                    a_lp = np.vstack(lp_rows)
-                    res_lp = linprog(
-                        np.ones(n_active, dtype=float),
-                        A_ub=a_lp,
-                        b_ub=np.concatenate(lp_rhs_zero),
-                        bounds=proj_bounds,
-                        method="highs",
-                    )
-                    if not (res_lp.success and res_lp.x is not None):
-                        res_lp = linprog(
-                            np.ones(n_active, dtype=float),
-                            A_ub=a_lp,
-                            b_ub=np.concatenate(lp_rhs_box),
-                            bounds=proj_bounds,
-                            method="highs",
-                        )
-                    return res_lp
-
-                def _accept_lp(res_lp) -> bool:
-                    nonlocal u_proj, stat_proj, comp_proj
-                    if not (res_lp.success and res_lp.x is not None):
-                        return False
-                    u_lp, stat_lp, comp_lp = _run_proj_from(
-                        np.asarray(res_lp.x, dtype=float)
-                    )
-                    lp_ok = (
-                        (stationarity_tol is None or stat_lp <= stationarity_tol)
+                    cand_ok = (
+                        (stationarity_tol is None or cand_s <= stationarity_tol)
                         and (
                             complementarity_tol is None
-                            or comp_lp <= complementarity_tol
+                            or cand_c <= complementarity_tol
                         )
                     )
                     cur_ok = (
@@ -1008,286 +1241,11 @@ def nonnegative_kkt_witness(
                             or comp_proj <= complementarity_tol
                         )
                     )
-                    if (lp_ok and not cur_ok) or (
-                        lp_ok == cur_ok
-                        and (stat_lp, comp_lp) < (stat_proj, comp_proj)
+                    if (cand_ok and not cur_ok) or (
+                        cand_ok == cur_ok
+                        and (cand_s, cand_c) < (stat_proj, comp_proj)
                     ):
-                        u_proj, stat_proj, comp_proj = u_lp, stat_lp, comp_lp
-                    return lp_ok
-
-                def _run_ent_search(seed_hi: np.ndarray, seed_lo: np.ndarray) -> bool:
-                    if seed_hi.size == 0 and seed_lo.size == 0:
-                        return False
-                    if _accept_lp(_solve_ent_lp(seed_hi, seed_lo)) and (
-                        stationarity_tol is not None or stat_proj <= stat_target
-                    ):
-                        return True
-                    n_ent = int(seed_hi.size + seed_lo.size)
-                    if n_ent > 1:
-                        lp_budget = min(1024, max(256, 24 * n_ent))
-                        found_ok = False
-                        tested_sets = {(tuple(seed_hi.tolist()), tuple(seed_lo.tolist()))}
-                        drop_cache = {}
-
-                        def _next_drop_candidates(cur_hi, cur_lo):
-                            nonlocal lp_budget
-                            key = (tuple(cur_hi.tolist()), tuple(cur_lo.tolist()))
-                            if key in drop_cache:
-                                return drop_cache[key]
-                            if lp_budget <= 0:
-                                return ([], [], [], np.inf)
-                            s_rows = []
-                            s_rhs = []
-                            s_slack_idx = []
-                            s_weights = []
-                            s_map = []
-                            if cur_hi.size > 0:
-                                for k, idx_hi in enumerate(cur_hi):
-                                    m = len(s_map)
-                                    s_map.append(("hi", int(k)))
-                                    s_weights.append(max(float(hi_diff[idx_hi]), 0.0))
-                                    s_rows.append(a_scaled[idx_hi])
-                                    s_rhs.append(hi_scaled[idx_hi] - g_scaled[idx_hi])
-                                    s_slack_idx.append(m)
-                                    if not np.isfinite(lo_scaled[idx_hi]):
-                                        s_rows.append(-a_scaled[idx_hi])
-                                        s_rhs.append(g_scaled[idx_hi])
-                                        s_slack_idx.append(m)
-                            if cur_lo.size > 0:
-                                for k, idx_lo in enumerate(cur_lo):
-                                    m = len(s_map)
-                                    s_map.append(("lo", int(k)))
-                                    s_weights.append(max(float(-lo_diff[idx_lo]), 0.0))
-                                    s_rows.append(-a_scaled[idx_lo])
-                                    s_rhs.append(g_scaled[idx_lo] - lo_scaled[idx_lo])
-                                    s_slack_idx.append(m)
-                                    if not np.isfinite(hi_scaled[idx_lo]):
-                                        s_rows.append(a_scaled[idx_lo])
-                                        s_rhs.append(-g_scaled[idx_lo])
-                                        s_slack_idx.append(m)
-                            n_slacks = len(s_map)
-                            if n_slacks <= 1:
-                                drop_cache[key] = ([], [], [], np.inf)
-                                return ([], [], [], np.inf)
-                            s_mat = np.zeros((len(s_rows), n_slacks), dtype=float)
-                            s_mat[np.arange(len(s_rows)), s_slack_idx] = -1.0
-                            a_sl = np.hstack([np.vstack(s_rows), s_mat])
-                            b_sl = np.asarray(s_rhs, dtype=float)
-                            if complementarity_tol is not None and np.any(constraint_slack > 0.0):
-                                comp_r = np.concatenate([slack_scaled / c_scale, np.zeros(n_slacks)])
-                                a_sl = np.vstack([a_sl, comp_r[np.newaxis, :]])
-                                b_sl = np.concatenate([b_sl, np.array([complementarity_tol / c_scale])])
-                            w_arr = np.asarray(s_weights, dtype=float)
-                            if stationarity_tol is not None:
-                                w_norm = np.where(
-                                    w_arr > stationarity_tol * (1.0 + 1e-12),
-                                    1e4,
-                                    1.0,
-                                )
-                            else:
-                                w_max = float(np.max(w_arr))
-                                w_norm = (
-                                    np.maximum(w_arr / w_max, 1e-6)
-                                    if w_max > 1e-30
-                                    else np.ones(n_slacks, dtype=float)
-                                )
-                            c_sl = np.concatenate([np.zeros(n_active), w_norm])
-                            sl_res = linprog(
-                                c_sl,
-                                A_ub=a_sl,
-                                b_ub=b_sl,
-                                bounds=list(proj_bounds) + [(0.0, None)] * n_slacks,
-                                method="highs",
-                            )
-                            lp_budget -= 1
-                            if not (sl_res.success and sl_res.x is not None):
-                                drop_cache[key] = ([], [], [], np.inf)
-                                return ([], [], [], np.inf)
-                            slacks = sl_res.x[n_active:]
-                            stat_sl = float(
-                                np.linalg.norm(
-                                    np.clip(
-                                        g_scaled + a_scaled @ sl_res.x[:n_active],
-                                        lo_scaled,
-                                        hi_scaled,
-                                    )
-                                )
-                                * g_scale
-                            )
-                            sorted_idx = np.argsort(-slacks)
-                            all_order = [s_map[m] for m in sorted_idx]
-                            pos_order = [
-                                s_map[m]
-                                for m in sorted_idx
-                                if slacks[m] > 1e-12
-                            ]
-                            if not pos_order:
-                                pos_order = all_order
-                            bound_order = [
-                                s_map[m]
-                                for m in np.lexsort((-slacks, w_arr))
-                            ]
-                            drop_cache[key] = (pos_order, bound_order, all_order, stat_sl)
-                            return (pos_order, bound_order, all_order, stat_sl)
-
-                        def _drop_one(cur_hi, cur_lo, kind, pos):
-                            if kind == "hi":
-                                return np.delete(cur_hi, pos), cur_lo
-                            return cur_hi, np.delete(cur_lo, pos)
-
-                        # Greedy passes handle deep multi-block conflicts in O(depth) LP calls:
-                        # try smallest-clipping-bound-first, largest-slack-first, and
-                        # smallest-positive-slack-first.
-                        for mode, pick_idx in (("bound", 0), ("pos", 0), ("pos", -1)):
-                            if found_ok or lp_budget <= 0:
-                                break
-                            g_hi, g_lo = seed_hi, seed_lo
-                            while (
-                                (g_hi.size + g_lo.size) > 1
-                                and lp_budget > 0
-                                and not found_ok
-                            ):
-                                pos_order, bound_order, _, _ = _next_drop_candidates(
-                                    g_hi, g_lo
-                                )
-                                order = pos_order if mode == "pos" else bound_order
-                                if not order:
-                                    break
-                                kind, pos = order[pick_idx]
-                                nxt_hi, nxt_lo = _drop_one(g_hi, g_lo, kind, pos)
-                                if nxt_hi.size + nxt_lo.size == 0:
-                                    break
-                                key = (tuple(nxt_hi.tolist()), tuple(nxt_lo.tolist()))
-                                if key not in tested_sets:
-                                    tested_sets.add(key)
-                                    lp_budget -= 1
-                                    accepted = _accept_lp(_solve_ent_lp(nxt_hi, nxt_lo))
-                                    if accepted and (
-                                        stationarity_tol is not None
-                                        or stat_proj <= stat_target
-                                    ):
-                                        found_ok = True
-                                        break
-                                g_hi, g_lo = nxt_hi, nxt_lo
-
-                        # Best-first fallback (ordered by clipped stationarity norm) explores
-                        # alternative drop branches without combinatorial FIFO blowup.
-                        if not found_ok and lp_budget > 0:
-                            tie_counter = 0
-                            _, _, _, root_score = _next_drop_candidates(seed_hi, seed_lo)
-                            pq = [(root_score, 0, tie_counter, seed_hi, seed_lo)]
-                            queued_sets = {(tuple(seed_hi.tolist()), tuple(seed_lo.tolist()))}
-                            while pq and lp_budget > 0 and not found_ok:
-                                best_idx = min(range(len(pq)), key=pq.__getitem__)
-                                _, depth, _, cur_hi, cur_lo = pq.pop(best_idx)
-                                _, _, all_order, _ = _next_drop_candidates(cur_hi, cur_lo)
-                                for kind, pos in all_order:
-                                    if lp_budget <= 0:
-                                        break
-                                    nxt_hi, nxt_lo = _drop_one(cur_hi, cur_lo, kind, pos)
-                                    if nxt_hi.size + nxt_lo.size == 0:
-                                        continue
-                                    key = (tuple(nxt_hi.tolist()), tuple(nxt_lo.tolist()))
-                                    res_lp = None
-                                    if key not in tested_sets:
-                                        tested_sets.add(key)
-                                        lp_budget -= 1
-                                        res_lp = _solve_ent_lp(nxt_hi, nxt_lo)
-                                        accepted = _accept_lp(res_lp)
-                                        if accepted and (
-                                            stationarity_tol is not None
-                                            or stat_proj <= stat_target
-                                        ):
-                                            found_ok = True
-                                            break
-                                    if key not in queued_sets and lp_budget > 0:
-                                        queued_sets.add(key)
-                                        if res_lp is not None and res_lp.success and res_lp.x is not None:
-                                            score = float(
-                                                np.linalg.norm(
-                                                    np.clip(
-                                                        g_scaled
-                                                        + a_scaled
-                                                        @ np.asarray(res_lp.x, dtype=float),
-                                                        lo_scaled,
-                                                        hi_scaled,
-                                                    )
-                                                )
-                                                * g_scale
-                                            )
-                                        else:
-                                            _, _, _, score = _next_drop_candidates(
-                                                nxt_hi, nxt_lo
-                                            )
-                                        tie_counter += 1
-                                        pq.append(
-                                            (score, depth + 1, tie_counter, nxt_hi, nxt_lo)
-                                        )
-                        return found_ok
-                    return False
-
-                if not _run_ent_search(ent_hi, ent_lo):
-                    if not (
-                        np.array_equal(ent_hi_all, ent_hi)
-                        and np.array_equal(ent_lo_all, ent_lo)
-                    ):
-                        _run_ent_search(ent_hi_all, ent_lo_all)
-
-        if stat_proj > stat_target:
-            # Fallback ray along summed individual escape steps.
-            r_cur = g_scaled + a_scaled @ v_start
-            clipped_hi = np.flatnonzero(r_cur > hi_scaled)
-            clipped_lo = np.flatnonzero(r_cur < lo_scaled)
-            ray = np.zeros(n_active, dtype=float)
-            for j in range(n_active):
-                col_j = a_scaled[:, j]
-                steps = [
-                    -r_cur[idx] / col_j[idx]
-                    for idx in clipped_hi
-                    if col_j[idx] < -1e-15
-                ] + [
-                    -r_cur[idx] / col_j[idx]
-                    for idx in clipped_lo
-                    if col_j[idx] > 1e-15
-                ]
-                if steps:
-                    ray[j] = float(min(steps))
-            if np.any(ray > 0.0):
-                dr = a_scaled @ ray
-                alphas = [1.0]
-                for idx in clipped_hi:
-                    if dr[idx] < -1e-15:
-                        alphas.append(float(-r_cur[idx] / dr[idx]))
-                for idx in clipped_lo:
-                    if dr[idx] > 1e-15:
-                        alphas.append(float(-r_cur[idx] / dr[idx]))
-                for alpha in sorted(set(alphas)):
-                    if alpha <= 0.0:
-                        continue
-                    u_ray, stat_ray, comp_ray = _run_proj_from(
-                        v_start + alpha * ray
-                    )
-                    ray_ok = (
-                        (stationarity_tol is None or stat_ray <= stationarity_tol)
-                        and (
-                            complementarity_tol is None
-                            or comp_ray <= complementarity_tol
-                        )
-                    )
-                    cur_ok = (
-                        (stationarity_tol is None or stat_proj <= stationarity_tol)
-                        and (
-                            complementarity_tol is None
-                            or comp_proj <= complementarity_tol
-                        )
-                    )
-                    if (ray_ok and not cur_ok) or (
-                        ray_ok == cur_ok
-                        and (stat_ray, comp_ray) < (stat_proj, comp_proj)
-                    ):
-                        u_proj, stat_proj, comp_proj = u_ray, stat_ray, comp_ray
-                        if ray_ok:
-                            break
+                        u_proj, stat_proj, comp_proj = cand_u, cand_s, cand_c
         proj_ok = (
             (stationarity_tol is None or stat_proj <= stationarity_tol)
             and (
@@ -1302,7 +1260,11 @@ def nonnegative_kkt_witness(
                 or comp_best <= complementarity_tol
             )
         )
-        if (proj_ok and not best_ok) or (
+        if (
+            proj_ok
+            and not best_ok
+            and (stationarity_tol is not None or stat_proj <= stat_best)
+        ) or (
             proj_ok == best_ok
             and (stat_proj, comp_proj) < (stat_best, comp_best)
         ):
@@ -1326,21 +1288,11 @@ def _validate_base_bounds(base_bounds, dimension: int):
             np.full(dimension, np.inf, dtype=float),
             None,
         )
+    normalized = _normalize_base_bounds(base_bounds, dimension)
     lower = np.empty(dimension, dtype=float)
     upper = np.empty(dimension, dtype=float)
     witness_bounds = []
-    if len(base_bounds) != dimension:
-        raise ValueError("base_bounds length must match x0")
-    for index, pair in enumerate(base_bounds):
-        if len(pair) != 2:
-            raise ValueError("base_bounds[%d] must be a (lower, upper) pair" % index)
-        lo, hi = pair
-        lo_f = -np.inf if lo is None else float(lo)
-        hi_f = np.inf if hi is None else float(hi)
-        if np.isnan(lo_f) or np.isnan(hi_f):
-            raise ValueError("base_bounds[%d] must not be NaN" % index)
-        if lo_f > hi_f:
-            raise ValueError("base_bounds[%d] has lower > upper" % index)
+    for index, (lo_f, hi_f) in enumerate(normalized):
         lower[index] = lo_f
         upper[index] = hi_f
         witness_bounds.append(
@@ -1405,12 +1357,16 @@ def _prefer_sqp_candidate(
         and not alm_success
     )
     if alm_margined_ok and sqp_margined_ok:
+        if alm_success and not sqp_success:
+            return False
         return bool(sqp_objective < alm_objective or sqp_wins_tie)
     if sqp_margined_ok:
         return True
     if alm_margined_ok:
         return False
     if alm_physical_ok and sqp_physical_ok:
+        if alm_success and not sqp_success:
+            return False
         return bool(sqp_objective < alm_objective or sqp_wins_tie)
     if sqp_physical_ok:
         return True
@@ -1430,15 +1386,17 @@ def _prefer_sqp_candidate(
 def _physics_arrays(physics, dimension: int, count: int) -> Dict[str, object]:
     if not isinstance(physics, ALMPhysics):
         raise TypeError("evaluate_physics must return an ALMPhysics instance")
-    extras = physics.extras
-    if bool(extras.get("nonfinite_evaluation", False)):
-        raise _NonFinitePhysics("evaluate_physics flagged a non-finite evaluation")
-    step_ok = extras.get("search_step_success", True)
-    if step_ok is not None and not bool(step_ok):
-        raise _NonFinitePhysics("evaluate_physics flagged a failed search step")
+    if not _is_real_scalar(physics.base_value):
+        raise ValueError("ALMPhysics.base_value must be a real scalar")
     objective = float(physics.base_value)
-    grad = np.asarray(physics.base_grad, dtype=float)
-    values = np.asarray(physics.constraint_values, dtype=float)
+    grad = _real_array(
+        "ALMPhysics.base_grad", physics.base_grad, allow_nonfinite=True
+    )
+    values = _real_array(
+        "ALMPhysics.constraint_values",
+        physics.constraint_values,
+        allow_nonfinite=True,
+    )
     if grad.ndim != 1 or grad.shape != (dimension,):
         raise ValueError(
             "ALMPhysics.base_grad shape %s does not match (%d,)"
@@ -1451,7 +1409,11 @@ def _physics_arrays(physics, dimension: int, count: int) -> Dict[str, object]:
         )
     rows = []
     for index, raw_grad in enumerate(physics.constraint_grads):
-        row = np.asarray(raw_grad, dtype=float)
+        row = _real_array(
+            "ALMPhysics.constraint_grads[%d]" % index,
+            raw_grad,
+            allow_nonfinite=True,
+        )
         if row.ndim != 1 or row.shape != (dimension,):
             raise ValueError(
                 "ALMPhysics.constraint_grads[%d] shape %s does not match (%d,)"
@@ -1463,15 +1425,51 @@ def _physics_arrays(physics, dimension: int, count: int) -> Dict[str, object]:
             "ALMPhysics.constraint_grads length %d does not match %d names"
             % (len(rows), count)
         )
-    for key in ("hard_signed_constraint_values", "hard_violation_values"):
+    extras = physics.extras
+    if "nonfinite_evaluation" in extras:
+        nf_flag = extras["nonfinite_evaluation"]
+        if not isinstance(nf_flag, (bool, np.bool_)):
+            raise ValueError(
+                "ALMPhysics.extras['nonfinite_evaluation'] must be a bool"
+            )
+    else:
+        nf_flag = False
+    if "search_step_success" in extras:
+        step_ok = extras["search_step_success"]
+        if not isinstance(step_ok, (bool, np.bool_)):
+            raise ValueError(
+                "ALMPhysics.extras['search_step_success'] must be a bool"
+            )
+    else:
+        step_ok = True
+    checked_extras = {}
+    for key in (
+        "hard_signed_constraint_values",
+        "hard_violation_values",
+        "hard_dual_update_values",
+        "surrogate_signed_constraint_values",
+        "feasibility_values",
+        "dual_update_values",
+    ):
         if key in extras:
-            arr = np.asarray(extras[key], dtype=float)
+            arr = _real_array(
+                "extras[%r]" % (key,), extras[key], allow_nonfinite=True
+            )
             if arr.ndim != 1 or arr.shape != (count,):
                 raise ValueError(
                     "extras[%r] shape %s does not match (%d,)"
                     % (key, arr.shape, count)
                 )
+            checked_extras[key] = arr
+
+    if bool(nf_flag):
+        raise _NonFinitePhysics("evaluate_physics flagged a non-finite evaluation")
+    if not bool(step_ok):
+        raise _NonFinitePhysics("evaluate_physics flagged a failed search step")
     hard_values, hard_violation_values, _ = _hard_channels(physics)
+    surrogate_values = checked_extras.get(
+        "surrogate_signed_constraint_values", values
+    )
     finite = (
         np.isfinite(objective)
         and np.all(np.isfinite(grad))
@@ -1479,17 +1477,16 @@ def _physics_arrays(physics, dimension: int, count: int) -> Dict[str, object]:
         and np.all(np.isfinite(hard_values))
         and np.all(np.isfinite(hard_violation_values))
         and all(np.all(np.isfinite(row)) for row in rows)
+        and all(np.all(np.isfinite(arr)) for arr in checked_extras.values())
     )
     if not finite:
         raise _NonFinitePhysics("evaluation is not finite")
-    hard_max_violation = max(
-        _max_violation(hard_values),
-        _max_violation(hard_violation_values),
-    )
+    hard_max_violation = _max_violation(hard_violation_values)
     return {
         "objective": objective,
         "grad": grad,
         "values": values,
+        "surrogate_values": surrogate_values,
         "hard_values": hard_values,
         "hard_violation_values": hard_violation_values,
         "hard_max_violation": hard_max_violation,
@@ -1540,15 +1537,12 @@ def minimize_boxed_sqp(
     if not callable(evaluate_physics):
         raise TypeError("evaluate_physics must be callable")
 
-    x0_array = np.asarray(x0, dtype=float)
+    x0_array = _real_array("x0", x0)
     if x0_array.ndim != 1:
         raise ValueError("x0 must be one-dimensional")
-    x0_array = x0_array.reshape(-1)
     dimension = x0_array.size
     if not 1 <= dimension <= 10000:
         raise ValueError("x0 dimension must be in [1, 10000]")
-    if not np.all(np.isfinite(x0_array)):
-        raise ValueError("x0 must be finite")
 
     names_tuple = _validate_constraint_names(constraint_names)
     names = list(names_tuple)
@@ -1557,10 +1551,10 @@ def minimize_boxed_sqp(
     if variable_scales is None:
         scales = np.ones(dimension, dtype=float)
     else:
-        scales = np.asarray(variable_scales, dtype=float).reshape(-1)
-        if scales.size != dimension:
-            raise ValueError("variable_scales length must match x0")
-        if not np.all(np.isfinite(scales)) or np.any(scales <= 0.0):
+        scales = _real_array("variable_scales", variable_scales)
+        if scales.ndim != 1 or scales.shape != (dimension,):
+            raise ValueError("variable_scales must be a 1D vector matching x0")
+        if np.any(scales <= 0.0):
             raise ValueError("variable_scales must be finite and positive")
     scales = scales.astype(float, copy=True)
 
@@ -1583,25 +1577,42 @@ def minimize_boxed_sqp(
         raise ValueError("inner_callback must be callable or None")
 
     x0_projected = np.clip(x0_array, base_lo, base_hi)
-    z0 = x0_projected / scales
-    base_lo_z = base_lo / scales
-    base_hi_z = base_hi / scales
+    with np.errstate(over="ignore"):
+        z0 = x0_projected / scales
+        base_lo_z = base_lo / scales
+        base_hi_z = base_hi / scales
+    if not np.all(np.isfinite(z0)):
+        raise ValueError("x0 overflowed to a non-finite value after coordinate scaling")
+    if np.any(np.isfinite(base_lo) & ~np.isfinite(base_lo_z)) or np.any(
+        np.isfinite(base_hi) & ~np.isfinite(base_hi_z)
+    ):
+        raise ValueError("base_bounds overflowed after coordinate scaling")
     smooth_idx_arr = np.asarray(smooth_indices, dtype=int)
     smooth_margins_arr = (
         margins[smooth_idx_arr] if smooth_idx_arr.size > 0 else np.zeros(0, dtype=float)
     )
+    has_smooth_margins = bool(np.any(smooth_margins_arr > 0.0))
 
     def _to_physical(z_value: np.ndarray) -> np.ndarray:
         return np.clip(np.asarray(z_value, dtype=float) * scales, base_lo, base_hi)
 
     def _solver_violations(entry_obj: dict) -> Tuple[float, float, float, float]:
         values_arr = np.asarray(entry_obj["values"], dtype=float)
+        surrogate_arr = np.asarray(
+            entry_obj.get("surrogate_values", values_arr), dtype=float
+        )
         hard_arr = np.asarray(entry_obj["hard_values"], dtype=float)
         physical_hard_max = float(entry_obj["hard_max_violation"])
         if smooth_idx_arr.size > 0:
-            physical_smooth_max = _max_violation(values_arr[smooth_idx_arr])
-            solver_smooth_max = _max_violation(
-                values_arr[smooth_idx_arr] + smooth_margins_arr
+            physical_smooth_max = max(
+                _max_violation(values_arr[smooth_idx_arr]),
+                _max_violation(surrogate_arr[smooth_idx_arr]),
+            )
+            solver_smooth_max = max(
+                _max_violation(values_arr[smooth_idx_arr] + smooth_margins_arr),
+                _max_violation(
+                    surrogate_arr[smooth_idx_arr] + smooth_margins_arr
+                ),
             )
             solver_hard_max = max(
                 _max_violation(hard_arr[smooth_idx_arr] + smooth_margins_arr),
@@ -1658,7 +1669,7 @@ def minimize_boxed_sqp(
             best_margined["physics"] = physics
             best_margined["entry"] = entry
         if (
-            max(phys_hard, phys_smooth) <= settings.feasibility_tol
+            phys_hard <= settings.feasibility_tol
             and entry["objective"] < best_physical["objective"]
         ):
             best_physical["x"] = x_phys.copy()
@@ -1693,6 +1704,8 @@ def minimize_boxed_sqp(
             raise _NonFinitePhysics("SLSQP passed a non-finite point")
         z_eval = np.clip(z_array, state["current_lo"], state["current_hi"])
         x_phys = _to_physical(z_eval)
+        if not np.all(np.isfinite(x_phys)):
+            raise _NonFinitePhysics("trial point overflowed physical coordinates")
         key = (dimension, x_phys.tobytes())
         if state["last_key"] == key:
             if state["last_error"] is not None:
@@ -1705,15 +1718,7 @@ def minimize_boxed_sqp(
         state["n_evals"] += 1
         try:
             physics = evaluate_physics(x_phys.copy())
-            arrays = _physics_arrays(physics, dimension, count)
-        except _NonFinitePhysics as exc:
-            state["last_key"] = key
-            state["last_z"] = z_eval.copy()
-            state["last_physics"] = None
-            state["last_entry"] = None
-            state["last_error"] = str(exc)
-            raise
-        except (ValueError, FloatingPointError) as exc:
+        except (ValueError, FloatingPointError, RuntimeError) as exc:
             if state["strict_exceptions"]:
                 raise
             state["last_key"] = key
@@ -1722,6 +1727,15 @@ def minimize_boxed_sqp(
             state["last_entry"] = None
             state["last_error"] = str(exc)
             raise _NonFinitePhysics(str(exc)) from exc
+        try:
+            arrays = _physics_arrays(physics, dimension, count)
+        except _NonFinitePhysics as exc:
+            state["last_key"] = key
+            state["last_z"] = z_eval.copy()
+            state["last_physics"] = None
+            state["last_entry"] = None
+            state["last_error"] = str(exc)
+            raise
         hard_values = np.asarray(arrays["hard_values"], dtype=float)
         topological_ok, topological_reason = _topology_status(
             x_phys, hard_values
@@ -1840,6 +1854,32 @@ def minimize_boxed_sqp(
             grad_scale=initial_reference,
         )
 
+    def _is_sqp_converged(
+        physics_obj: ALMPhysics, entry_obj: dict, x_phys: np.ndarray
+    ) -> bool:
+        if not entry_obj["topological_ok"]:
+            return False
+        s_smooth, s_hard, _, _ = _solver_violations(entry_obj)
+        if max(s_hard, s_smooth) > settings.feasibility_tol:
+            return False
+        shifted_w = _shifted_witness(physics_obj, entry_obj, x_phys)
+        if (
+            shifted_w.stationarity_norm > eff_stationarity_tol
+            or shifted_w.complementarity_gap > shifted_comp_tol
+        ):
+            return False
+        if not has_smooth_margins:
+            phys_w = _fit_witness(
+                physics_obj,
+                entry_obj,
+                x_phys,
+                apply_margins=False,
+                grad_scale=1.0,
+            )
+            if phys_w.complementarity_gap > eff_comp_tol:
+                return False
+        return True
+
     def _box_for(z_center: np.ndarray):
         lower = np.maximum(base_lo_z, z_center - trust_radius)
         upper = np.minimum(base_hi_z, z_center + trust_radius)
@@ -1853,22 +1893,10 @@ def minimize_boxed_sqp(
         used_radius = trust_radius
 
         current_x_phys = _to_physical(z_current)
-        current_witness = _shifted_witness(
-            current_physics, current_entry, current_x_phys
-        )
         current_solver_smooth, current_solver_hard, _, _ = _solver_violations(
             current_entry
         )
-        feasible_now = (
-            max(current_solver_hard, current_solver_smooth)
-            <= settings.feasibility_tol
-            and current_topological_ok
-        )
-        if (
-            feasible_now
-            and current_witness.stationarity_norm <= eff_stationarity_tol
-            and current_witness.complementarity_gap <= shifted_comp_tol
-        ):
+        if _is_sqp_converged(current_physics, current_entry, current_x_phys):
             termination_reason = "converged"
             termination_message = "hard-feasible, topologically valid KKT point"
             break
@@ -2129,6 +2157,7 @@ def minimize_boxed_sqp(
             current_entry = candidate_entry
             current_topological_ok = bool(candidate_entry["topological_ok"])
             current_hard_max = float(candidate_entry["hard_max_violation"])
+            topology_limited = False
             last_accepted_z = z_current.copy()
             last_accepted_physics = current_physics
             last_accepted_entry = current_entry
@@ -2158,17 +2187,20 @@ def minimize_boxed_sqp(
                 and current_topological_ok
                 and small_step_count >= 2
             ):
-                step_witness = _shifted_witness(
-                    current_physics, current_entry, accepted_x_phys
+                step_from_x0 = float(np.max(np.abs(z_current - z0)))
+                global_box_tol = (
+                    max(1e-12, 1e-8 * float(settings.global_step_box))
+                    if settings.global_step_box is not None
+                    else 0.0
                 )
                 global_box_active = (
                     settings.global_step_box is not None
-                    and float(np.max(np.abs(z_current - z0)))
-                    >= float(settings.global_step_box) - 1e-8
+                    and step_from_x0 > 0.0
+                    and step_from_x0
+                    >= float(settings.global_step_box) - global_box_tol
                 )
-                if (
-                    step_witness.stationarity_norm <= eff_stationarity_tol
-                    and step_witness.complementarity_gap <= shifted_comp_tol
+                if _is_sqp_converged(
+                    current_physics, current_entry, accepted_x_phys
                 ):
                     termination_reason = "converged"
                     termination_message = (
@@ -2185,26 +2217,24 @@ def minimize_boxed_sqp(
                         "vanishing trust-box steps before reaching KKT stationarity"
                     )
                 break
+            if (
+                outer_step == int(settings.max_outer_steps) - 1
+                and _is_sqp_converged(
+                    current_physics, current_entry, accepted_x_phys
+                )
+            ):
+                termination_reason = "converged"
+                termination_message = (
+                    "hard-feasible, topologically valid KKT point"
+                )
+                break
         else:
             rejected_steps += 1
             trust_radius = used_radius * float(settings.trust_radius_shrink)
             if trust_radius < float(settings.trust_radius_min):
                 floor_x_phys = _to_physical(z_current)
-                floor_witness = _shifted_witness(
+                if _is_sqp_converged(
                     current_physics, current_entry, floor_x_phys
-                )
-                (
-                    floor_solver_smooth,
-                    floor_solver_hard,
-                    _,
-                    _,
-                ) = _solver_violations(current_entry)
-                if (
-                    max(floor_solver_hard, floor_solver_smooth)
-                    <= settings.feasibility_tol
-                    and current_topological_ok
-                    and floor_witness.stationarity_norm <= eff_stationarity_tol
-                    and floor_witness.complementarity_gap <= shifted_comp_tol
                 ):
                     termination_reason = "converged"
                     termination_message = (
@@ -2236,13 +2266,43 @@ def minimize_boxed_sqp(
         best_margined if best_margined["x"] is not None else best_physical
     )
     if termination_reason != "converged" and selected_best["x"] is not None:
-        returned_x = np.asarray(selected_best["x"], dtype=float).copy()
-        returned_entry = selected_best["entry"]
-        returned_physics = selected_best["physics"]
-        restored = not np.array_equal(returned_x, last_x)
-        restored_reason = (
-            "best certified hard-feasible topological incumbent" if restored else None
+        use_margined = best_margined["x"] is not None
+        (
+            last_solver_smooth,
+            last_solver_hard,
+            _,
+            last_phys_hard,
+        ) = _solver_violations(last_accepted_entry)
+        last_is_same_tier = bool(
+            last_accepted_entry["topological_ok"]
+            and last_objective <= drift_limit[0]
+            and (
+                max(last_solver_hard, last_solver_smooth)
+                <= settings.feasibility_tol
+                if use_margined
+                else last_phys_hard <= settings.feasibility_tol
+            )
         )
+        should_restore = (
+            not last_is_same_tier
+            or float(selected_best["objective"]) < last_objective
+        )
+        if should_restore:
+            returned_x = np.asarray(selected_best["x"], dtype=float).copy()
+            returned_entry = selected_best["entry"]
+            returned_physics = selected_best["physics"]
+            restored = not np.array_equal(returned_x, last_x)
+            restored_reason = (
+                "best certified hard-feasible topological incumbent"
+                if restored
+                else None
+            )
+        else:
+            returned_x = last_x.copy()
+            returned_entry = last_accepted_entry
+            returned_physics = last_accepted_physics
+            restored = False
+            restored_reason = None
     else:
         returned_x = last_x.copy()
         returned_entry = last_accepted_entry
@@ -2265,7 +2325,7 @@ def minimize_boxed_sqp(
     (
         ret_solver_smooth,
         ret_solver_hard,
-        ret_phys_smooth,
+        _ret_phys_smooth,
         ret_phys_hard,
     ) = _solver_violations(returned_entry)
     success = bool(
@@ -2275,7 +2335,7 @@ def minimize_boxed_sqp(
         and shifted_returned_witness.stationarity_norm <= eff_stationarity_tol
         and shifted_returned_witness.complementarity_gap <= shifted_comp_tol
         and (
-            bool(np.any(margins > 0.0))
+            has_smooth_margins
             or witness.complementarity_gap <= eff_comp_tol
         )
     )
@@ -2289,7 +2349,7 @@ def minimize_boxed_sqp(
         constraint_names=names_tuple,
         constraint_values=values,
         hard_constraint_values=hard_values,
-        max_violation=ret_phys_smooth if topological_indices else _max_violation(values),
+        max_violation=ret_phys_hard,
         hard_max_violation=ret_phys_hard,
         topological_ok=bool(returned_entry["topological_ok"]),
         kkt_witness=witness,
@@ -2439,11 +2499,20 @@ def minimize_alm_sqp_hybrid(
     if total_budget is not None:
         remaining_budget = total_budget - alm_res.n_physics_evals
         if remaining_budget <= 0:
+            alm_hybrid_success = bool(alm_res.success and alm_margined_ok)
+            alm_hybrid_reason = (
+                alm_res.termination_reason
+                if (
+                    alm_hybrid_success
+                    or alm_res.termination_reason != "converged"
+                )
+                else "feasibility_tol_not_met"
+            )
             return HybridALMSQPResult(
                 x=alm_res.x,
                 selected="alm",
-                success=bool(alm_res.success and alm_margined_ok),
-                termination_reason=alm_res.termination_reason,
+                success=alm_hybrid_success,
+                termination_reason=alm_hybrid_reason,
                 objective=float(alm_res.objective),
                 hard_max_violation=float(alm_res.hard_max_violation),
                 topological_ok=bool(alm_topo_ok),
@@ -2513,17 +2582,26 @@ def minimize_alm_sqp_hybrid(
     total_evals = int(alm_res.n_physics_evals + sqp_res.n_physics_evals)
     if choose_sqp:
         same_point = np.array_equal(sqp_res.x, alm_res.x)
+        sqp_hybrid_success = bool(
+            sqp_margined_ok
+            and (
+                sqp_res.success
+                or (same_point and alm_margined_ok and alm_res.success)
+            )
+        )
+        sqp_hybrid_reason = (
+            sqp_res.termination_reason
+            if (
+                sqp_hybrid_success
+                or sqp_res.termination_reason != "converged"
+            )
+            else "feasibility_tol_not_met"
+        )
         return HybridALMSQPResult(
             x=sqp_res.x,
             selected="sqp",
-            success=bool(
-                sqp_margined_ok
-                and (
-                    sqp_res.success
-                    or (same_point and alm_margined_ok and alm_res.success)
-                )
-            ),
-            termination_reason=sqp_res.termination_reason,
+            success=sqp_hybrid_success,
+            termination_reason=sqp_hybrid_reason,
             objective=float(sqp_res.objective),
             hard_max_violation=float(sqp_res.hard_max_violation),
             topological_ok=bool(sqp_res.topological_ok),
@@ -2532,11 +2610,20 @@ def minimize_alm_sqp_hybrid(
             sqp_result=sqp_res,
         )
 
+    alm_hybrid_success = bool(alm_margined_ok and alm_res.success)
+    alm_hybrid_reason = (
+        alm_res.termination_reason
+        if (
+            alm_hybrid_success
+            or alm_res.termination_reason != "converged"
+        )
+        else "feasibility_tol_not_met"
+    )
     return HybridALMSQPResult(
         x=alm_res.x,
         selected="alm",
-        success=bool(alm_margined_ok and alm_res.success),
-        termination_reason=alm_res.termination_reason,
+        success=alm_hybrid_success,
+        termination_reason=alm_hybrid_reason,
         objective=float(alm_res.objective),
         hard_max_violation=float(alm_res.hard_max_violation),
         topological_ok=bool(alm_topo_ok),

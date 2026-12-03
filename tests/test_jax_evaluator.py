@@ -10,14 +10,16 @@ that the JIT/vmap/solve fast paths actually run and increment their counters.
 import unittest
 from pathlib import Path
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
 import simsopt_alm
 from simsopt._core import Optimizable
-from simsopt.field import BiotSavart, Current, ScaledCurrent, coils_via_symmetries
+from simsopt.field import BiotSavart, Coil, Current, ScaledCurrent, coils_via_symmetries
 from simsopt.geo import (
     CurveLength,
+    CurvePlanarFourier,
     CurveXYZFourier,
     MeanSquaredCurvature,
     RotatedCurve,
@@ -31,6 +33,7 @@ from simsopt_alm import signed_constraints
 from simsopt_alm.jax_evaluator import (
     Stage2JAXEvaluator,
     Stage2JAXSpec,
+    _pair_distances,
     stage2_spec_from_simsopt,
 )
 
@@ -753,6 +756,128 @@ class Stage2JAXControlValidationTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 stage2_spec_from_simsopt([c1], [expr], surf)
+
+    def test_audit_j1_to_j8_extraction_and_numerical_guards(self):
+        # J1: duplicate base_curves rejected.
+        c1 = CurveXYZFourier(16, 1)
+        c1.x = np.array([1.0, 0.0, 0.2, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0])
+        surf = SurfaceRZFourier(nfp=2, stellsym=True)
+        with self.assertRaises(ValueError):
+            stage2_spec_from_simsopt([c1, c1], [Current(1.0), Current(2.0)], surf)
+
+        # J2: zero-angle RotatedCurve and CurvePlanarFourier with fixed DOFs rejected.
+        rot0 = RotatedCurve(c1, 0.0, False)
+        with self.assertRaises(ValueError):
+            stage2_spec_from_simsopt([rot0], [Current(1.0)], surf)
+        cp = CurvePlanarFourier(16, 1)
+        cp.fix(0)
+        with self.assertRaises(ValueError):
+            stage2_spec_from_simsopt([cp], [Current(1.0)], surf)
+
+        # J3: coils inconsistent with symmetry expansion rejected.
+        bad_coils = [Coil(c1, Current(1.0))]
+        with self.assertRaises(ValueError):
+            stage2_spec_from_simsopt([c1], [Current(1.0)], surf, coils=bad_coils)
+
+        # J4: custom Optimizable current and multi-parent ScaledCurrent rejected.
+        class _CustomCurrent(Optimizable):
+            def __init__(self):
+                super().__init__(x0=np.array([1.0, 2.0]))
+            def get_value(self):
+                return float(np.sum(self.x))
+        with self.assertRaises(ValueError):
+            stage2_spec_from_simsopt([c1], [_CustomCurrent()], surf)
+
+        sc = ScaledCurrent(Current(1.0), 2.0)
+        extra_parent = Current(3.0)
+        sc.append_parent(extra_parent)
+        with self.assertRaises(ValueError):
+            stage2_spec_from_simsopt([c1], [sc], surf)
+
+        # J5: _pair_distances does not underflow at 1e-170 and has zero grad at coincidence.
+        a = jnp.array([[1e-170, 0.0, 0.0]])
+        b = jnp.array([[0.0, 0.0, 0.0]])
+        d = _pair_distances(a, b)
+        self.assertAlmostEqual(float(d[0, 0]), 1e-170, delta=1e-182)
+        g_coinc = jax.grad(lambda p: jnp.sum(_pair_distances(p, b)))(b)
+        np.testing.assert_allclose(np.asarray(g_coinc), np.zeros((1, 3)), atol=0.0)
+
+        # J6: length_weight=0.0 with a zero-speed quadpoint produces finite gradient.
+        n_quad = 8
+        spec0 = Stage2JAXSpec(
+            n_basecurves=1,
+            order=1,
+            n_quad=n_quad,
+            nfp=1,
+            stellsym=False,
+            quadpoints=np.arange(n_quad, dtype=float) / n_quad,
+            surface_gamma=np.array([[[0.0, 0.0, 2.0]]]),
+            surface_unitnormal=np.array([[[0.0, 0.0, 1.0]]]),
+            surface_normal_norm=np.ones((1, 1)),
+            free_current_mask=np.array([True]),
+            fixed_currents=np.array([1.0]),
+            length_weight=0.0,
+            flux_definition="quadratic_flux",
+            curvature_threshold=None,
+            curvature_temperature=0.05,
+            msc_threshold=None,
+            cc_threshold=None,
+            cc_temperature=0.01,
+            cs_threshold=None,
+            cs_temperature=0.01,
+        )
+        ev0 = Stage2JAXEvaluator(spec0)
+        x_zero_speed = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+        phys0 = ev0(x_zero_speed)
+        self.assertTrue(np.isfinite(phys0.base_value))
+        self.assertTrue(np.all(np.isfinite(phys0.base_grad)))
+
+        # J7 & J8: bad spec inputs (complex/bool/non-unit normal/2D quadpoints) rejected.
+        with self.assertRaises(ValueError):
+            Stage2JAXSpec(
+                n_basecurves=1, order=1, n_quad=4, nfp=1, stellsym=False,
+                quadpoints=np.zeros((2, 2)),
+                surface_gamma=np.array([[[0.0, 0.0, 2.0]]]),
+                surface_unitnormal=np.array([[[0.0, 0.0, 1.0]]]),
+                surface_normal_norm=np.ones((1, 1)),
+                free_current_mask=np.array([True]),
+                fixed_currents=np.array([1.0]),
+                length_weight=0.0,
+                flux_definition="quadratic_flux",
+                curvature_threshold=None, curvature_temperature=0.05,
+                msc_threshold=None, cc_threshold=None, cc_temperature=0.01,
+                cs_threshold=None, cs_temperature=0.01,
+            )
+        with self.assertRaises(ValueError):
+            Stage2JAXSpec(
+                n_basecurves=1, order=1, n_quad=4, nfp=1, stellsym=False,
+                quadpoints=np.arange(4, dtype=float) / 4.0,
+                surface_gamma=np.array([[[0.0, 0.0, 2.0]]]),
+                surface_unitnormal=np.array([[[0.0, 0.0, 2.0]]]),
+                surface_normal_norm=np.ones((1, 1)),
+                free_current_mask=np.array([True]),
+                fixed_currents=np.array([1.0]),
+                length_weight=0.0,
+                flux_definition="quadratic_flux",
+                curvature_threshold=None, curvature_temperature=0.05,
+                msc_threshold=None, cc_threshold=None, cc_temperature=0.01,
+                cs_threshold=None, cs_temperature=0.01,
+            )
+        with self.assertRaises(ValueError):
+            Stage2JAXSpec(
+                n_basecurves=1, order=1, n_quad=4, nfp=1, stellsym=False,
+                quadpoints=np.arange(4, dtype=float) / 4.0,
+                surface_gamma=np.array([[[0.0, 0.0, 2.0]]]),
+                surface_unitnormal=np.array([[[0.0, 0.0, 1.0]]]),
+                surface_normal_norm=np.ones((1, 1)),
+                free_current_mask=np.array([1.0]),
+                fixed_currents=np.array([1.0]),
+                length_weight=0.0,
+                flux_definition="quadratic_flux",
+                curvature_threshold=None, curvature_temperature=0.05,
+                msc_threshold=None, cc_threshold=None, cc_temperature=0.01,
+                cs_threshold=None, cs_temperature=0.01,
+            )
 
 
 if __name__ == "__main__":

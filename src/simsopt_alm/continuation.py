@@ -55,7 +55,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from numbers import Integral
+from numbers import Integral, Real
 from types import MappingProxyType
 from typing import Callable, Mapping, Optional, Sequence, Tuple
 
@@ -87,13 +87,22 @@ def _require_count(value, name, minimum=0):
     return int(value)
 
 
+def _is_real_scalar(value) -> bool:
+    if isinstance(value, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        return False
+    return isinstance(value, (Real, np.floating, np.integer))
+
+
 def _require_temperature(value):
     lower, upper = TEMPERATURE_RANGE
     error = f"smoothing temperature must lie in [{lower:g}, {upper:g}]; got {value!r}"
+    if isinstance(value, (str, bytes, bool, np.bool_)):
+        raise ValueError(error)
     try:
-        if np.ndim(value) != 0 or np.iscomplexobj(value):
+        arr = np.asarray(value)
+        if arr.ndim != 0 or np.iscomplexobj(arr) or not _is_real_scalar(arr.item()):
             raise ValueError
-        temperature = float(value)
+        temperature = float(arr.item())
     except (TypeError, ValueError, OverflowError):
         raise ValueError(error) from None
     if not lower <= temperature <= upper:
@@ -103,11 +112,22 @@ def _require_temperature(value):
 
 def _require_finite_array(values, name, ndim=None):
     """``values`` as a finite float ``ndarray``; ``ValueError`` otherwise."""
+    if isinstance(values, (str, bytes, bool, np.bool_)):
+        raise ValueError(f"{name} must be a real float array")
     try:
-        array = np.asarray(values)
-        if np.iscomplexobj(array):
+        raw = np.asarray(values)
+        if raw.dtype.kind == "O":
+            flat = [item for item in raw.reshape(-1)]
+            for item in flat:
+                if not _is_real_scalar(item):
+                    raise ValueError
+            array = np.array([float(item) for item in flat], dtype=float).reshape(
+                raw.shape
+            )
+        elif raw.dtype.kind in ("f", "i", "u"):
+            array = np.array(raw, dtype=float, copy=True)
+        else:
             raise ValueError
-        array = np.asarray(array, dtype=float)
     except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{name} must be a real float array") from None
     if ndim is not None and array.ndim != ndim:
@@ -241,7 +261,7 @@ def transfer_curve_and_current_dofs(
             "src_currents and dst_currents must have the same length; got "
             f"{len(source_currents)} and {len(destination_currents)}"
         )
-    def _target_storage_id(obj):
+    def _target_storage_obj(obj):
         node = obj
         seen = set()
         while id(node) not in seen:
@@ -250,17 +270,20 @@ def transfer_curve_and_current_dofs(
             if inner is None:
                 break
             node = inner
-        return id(getattr(node, "dofs", node))
+        return getattr(node, "dofs", node)
 
     updates = []
     seen_targets = set()
+    retained_targets = []
     for index, (source, destination) in enumerate(zip(sources, destinations)):
-        target_id = _target_storage_id(destination)
+        target_obj = _target_storage_obj(destination)
+        target_id = id(target_obj)
         if target_id in seen_targets:
             raise ValueError(
                 f"dst_curves[{index}] duplicates an earlier destination target"
             )
         seen_targets.add(target_id)
+        retained_targets.append(target_obj)
         src_order = _require_count(
             getattr(source, "order", None), f"src_curves[{index}].order"
         )
@@ -290,12 +313,14 @@ def transfer_curve_and_current_dofs(
     for index, (source, destination) in enumerate(
         zip(source_currents, destination_currents)
     ):
-        target_id = _target_storage_id(destination)
+        target_obj = _target_storage_obj(destination)
+        target_id = id(target_obj)
         if target_id in seen_targets:
             raise ValueError(
                 f"dst_currents[{index}] duplicates an earlier destination target"
             )
         seen_targets.add(target_id)
+        retained_targets.append(target_obj)
         values = _require_finite_array(source.x, f"src_currents[{index}].x", ndim=1)
         name = f"dst_currents[{index}].x"
         current = _require_finite_array(destination.x, name, ndim=1)
@@ -484,10 +509,13 @@ def _require_finite_float(value, name, minimum=None):
     """A finite result scalar, optionally bounded below."""
     domain = "finite" if minimum is None else f"finite and >= {minimum}"
     error = f"{name} must be {domain}; got {value!r}"
+    if isinstance(value, (str, bytes, bool, np.bool_)):
+        raise ValueError(error)
     try:
-        if np.ndim(value) != 0 or np.iscomplexobj(value):
+        arr = np.asarray(value)
+        if arr.ndim != 0 or np.iscomplexobj(arr) or not _is_real_scalar(arr.item()):
             raise ValueError
-        number = float(value)
+        number = float(arr.item())
     except (TypeError, ValueError, OverflowError):
         raise ValueError(error) from None
     if not np.isfinite(number) or (minimum is not None and number < minimum):
@@ -571,10 +599,14 @@ class StageResult:
         )
         object.__setattr__(self, "objective", _require_finite_float(self.objective, "objective"))
         object.__setattr__(
-            self, "max_violation", _require_finite_float(self.max_violation, "max_violation")
+            self,
+            "max_violation",
+            _require_finite_float(self.max_violation, "max_violation", minimum=0),
         )
         if self.multipliers is not None:
             multipliers = _require_finite_array(self.multipliers, "multipliers", 1)
+            if np.any(multipliers < 0.0):
+                raise ValueError("multipliers must be nonnegative")
             object.__setattr__(self, "multipliers", _readonly(multipliers))
         object.__setattr__(self, "n_evals", _require_count(self.n_evals, "n_evals"))
         object.__setattr__(
@@ -614,10 +646,13 @@ class ContinuationResult:
         )
         object.__setattr__(self, "objective", _require_finite_float(self.objective, "objective"))
         object.__setattr__(
-            self, "max_violation", _require_finite_float(self.max_violation, "max_violation")
+            self,
+            "max_violation",
+            _require_finite_float(self.max_violation, "max_violation", minimum=0),
         )
-        if not isinstance(self.success, bool):
+        if not isinstance(self.success, (bool, np.bool_)):
             raise ValueError(f"success must be a bool; got {self.success!r}")
+        object.__setattr__(self, "success", bool(self.success))
         object.__setattr__(
             self, "total_evals", _require_count(self.total_evals, "total_evals")
         )
@@ -747,9 +782,12 @@ def run_continuation(
         total_eval_budget = _require_count(total_eval_budget, "total_eval_budget", minimum=1)
     multipliers = None
     if initial_multipliers is not None:
-        multipliers = _readonly(
-            _require_finite_array(initial_multipliers, "initial_multipliers", 1)
+        mult_arr = _require_finite_array(
+            initial_multipliers, "initial_multipliers", 1
         )
+        if np.any(mult_arr < 0.0):
+            raise ValueError("initial_multipliers must be nonnegative")
+        multipliers = _readonly(mult_arr)
     start_time = time.perf_counter()
     results = []
     total_evals = 0
@@ -760,7 +798,7 @@ def run_continuation(
         remaining = None
         if total_eval_budget is not None:
             remaining = total_eval_budget - total_evals
-            if remaining <= 0:
+            if remaining <= 0 and stage.max_evals != 0:
                 completed_all = False
                 break
         if position == 0:

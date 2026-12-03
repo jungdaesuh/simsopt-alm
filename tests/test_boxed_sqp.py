@@ -7,7 +7,7 @@ from unittest.mock import patch
 from typing import List, Tuple
 
 import numpy as np
-from scipy.optimize import minimize as scipy_minimize
+from scipy.optimize import Bounds, minimize as scipy_minimize
 
 from simsopt_alm import ALMPhysics
 from simsopt_alm.adaptive import AdaptiveALMSettings
@@ -2129,6 +2129,220 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
                     stationarity_tol=None,
                 )
                 self.assertLessEqual(w_r27.stationarity_norm, 1e-6)
+
+    def test_milp_kkt_witness_l1_ne_l2_and_high_dim_blocks(self) -> None:
+        # Exact MILP resolves L1 != L2 optimum and 20-block 60D problems globally.
+        w_l2 = nonnegative_kkt_witness(
+            np.array([-1.0, 0.0]),
+            np.zeros(1),
+            (np.array([1.0, 1.0]),),
+            x=np.array([9e-7, 4e-7]),
+            base_bounds=[(0.0, None), (0.0, None)],
+            stationarity_tol=7e-7,
+        )
+        self.assertLessEqual(w_l2.stationarity_norm, 7e-7)
+
+        k_blocks = 20
+        n_dim = 3 * k_blocks
+        g = np.zeros(n_dim)
+        x_pt = np.zeros(n_dim)
+        rows = []
+        for k in range(k_blocks):
+            b = 3 * k
+            x_pt[b : b + 3] = [1e-7, 1e-7, 1e-7]
+            g[b : b + 3] = [-1.0, -1.0, 0.0]
+            r = np.zeros(n_dim)
+            r[b : b + 3] = [1.0, 1.0, 1.0]
+            rows.append(r)
+        w_60 = nonnegative_kkt_witness(
+            g,
+            np.zeros(k_blocks),
+            tuple(rows),
+            x=x_pt,
+            base_bounds=[(0.0, None)] * n_dim,
+            stationarity_tol=1e-6,
+        )
+        self.assertLessEqual(w_60.stationarity_norm, 1e-6)
+
+    def test_audit_sqp_and_hybrid_contract_regressions(self) -> None:
+        # #1 & #2: max_violation honors feasibility_values/topo; invalid extras rejected.
+        r_leg = minimize_boxed_sqp(
+            np.array([0.0]),
+            ["c"],
+            lambda x: ALMPhysics(
+                float(x[0] ** 2),
+                np.array([2.0 * x[0]]),
+                np.array([-0.1]),
+                (np.zeros(1),),
+                extras={"feasibility_values": [0.2], "dual_update_values": [0.2]},
+            ),
+            SQPSettings(max_outer_steps=1),
+        )
+        self.assertAlmostEqual(r_leg.max_violation, 0.2, places=12)
+
+        r_topo = minimize_boxed_sqp(
+            np.array([0.0]),
+            ["topo"],
+            lambda x: ALMPhysics(float(x[0] ** 2), np.array([2.0 * x[0]]), np.array([0.5]), (np.zeros(1),)),
+            SQPSettings(max_outer_steps=1),
+            topological_constraint_indices=(0,),
+        )
+        self.assertAlmostEqual(r_topo.max_violation, 0.5, places=12)
+
+        for bad_ex in (
+            {"dual_update_values": [0.1, 0.2]},
+            {"search_step_success": "false"},
+            {"surrogate_signed_constraint_values": [np.nan]},
+        ):
+            with self.assertRaises(ValueError):
+                minimize_boxed_sqp(
+                    np.array([0.0]),
+                    ["c"],
+                    lambda x, ex=bad_ex: ALMPhysics(1.0, np.zeros(1), np.array([-0.1]), (np.zeros(1),), extras=ex),
+                )
+
+        # #3: never emit termination_reason='converged' with success=False;
+        # topological-only margins must not bypass physical complementarity.
+        r_31c = minimize_boxed_sqp(
+            np.array([5e-7]),
+            ["topo", "c"],
+            lambda x: ALMPhysics(1e-8, np.array([100.0]), np.array([-0.1, -1e-7]), (np.zeros(1), np.array([-1.0]))),
+            SQPSettings(max_outer_steps=1, feasibility_tol=1e-6, stationarity_tol=1e-6),
+            base_bounds=[(0.0, 1.0)],
+            constraint_margins=[0.1, 0.0],
+            topological_constraint_indices=(0,),
+        )
+        self.assertFalse(r_31c.termination_reason == "converged" and not r_31c.success)
+        self.assertFalse(r_31c.success)
+
+        # #4: reaching exact KKT optimum on final outer step returns converged.
+        r_fin = minimize_boxed_sqp(
+            np.array([1.2]),
+            ["c"],
+            lambda x: ALMPhysics(float(x[0] ** 2), np.array([2.0 * x[0]]), np.array([1.0 - x[0]]), (np.array([-1.0]),)),
+            SQPSettings(max_outer_steps=1),
+        )
+        self.assertTrue(r_fin.success)
+        self.assertEqual(r_fin.termination_reason, "converged")
+
+        # #6: malformed ALMPhysics on call 2 propagates loudly.
+        calls = [0]
+
+        def bad_call2(x):
+            calls[0] += 1
+            if calls[0] == 1:
+                return ALMPhysics(float((x[0] - 1.0) ** 2), np.array([2.0 * (x[0] - 1.0)]), np.zeros(0), ())
+            return ALMPhysics(1.0, np.zeros(2), np.zeros(0), ())
+
+        with self.assertRaises(ValueError):
+            minimize_boxed_sqp(np.array([0.0]), [], bad_call2)
+
+        # #8, #9, #18: SQPSettings string/bool, 2D scales, (inf, inf), Bounds parity.
+        with self.assertRaises(ValueError):
+            SQPSettings(trust_radius_init="0.5")
+        with self.assertRaises(ValueError):
+            minimize_boxed_sqp(
+                np.array([0.0, 0.0]),
+                [],
+                lambda x: ALMPhysics(0.0, np.zeros(2), np.zeros(0), ()),
+                variable_scales=np.ones((1, 2)),
+            )
+        with self.assertRaises(ValueError):
+            minimize_boxed_sqp(
+                np.array([0.0]),
+                [],
+                lambda x: ALMPhysics(0.0, np.zeros(1), np.zeros(0), ()),
+                base_bounds=[(np.inf, np.inf)],
+            )
+        r_b = minimize_boxed_sqp(
+            np.array([0.0]),
+            [],
+            lambda x: ALMPhysics(float((x[0] - 2.0) ** 2), np.array([2.0 * (x[0] - 2.0)]), np.zeros(0), ()),
+            base_bounds=Bounds(-1.0, 1.0),
+        )
+        self.assertTrue(r_b.success)
+        self.assertAlmostEqual(float(r_b.x[0]), 1.0, places=5)
+
+        # #10: hybrid never downgrades converged ALM or returns (False, 'converged').
+        r_hyb = minimize_alm_sqp_hybrid(
+            np.array([0.0]),
+            ["c"],
+            lambda x: ALMPhysics(1.0 - 1e-7 * float(x[0]), np.array([-1e-7]), np.array([-1.0]), (np.zeros(1),)),
+            alm_settings=AdaptiveALMSettings(stationarity_tol=1e-6),
+            sqp_settings=SQPSettings(stationarity_tol=1e-9, slsqp_ftol=1e-15, max_outer_steps=1),
+        )
+        self.assertEqual(r_hyb.selected, "alm")
+        self.assertTrue(r_hyb.success)
+
+        r_hyb2 = minimize_alm_sqp_hybrid(
+            np.array([0.0]),
+            ["c"],
+            lambda x: ALMPhysics(1.0, np.zeros(1), np.array([5e-5]), (np.zeros(1),)),
+            alm_settings=AdaptiveALMSettings(feasibility_tol=1e-4),
+            sqp_settings=SQPSettings(feasibility_tol=1e-6),
+            max_physics_evals=1,
+        )
+        self.assertFalse(r_hyb2.termination_reason == "converged" and not r_hyb2.success)
+
+        # #11: best_physical preserves hard-feasible LSE incumbent.
+        def lse_inc(x):
+            if float(x[0]) < 0.25:
+                return ALMPhysics(
+                    2.0 - float(x[0]),
+                    np.array([-1.0]),
+                    np.array([0.01]),
+                    (np.zeros(1),),
+                    extras={"hard_signed_constraint_values": [-0.05], "hard_violation_values": [0.0]},
+                )
+            return ALMPhysics(
+                2.0 - float(x[0]),
+                np.array([-1.0]),
+                np.array([0.005]),
+                (np.zeros(1),),
+                extras={"hard_signed_constraint_values": [0.004], "hard_violation_values": [0.004]},
+            )
+
+        r_lse = minimize_boxed_sqp(np.array([0.0]), ["c"], lse_inc, SQPSettings(max_outer_steps=1))
+        self.assertAlmostEqual(r_lse.hard_max_violation, 0.0, places=12)
+
+        # #14, #15, #16: sticky topology_limited reset, tiny global_step_box, tie non-restore.
+        def sticky_phys(x):
+            v = float(x[0])
+            if 0.2001 < v < 0.45:
+                return ALMPhysics(np.nan, np.array([np.nan]), np.zeros(0), ())
+            return ALMPhysics(10.0 - v, np.array([-1.0]), np.zeros(0), ())
+
+        r_st = minimize_boxed_sqp(
+            np.array([0.0]),
+            [],
+            sticky_phys,
+            SQPSettings(max_outer_steps=10, trust_radius_init=0.5, trust_radius_min=0.05, trust_radius_shrink=0.4, trust_radius_grow=1.1),
+            topological_check_fn=lambda x: (float(x[0]) <= 0.45, "topo crossed"),
+        )
+        self.assertEqual(r_st.termination_reason, "trust_radius_floor")
+
+        r_gb = minimize_boxed_sqp(
+            np.array([0.0]),
+            [],
+            lambda x: ALMPhysics(1e16 + float(x[0]), np.array([1.0]), np.zeros(0), ()),
+            SQPSettings(
+                global_step_box=1e-9,
+                trust_radius_init=1e-10,
+                trust_radius_min=1e-12,
+                trust_radius_max=1e-9,
+                dynamic_objective_scale=False,
+                slsqp_ftol=1e-6,
+            ),
+        )
+        self.assertNotEqual(r_gb.termination_reason, "global_box_limited")
+
+        r_tie = minimize_boxed_sqp(
+            np.array([0.0]),
+            ["c"],
+            lambda x: ALMPhysics(1.0, np.array([-1e-5]), np.array([-0.1]), (np.zeros(1),)),
+            SQPSettings(max_outer_steps=1),
+        )
+        self.assertFalse(r_tie.restored_best_feasible)
 
 
 if __name__ == "__main__":
