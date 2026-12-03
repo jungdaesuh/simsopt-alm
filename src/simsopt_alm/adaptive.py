@@ -1158,6 +1158,31 @@ def _safe_col_norms(mat: np.ndarray) -> np.ndarray:
     return out
 
 
+def _finite_vec_mag(vec: np.ndarray) -> float:
+    """Guaranteed-finite scale magnitude for a finite 1D vector (L2, L-inf fallback)."""
+    arr = np.asarray(vec, dtype=float).reshape(-1)
+    if arr.size == 0:
+        return 0.0
+    nrm = _safe_l2_norm(arr)
+    if np.isfinite(nrm):
+        return nrm
+    peak = float(np.max(np.abs(arr)))
+    return peak if np.isfinite(peak) else 0.0
+
+
+def _finite_col_scales(mat: np.ndarray) -> np.ndarray:
+    """Guaranteed-finite positive column scales for a 2D matrix (L2, L-inf fallback)."""
+    arr = np.asarray(mat, dtype=float)
+    if arr.ndim != 2 or arr.shape[1] == 0:
+        return np.zeros(arr.shape[1] if arr.ndim == 2 else 0, dtype=float)
+    if arr.shape[0] == 0:
+        return np.ones(arr.shape[1], dtype=float)
+    norms = _safe_col_norms(arr)
+    peaks = np.max(np.abs(arr), axis=0)
+    raw = np.where(np.isfinite(norms), norms, peaks)
+    return np.where(np.isfinite(raw) & (raw > 1e-300), raw, 1.0)
+
+
 def _bad_trial_barrier(
     z_value: np.ndarray,
     z_anchor: np.ndarray,
@@ -1884,7 +1909,7 @@ def minimize_adaptive_alm(
         if eff_mult_max is not None and np.any(measure_dict["shift"] > eff_mult_max):
             return False
         if use_scale_relative_tol:
-            with np.errstate(over="ignore"):
+            with np.errstate(over="ignore", invalid="ignore"):
                 norm_grad = measure_dict["augmented_grad"] / fixed_reference
                 comp_scaled = (
                     measure_dict["complementarity_gap"] / fixed_reference
@@ -2070,7 +2095,7 @@ def minimize_adaptive_alm(
         def _augmented_from_physics(physics: ALMPhysics) -> Tuple[float, np.ndarray]:
             values = np.asarray(physics.constraint_values, dtype=float)
             reference_value = float(reference)
-            with np.errstate(over="ignore"):
+            with np.errstate(over="ignore", invalid="ignore"):
                 penalty_scaled = float(penalty_physical) / reference_value
                 active_values = values[non_topological_indices] + active_margins
                 active_multipliers_scaled = (
@@ -2351,23 +2376,28 @@ def minimize_adaptive_alm(
         solver_dual = np.array(dual_values, dtype=float, copy=True)
         if non_topological_indices.size > 0:
             solver_dual[non_topological_indices] += active_margins
-            shifted_violation = float(
-                _max_value(
-                    np.abs(
-                        np.maximum(
-                            solver_dual[non_topological_indices],
-                            -multipliers[non_topological_indices]
-                            / penalty_physical,
+            with np.errstate(over="ignore", invalid="ignore"):
+                shifted_violation = float(
+                    _max_value(
+                        np.abs(
+                            np.maximum(
+                                solver_dual[non_topological_indices],
+                                -multipliers[non_topological_indices]
+                                / penalty_physical,
+                            )
                         )
                     )
                 )
-            )
         else:
             shifted_violation = 0.0
         if not converged and non_topological_indices.size > 0:
             if settings.use_dual_update_gate:
                 if use_scale_relative_tol:
-                    norm_grad = measure["augmented_grad"] / fixed_reference
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        norm_grad = measure["augmented_grad"] / fixed_reference
+                        penalty_ratio = (
+                            float(penalty_physical) / float(fixed_reference)
+                        )
                     if physical_bounds is not None:
                         stationarity_for_gate = _safe_l2_norm(
                             _bound_projected_gradient(
@@ -2377,7 +2407,10 @@ def minimize_adaptive_alm(
                     else:
                         stationarity_for_gate = _safe_l2_norm(norm_grad)
                     penalty_for_gate = max(
-                        1e-12, penalty_physical / fixed_reference
+                        1e-12,
+                        min(penalty_ratio, _MAX_FINITE_SCALE)
+                        if np.isfinite(penalty_ratio)
+                        else _MAX_FINITE_SCALE,
                     )
                 else:
                     stationarity_for_gate = float(
@@ -2404,11 +2437,12 @@ def minimize_adaptive_alm(
                 gate = True
             if gate:
                 updated = np.array(multipliers, dtype=float, copy=True)
-                raw_updated = (
-                    multipliers[non_topological_indices]
-                    + penalty_physical
-                    * solver_dual[non_topological_indices]
-                )
+                with np.errstate(over="ignore", invalid="ignore"):
+                    raw_updated = (
+                        multipliers[non_topological_indices]
+                        + penalty_physical
+                        * solver_dual[non_topological_indices]
+                    )
                 mult_cap = (
                     min(eff_multiplier_max, _MAX_FINITE_SCALE)
                     if (

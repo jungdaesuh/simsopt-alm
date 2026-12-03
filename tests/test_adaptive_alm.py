@@ -1626,19 +1626,26 @@ class AdaptiveHardeningTests(unittest.TestCase):
             self.assertTrue(
                 np.all(_safe_col_norms(np.full((4, 2), 1e308)) == np.inf)
             )
-            res = minimize_adaptive_alm(
-                np.array([1.0]),
-                (),
-                lambda x: ALMPhysics(
-                    1e-200, np.array([1e155]), np.zeros(0), ()
-                ),
-                AdaptiveALMSettings(
-                    reference_floor=1e-200,
-                    max_outer_iterations=2,
-                    max_physics_evals=4,
-                ),
-            )
-            self.assertFalse(res.success)
+            for use_gate in (False, True):
+                for bounds in (None, [(0.0, 2.0)]):
+                    res = minimize_adaptive_alm(
+                        np.array([1.0]),
+                        ("c0",),
+                        lambda x: ALMPhysics(
+                            1e-200,
+                            np.array([1e155]),
+                            np.array([0.1]),
+                            (np.array([1.0]),),
+                        ),
+                        AdaptiveALMSettings(
+                            reference_floor=1e-200,
+                            use_dual_update_gate=use_gate,
+                            max_outer_iterations=2,
+                            max_physics_evals=5,
+                        ),
+                        base_bounds=bounds,
+                    )
+                    self.assertFalse(res.success)
 
 
 if __name__ == "__main__":

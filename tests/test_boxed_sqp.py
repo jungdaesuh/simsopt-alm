@@ -3129,6 +3129,153 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
         self.assertFalse(h_mut.success)
         self.assertEqual(h_mut.termination_reason, "feasibility_tol_not_met")
 
+    def test_ruiz_equilibration_anisotropy_and_1e308_norm_overflow(self) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Exact Codex 90eea2d blocker: 2^52 row-scale anisotropy makes
+            # column-only scaling numerically rank-deficient.
+            x0 = np.full(2, 0.5)
+            rows = np.array([[2.0 ** 40, 2.0 ** -13], [2.0 ** 40, 2.0 ** -12]])
+            grad = np.array([-(2.0 ** 41), -13.0 / 32768.0])
+            for order in ((0, 1), (1, 0)):
+                r_ord = rows[list(order)]
+                for f0 in (1e-6, 1.0, 1e6):
+                    gs = grad * f0
+
+                    def _phys(x, f_val=f0, g_val=gs, r_mat=r_ord):
+                        d = x - x0
+                        return ALMPhysics(
+                            float(f_val + g_val @ d),
+                            g_val,
+                            r_mat @ d,
+                            tuple(r_mat),
+                        )
+
+                    cfgs = (
+                        (SQPSettings(), SQPSettings(max_physics_evals=1))
+                        if f0 == 1.0
+                        else (SQPSettings(max_physics_evals=1),)
+                    )
+                    bounds_cases = (
+                        ([(0.0, None)] * 2, None)
+                        if f0 == 1.0
+                        else ([(0.0, None)] * 2,)
+                    )
+                    for b_case in bounds_cases:
+                        for cfg in cfgs:
+                            res = minimize_boxed_sqp(
+                                x0, ("g0", "g1"), _phys, cfg, base_bounds=b_case
+                            )
+                            self.assertTrue(
+                                res.success,
+                                msg=(
+                                    f"order={order} f0={f0} b={b_case} "
+                                    f"reason={res.termination_reason} "
+                                    f"stat={res.kkt_witness.stationarity_norm}"
+                                ),
+                            )
+                            self.assertEqual(
+                                res.kkt_witness.complementarity_gap, 0.0
+                            )
+                            if f0 == 1.0:
+                                self.assertEqual(
+                                    res.kkt_witness.stationarity_norm, 0.0
+                                )
+
+            # 3D near-bound clip + 2^40/2^-13 row anisotropy.
+            w_3d = nonnegative_kkt_witness(
+                np.array([3.0 + 0.5e8, -(2.0 ** 41), -13.0 / 32768.0]),
+                np.zeros(2),
+                (
+                    np.array([1e8, 2.0 ** 40, 2.0 ** -13]),
+                    np.array([-1e8, 2.0 ** 40, 2.0 ** -12]),
+                ),
+                x=np.array([3e-7, 0.5, 0.5]),
+                base_bounds=[(0.0, None)] * 3,
+                stationarity_tol=1e-6,
+                complementarity_tol=1e-6,
+            )
+            self.assertLessEqual(w_3d.stationarity_norm, 3.01e-7)
+
+            # Simultaneous 2^80 row and 2^-40 column anisotropy.
+            dr = np.array([2.0 ** 40, 2.0 ** -40])
+            dc = np.array([1.0, 2.0 ** -40])
+            m_mat = np.array([[1.0, 1.0], [0.5, 1.0]])
+            a_rc = (dr[:, None] * m_mat) * dc[None, :]
+            g_rc = -(dr * (m_mat @ np.array([0.75, 1.25])))
+            w_rc = nonnegative_kkt_witness(
+                g_rc,
+                np.zeros(2),
+                tuple(a_rc.T),
+                stationarity_tol=1e-6,
+                complementarity_tol=1e-6,
+            )
+            self.assertEqual(w_rc.stationarity_norm, 0.0)
+
+            # Row anisotropy + parallel slack row shifts weight to zero-slack copy.
+            rows_par = (
+                np.array([2.0 ** 40, 2.0 ** -13]),
+                np.array([2.0 ** 40, 2.0 ** -12]),
+                np.array([2.0 ** 40, 2.0 ** -13]),
+            )
+            w_par = nonnegative_kkt_witness(
+                grad,
+                np.array([-1e-4, 0.0, 0.0]),
+                rows_par,
+                stationarity_tol=1e-6,
+                complementarity_tol=1e-6,
+            )
+            self.assertEqual(w_par.stationarity_norm, 0.0)
+            self.assertEqual(w_par.complementarity_gap, 0.0)
+
+            # Inconsistent anisotropic system preserves physical L2 minimum.
+            w_inc = nonnegative_kkt_witness(
+                np.array([-1e6, -2.0]),
+                np.zeros(1),
+                (np.array([1e6, 1e-6]),),
+            )
+            self.assertAlmostEqual(w_inc.stationarity_norm, 2.0, places=5)
+
+            # 4x1e308 inputs whose Euclidean norm overflows float64 must still
+            # recover exact u=[1] with zero warnings (exact, parallel, near-bound).
+            g_308 = np.full(4, -1e308)
+            a_308 = np.full(4, 1e308)
+            for bounds in (None, [(0.0, None)] * 4):
+                w_308 = nonnegative_kkt_witness(
+                    g_308,
+                    np.zeros(1),
+                    (a_308,),
+                    x=None if bounds is None else np.full(4, 0.5),
+                    base_bounds=bounds,
+                    stationarity_tol=1e-6,
+                    complementarity_tol=1e-6,
+                )
+                self.assertEqual(w_308.stationarity_norm, 0.0)
+                self.assertEqual(w_308.complementarity_gap, 0.0)
+                np.testing.assert_allclose(w_308.multipliers, [1.0], rtol=0, atol=0)
+
+            w_308_par = nonnegative_kkt_witness(
+                g_308,
+                np.array([-1e-5, 0.0]),
+                (a_308, a_308),
+                stationarity_tol=1e-6,
+                complementarity_tol=1e-6,
+            )
+            self.assertEqual(w_308_par.stationarity_norm, 0.0)
+            self.assertEqual(w_308_par.complementarity_gap, 0.0)
+
+            w_308_clip = nonnegative_kkt_witness(
+                np.array([-0.5e308, -1e308, -1e308, -1e308]),
+                np.zeros(1),
+                (a_308,),
+                x=np.array([3e-7, 0.5, 0.5, 0.5]),
+                base_bounds=[(0.0, None)] * 4,
+                stationarity_tol=1e-6,
+                complementarity_tol=1e-6,
+            )
+            self.assertLessEqual(w_308_clip.stationarity_norm, 3.01e-7)
+
 
 if __name__ == "__main__":
     unittest.main()
