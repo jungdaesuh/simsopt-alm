@@ -894,11 +894,13 @@ def nonnegative_kkt_witness(
                             s_rows = []
                             s_rhs = []
                             s_slack_idx = []
+                            s_weights = []
                             s_map = []
                             if cur_hi.size > 0:
                                 for k, idx_hi in enumerate(cur_hi):
                                     m = len(s_map)
                                     s_map.append(("hi", int(k)))
+                                    s_weights.append(max(float(hi_diff[idx_hi]), 0.0))
                                     s_rows.append(a_scaled[idx_hi])
                                     s_rhs.append(hi_scaled[idx_hi] - g_scaled[idx_hi])
                                     s_slack_idx.append(m)
@@ -910,6 +912,7 @@ def nonnegative_kkt_witness(
                                 for k, idx_lo in enumerate(cur_lo):
                                     m = len(s_map)
                                     s_map.append(("lo", int(k)))
+                                    s_weights.append(max(float(-lo_diff[idx_lo]), 0.0))
                                     s_rows.append(-a_scaled[idx_lo])
                                     s_rhs.append(g_scaled[idx_lo] - lo_scaled[idx_lo])
                                     s_slack_idx.append(m)
@@ -929,7 +932,21 @@ def nonnegative_kkt_witness(
                                 comp_r = np.concatenate([slack_scaled / c_scale, np.zeros(n_slacks)])
                                 a_sl = np.vstack([a_sl, comp_r[np.newaxis, :]])
                                 b_sl = np.concatenate([b_sl, np.array([complementarity_tol / c_scale])])
-                            c_sl = np.concatenate([np.zeros(n_active), np.ones(n_slacks)])
+                            w_arr = np.asarray(s_weights, dtype=float)
+                            if stationarity_tol is not None:
+                                w_norm = np.where(
+                                    w_arr > stationarity_tol * (1.0 + 1e-12),
+                                    1e4,
+                                    1.0,
+                                )
+                            else:
+                                w_max = float(np.max(w_arr))
+                                w_norm = (
+                                    np.maximum(w_arr / w_max, 1e-6)
+                                    if w_max > 1e-30
+                                    else np.ones(n_slacks, dtype=float)
+                                )
+                            c_sl = np.concatenate([np.zeros(n_active), w_norm])
                             sl_res = linprog(
                                 c_sl,
                                 A_ub=a_sl,
