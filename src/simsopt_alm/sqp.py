@@ -18,7 +18,6 @@ force-limited stellarator benchmarks:
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-import heapq
 from numbers import Integral, Real
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -1034,7 +1033,8 @@ def nonnegative_kkt_witness(
                             pq = [(root_score, 0, tie_counter, ent_hi, ent_lo)]
                             queued_sets = {(tuple(ent_hi.tolist()), tuple(ent_lo.tolist()))}
                             while pq and lp_budget > 0 and not found_ok:
-                                _, depth, _, cur_hi, cur_lo = heapq.heappop(pq)
+                                best_idx = min(range(len(pq)), key=pq.__getitem__)
+                                _, depth, _, cur_hi, cur_lo = pq.pop(best_idx)
                                 _, _, all_order, _ = _next_drop_candidates(cur_hi, cur_lo)
                                 for kind, pos in all_order:
                                     if lp_budget <= 0:
@@ -1075,8 +1075,8 @@ def nonnegative_kkt_witness(
                                                 nxt_hi, nxt_lo
                                             )
                                         tie_counter += 1
-                                        heapq.heappush(
-                                            pq, (score, depth + 1, tie_counter, nxt_hi, nxt_lo)
+                                        pq.append(
+                                            (score, depth + 1, tie_counter, nxt_hi, nxt_lo)
                                         )
 
         if stat_proj > stat_target:
