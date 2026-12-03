@@ -445,194 +445,226 @@ def nonnegative_kkt_witness(
             active_indices=active_indices,
         )
 
-    # Stage 1: minimum-stationarity nonnegative least squares.
-    try:
-        fitted, _residual_norm = nnls(active_matrix, -grad)
-    except RuntimeError:
-        fitted = np.zeros(fit_count, dtype=float)
-    u_best = np.maximum(0.0, np.asarray(fitted, dtype=float))
-    stat_best, comp_best = _metrics(u_best)
-    qr_cache = None
+    # Stage 1-3 helper so we can retry with near-bound columns if tight
+    # (1e-12) bound columns miss projected stationarity near an active bound.
+    def _solve_fit(b_cols: List[np.ndarray]) -> Tuple[np.ndarray, float, float]:
+        fit_cols = [rows[index] for index in active_indices] + b_cols
+        a_mat = np.column_stack(fit_cols)
+        f_count = int(a_mat.shape[1])
+        s_ext = np.concatenate(
+            [constraint_slack, np.zeros(len(b_cols), dtype=float)]
+        )
+        try:
+            fit_raw, _ = nnls(a_mat, -grad)
+        except RuntimeError:
+            fit_raw = np.zeros(f_count, dtype=float)
+        u_sol = np.maximum(0.0, np.asarray(fit_raw, dtype=float))
+        s_sol, c_sol = _metrics(u_sol)
+        qr_local = None
 
-    # Stage 2: minimum-complementarity representative on the optimal face.
-    # This always runs (even without a tolerance) so diagnostics do not depend
-    # on which of several equally stationary NNLS solutions SciPy returns.
-    if float(np.dot(slack_ext, u_best)) > 0.0:
-        q_matrix, r_matrix = np.linalg.qr(
-            active_matrix, mode="reduced"
-        )
-        qr_cache = (q_matrix, r_matrix)
-        rhs = r_matrix @ np.maximum(
-            0.0, np.asarray(fitted, dtype=float)
-        )
-        col_norms = np.linalg.norm(r_matrix, axis=0)
-        col_scale = np.where(col_norms > 1e-30, col_norms, 1.0)
-        r_scaled = r_matrix / col_scale[np.newaxis, :]
-        lp_slack = slack_ext / col_scale
-        slack_max = float(np.max(lp_slack))
-        lp_cost = lp_slack / slack_max if slack_max > 0.0 else lp_slack
-        lp_res = linprog(
-            lp_cost,
-            A_eq=r_scaled,
-            b_eq=rhs,
-            bounds=(0.0, None),
-            method="highs",
-        )
-        if not (lp_res.success and lp_res.x is not None):
-            tol_eq = 1e-12 * max(
-                1.0, float(np.max(np.abs(rhs))) if rhs.size else 0.0
-            )
+        if float(np.dot(s_ext, u_sol)) > 0.0:
+            q_mat, r_mat = np.linalg.qr(a_mat, mode="reduced")
+            qr_local = (q_mat, r_mat)
+            rhs = r_mat @ np.maximum(0.0, np.asarray(fit_raw, dtype=float))
+            col_norms = np.linalg.norm(r_mat, axis=0)
+            col_scale = np.where(col_norms > 1e-30, col_norms, 1.0)
+            r_scaled = r_mat / col_scale[np.newaxis, :]
+            lp_slack = s_ext / col_scale
+            slack_max = float(np.max(lp_slack))
+            lp_cost = lp_slack / slack_max if slack_max > 0.0 else lp_slack
             lp_res = linprog(
                 lp_cost,
-                A_ub=np.vstack([r_scaled, -r_scaled]),
-                b_ub=np.concatenate([rhs + tol_eq, -rhs + tol_eq]),
+                A_eq=r_scaled,
+                b_eq=rhs,
                 bounds=(0.0, None),
                 method="highs",
             )
-        if lp_res.success and lp_res.x is not None:
-            u_lp = np.maximum(
-                0.0, np.asarray(lp_res.x, dtype=float) / col_scale
-            )
-            stat_lp, comp_lp = _metrics(u_lp)
-            stat_scale = max(1.0, stat_best, float(np.linalg.norm(grad)))
-            stat_within_tol = (
-                stationarity_tol is None
-                or stat_best > stationarity_tol
-                or stat_lp <= stationarity_tol
-            )
-            if (
-                stat_within_tol
-                and stat_lp <= stat_best + 1e-11 * stat_scale
-                and comp_lp < comp_best
-            ):
-                u_best = u_lp
-                stat_best, comp_best = stat_lp, comp_lp
-
-    # Stage 3: joint stationarity/complementarity fit within the supplied
-    # tolerances.  Individual slack caps are not enough when several active
-    # rows each consume part of the complementarity budget.
-    if (
-        complementarity_tol is not None
-        and comp_best > complementarity_tol
-    ):
-        if qr_cache is None:
-            q_matrix, r_matrix = np.linalg.qr(
-                active_matrix, mode="reduced"
-            )
-            qr_cache = (q_matrix, r_matrix)
-        else:
-            q_matrix, r_matrix = qr_cache
-        g_proj = q_matrix.T @ (-grad)
-        upper = np.full(fit_count, np.inf, dtype=float)
-        positive_slack = slack_ext > 0.0
-        upper[positive_slack] = (
-            complementarity_tol / slack_ext[positive_slack]
-        )
-        free_cols = upper > 0.0
-        u_cap = np.zeros(fit_count, dtype=float)
-        g_norm_val = float(np.linalg.norm(g_proj))
-        g_scale = g_norm_val if g_norm_val > 1e-30 else 1.0
-        if np.any(free_cols):
-            r_free = r_matrix[:, free_cols]
-            col_norms = np.linalg.norm(r_free, axis=0)
-            col_scale = np.where(col_norms > 1e-30, col_norms, 1.0)
-            r_norm = r_free / col_scale[np.newaxis, :]
-            g_norm = g_proj / g_scale
-            ub_norm = upper[free_cols] * (col_scale / g_scale)
-            try:
-                ls_res = lsq_linear(
-                    r_norm,
-                    g_norm,
-                    bounds=(0.0, ub_norm),
-                    method="trf",
-                    tol=1e-15,
+            if not (lp_res.success and lp_res.x is not None):
+                tol_eq = 1e-12 * max(
+                    1.0, float(np.max(np.abs(rhs))) if rhs.size else 0.0
                 )
-                u_cap[free_cols] = np.maximum(
-                    0.0,
-                    np.asarray(ls_res.x, dtype=float) * (g_scale / col_scale),
+                lp_res = linprog(
+                    lp_cost,
+                    A_ub=np.vstack([r_scaled, -r_scaled]),
+                    b_ub=np.concatenate([rhs + tol_eq, -rhs + tol_eq]),
+                    bounds=(0.0, None),
+                    method="highs",
                 )
-            except (RuntimeError, ValueError):
-                u_cap = np.minimum(u_best, upper)
-
-        stat_ls, comp_ls = _metrics(u_cap)
-        if comp_ls > complementarity_tol or (
-            stationarity_tol is not None and stat_ls > stationarity_tol
-        ):
-            all_col_norms = np.linalg.norm(r_matrix, axis=0)
-            all_col_scale = np.where(
-                all_col_norms > 1e-30, all_col_norms, 1.0
-            )
-            var_scale = g_scale / all_col_scale
-            r_qp = r_matrix / all_col_scale[np.newaxis, :]
-            g_qp = g_proj / g_scale
-            ub_qp = upper / var_scale
-            slack_qp = slack_ext * var_scale
-            v_start = np.where(var_scale > 0.0, u_cap / var_scale, 0.0)
-            slack_dot = float(np.dot(slack_qp, v_start))
-            if slack_dot > complementarity_tol and slack_dot > 0.0:
-                v_start[positive_slack] *= complementarity_tol / slack_dot
-
-            comp_scale = (
-                complementarity_tol if complementarity_tol > 1e-30 else 1.0
-            )
-
-            def _qp_objective(v_vec):
-                diff = r_qp @ v_vec - g_qp
-                return 0.5 * float(np.dot(diff, diff))
-
-            def _qp_gradient(v_vec):
-                return r_qp.T @ (r_qp @ v_vec - g_qp)
-
-            def _budget(v_vec):
-                return (
-                    complementarity_tol - float(np.dot(slack_qp, v_vec))
-                ) / comp_scale
-
-            def _budget_jac(v_vec):
-                return -slack_qp / comp_scale
-
-            qp_bounds = [
-                (
-                    0.0,
-                    None if not np.isfinite(ub_i) else float(ub_i),
+            if lp_res.success and lp_res.x is not None:
+                u_lp = np.maximum(
+                    0.0, np.asarray(lp_res.x, dtype=float) / col_scale
                 )
-                for ub_i in ub_qp
-            ]
-            try:
-                qp_res = minimize(
-                    _qp_objective,
-                    v_start,
-                    jac=_qp_gradient,
-                    bounds=qp_bounds,
-                    constraints=(
-                        {
-                            "type": "ineq",
-                            "fun": _budget,
-                            "jac": _budget_jac,
-                        },
-                    ),
-                    method="SLSQP",
-                    options={"maxiter": 200, "ftol": 1e-15},
+                s_lp, c_lp = _metrics(u_lp)
+                s_scale = max(1.0, s_sol, float(np.linalg.norm(grad)))
+                s_within = (
+                    stationarity_tol is None
+                    or s_sol > stationarity_tol
+                    or s_lp <= stationarity_tol
                 )
-                if qp_res.x is not None:
-                    u_cap = np.maximum(
-                        0.0, np.asarray(qp_res.x, dtype=float) * var_scale
+                if (
+                    s_within
+                    and s_lp <= s_sol + 1e-11 * s_scale
+                    and c_lp < c_sol
+                ):
+                    u_sol = u_lp
+                    s_sol, c_sol = s_lp, c_lp
+
+        if complementarity_tol is not None and c_sol > complementarity_tol:
+            if qr_local is None:
+                q_mat, r_mat = np.linalg.qr(a_mat, mode="reduced")
+            else:
+                q_mat, r_mat = qr_local
+            g_proj = q_mat.T @ (-grad)
+            upper = np.full(f_count, np.inf, dtype=float)
+            pos_slack = s_ext > 0.0
+            upper[pos_slack] = complementarity_tol / s_ext[pos_slack]
+            free_cols = upper > 0.0
+            u_cap = np.zeros(f_count, dtype=float)
+            g_norm_val = float(np.linalg.norm(g_proj))
+            g_scale = g_norm_val if g_norm_val > 1e-30 else 1.0
+            if np.any(free_cols):
+                r_free = r_mat[:, free_cols]
+                c_norms = np.linalg.norm(r_free, axis=0)
+                c_scale = np.where(c_norms > 1e-30, c_norms, 1.0)
+                r_norm = r_free / c_scale[np.newaxis, :]
+                g_norm = g_proj / g_scale
+                ub_norm = upper[free_cols] * (c_scale / g_scale)
+                try:
+                    ls_res = lsq_linear(
+                        r_norm,
+                        g_norm,
+                        bounds=(0.0, ub_norm),
+                        method="trf",
+                        tol=1e-15,
                     )
-            except (RuntimeError, ValueError):
-                u_cap = np.maximum(0.0, v_start * var_scale)
+                    u_cap[free_cols] = np.maximum(
+                        0.0,
+                        np.asarray(ls_res.x, dtype=float) * (g_scale / c_scale),
+                    )
+                except (RuntimeError, ValueError):
+                    u_cap = np.minimum(u_sol, upper)
 
-            slack_dot = float(np.dot(slack_ext, u_cap))
-            if slack_dot > complementarity_tol and slack_dot > 0.0:
-                scale = np.nextafter(complementarity_tol / slack_dot, 0.0)
-                u_cap[positive_slack] *= max(0.0, float(scale))
-                if float(np.dot(slack_ext, u_cap)) > complementarity_tol:
-                    u_cap[positive_slack] *= 1.0 - 1e-14
+            s_ls, c_ls = _metrics(u_cap)
+            if c_ls > complementarity_tol or (
+                stationarity_tol is not None and s_ls > stationarity_tol
+            ):
+                all_c_norms = np.linalg.norm(r_mat, axis=0)
+                all_c_scale = np.where(
+                    all_c_norms > 1e-30, all_c_norms, 1.0
+                )
+                v_scale = g_scale / all_c_scale
+                r_qp = r_mat / all_c_scale[np.newaxis, :]
+                g_qp = g_proj / g_scale
+                ub_qp = upper / v_scale
+                s_qp = s_ext * v_scale
+                v_start = np.where(v_scale > 0.0, u_cap / v_scale, 0.0)
+                s_dot = float(np.dot(s_qp, v_start))
+                if s_dot > complementarity_tol and s_dot > 0.0:
+                    v_start[pos_slack] *= complementarity_tol / s_dot
+                c_scale = (
+                    complementarity_tol if complementarity_tol > 1e-30 else 1.0
+                )
 
-        stat_cap, comp_cap = _metrics(u_cap)
-        stat_limit = stat_best if stationarity_tol is None else stationarity_tol
-        if comp_cap <= complementarity_tol and stat_cap <= stat_limit:
-            u_best = u_cap
-            stat_best, comp_best = stat_cap, comp_cap
+                def _qp_obj(v_vec):
+                    diff = r_qp @ v_vec - g_qp
+                    return 0.5 * float(np.dot(diff, diff))
+
+                def _qp_grad(v_vec):
+                    return r_qp.T @ (r_qp @ v_vec - g_qp)
+
+                def _qp_budget(v_vec):
+                    return (
+                        complementarity_tol - float(np.dot(s_qp, v_vec))
+                    ) / c_scale
+
+                def _qp_budget_jac(v_vec):
+                    return -s_qp / c_scale
+
+                qp_bounds = [
+                    (0.0, None if not np.isfinite(ub_i) else float(ub_i))
+                    for ub_i in ub_qp
+                ]
+                try:
+                    qp_res = minimize(
+                        _qp_obj,
+                        v_start,
+                        jac=_qp_grad,
+                        bounds=qp_bounds,
+                        constraints=(
+                            {
+                                "type": "ineq",
+                                "fun": _qp_budget,
+                                "jac": _qp_budget_jac,
+                            },
+                        ),
+                        method="SLSQP",
+                        options={"maxiter": 200, "ftol": 1e-15},
+                    )
+                    if qp_res.x is not None:
+                        u_cap = np.maximum(
+                            0.0, np.asarray(qp_res.x, dtype=float) * v_scale
+                        )
+                except (RuntimeError, ValueError):
+                    u_cap = np.maximum(0.0, v_start * v_scale)
+
+                s_dot = float(np.dot(s_ext, u_cap))
+                if s_dot > complementarity_tol and s_dot > 0.0:
+                    scale = np.nextafter(complementarity_tol / s_dot, 0.0)
+                    u_cap[pos_slack] *= max(0.0, float(scale))
+                    if float(np.dot(s_ext, u_cap)) > complementarity_tol:
+                        u_cap[pos_slack] *= 1.0 - 1e-14
+
+            s_cap, c_cap = _metrics(u_cap)
+            s_limit = s_sol if stationarity_tol is None else stationarity_tol
+            if c_cap <= complementarity_tol and s_cap <= s_limit:
+                u_sol = u_cap
+                s_sol, c_sol = s_cap, c_cap
+
+        return u_sol, s_sol, c_sol
+
+    u_best, stat_best, comp_best = _solve_fit(bound_columns)
+
+    if checked_bounds is not None and (
+        stat_best > (0.0 if stationarity_tol is None else stationarity_tol)
+        or (complementarity_tol is not None and comp_best > complementarity_tol)
+    ):
+        band = active_tol_f if stationarity_tol is None else stationarity_tol
+        near_columns: List[np.ndarray] = []
+        x_array, bounds = checked_bounds
+        for i, (lo_i, hi_i) in enumerate(bounds):
+            if lo_i is not None and np.isfinite(lo_i):
+                lo_tol = max(1e-12 * max(1.0, abs(float(lo_i))), band)
+                if x_array[i] <= lo_i + lo_tol:
+                    col = np.zeros(dimension, dtype=float)
+                    col[i] = -1.0
+                    near_columns.append(col)
+            if hi_i is not None and np.isfinite(hi_i):
+                hi_tol = max(1e-12 * max(1.0, abs(float(hi_i))), band)
+                if x_array[i] >= hi_i - hi_tol:
+                    col = np.zeros(dimension, dtype=float)
+                    col[i] = 1.0
+                    near_columns.append(col)
+        if len(near_columns) > len(bound_columns):
+            u_near, stat_near, comp_near = _solve_fit(near_columns)
+            near_ok = (
+                (stationarity_tol is None or stat_near <= stationarity_tol)
+                and (
+                    complementarity_tol is None
+                    or comp_near <= complementarity_tol
+                )
+            )
+            best_ok = (
+                (stationarity_tol is None or stat_best <= stationarity_tol)
+                and (
+                    complementarity_tol is None
+                    or comp_best <= complementarity_tol
+                )
+            )
+            if (near_ok and not best_ok) or (
+                near_ok == best_ok
+                and (stat_near, comp_near) < (stat_best, comp_best)
+            ):
+                u_best = u_near
 
     return _witness(u_best)
 
@@ -1127,17 +1159,18 @@ def minimize_boxed_sqp(
         smooth_grads = tuple(
             physics_obj.constraint_grads[idx] for idx in smooth_indices
         )
-        fit_kwargs = {}
-        if apply_margins:
-            fit_kwargs["stationarity_tol"] = eff_stationarity_tol
-            fit_kwargs["complementarity_tol"] = eff_comp_tol
         sub_witness = nonnegative_kkt_witness(
             np.asarray(physics_obj.base_grad, dtype=float) / grad_scale,
             smooth_vals,
             smooth_grads,
             x=x_phys,
             base_bounds=witness_bounds,
-            **fit_kwargs
+            stationarity_tol=(
+                eff_stationarity_tol
+                if apply_margins
+                else eff_stationarity_tol * initial_reference
+            ),
+            complementarity_tol=eff_comp_tol,
         )
         full_multipliers = np.zeros(count, dtype=float)
         if smooth_idx_arr.size > 0:

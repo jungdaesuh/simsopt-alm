@@ -1364,6 +1364,30 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
             self.assertLessEqual(scaled_qp.stationarity_norm, 1e-6, reverse)
             self.assertLessEqual(scaled_qp.complementarity_gap, 1e-6, reverse)
 
+        # R4-F01: near-bound coordinate within projected stationarity tolerance.
+        for bound_pair, x_init, grad_vec, row_vec in (
+            ([(None, None), (0.0, None)], [0.0, 5e-7], [-1.0, 10.0], [1.0, -1.0]),
+            ([(None, None), (None, 0.0)], [0.0, -5e-7], [-1.0, -10.0], [1.0, 1.0]),
+        ):
+            x0_arr = np.array(x_init)
+            grad_arr = np.array(grad_vec)
+            row_arr = np.array(row_vec)
+            res = minimize_boxed_sqp(
+                x0_arr,
+                ["g"],
+                lambda x, g0=grad_arr, r0=row_arr, x_ref=x0_arr: ALMPhysics(
+                    base_value=float(1.0 + np.dot(g0, x - x_ref)),
+                    base_grad=g0.copy(),
+                    constraint_values=np.array([float(np.dot(r0, x - x_ref))]),
+                    constraint_grads=(r0.copy(),),
+                ),
+                SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+                base_bounds=bound_pair,
+            )
+            self.assertTrue(res.success, res.message)
+            self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
+            self.assertLessEqual(res.kkt_witness.complementarity_gap, 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()
