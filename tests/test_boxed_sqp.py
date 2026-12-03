@@ -1773,6 +1773,33 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
                     )
                     self.assertEqual(res.success, expect_ok, (sign, reverse, max_evals, res.message))
 
+        # R16-F01: bounded certificate search must remain available above 32
+        # enterable coordinates (11 blocks = 33D, 22 constraints).
+        rows_33d = np.kron(np.eye(11), block)
+        step_33d = 9e-7 / np.sqrt(11.0)
+        for bound_pair, sign in (([(0.0, None)] * 33, 1.0), ([(None, 0.0)] * 33, -1.0)):
+            for reverse in (False, True):
+                r_mat = sign * rows_33d
+                if reverse:
+                    r_mat = r_mat[::-1]
+                x0_arr = np.full(33, sign * step_33d)
+                grad_arr = np.full(33, sign * 10.0)
+                r_tuple = tuple(r_mat[i].copy() for i in range(r_mat.shape[0]))
+                res = minimize_boxed_sqp(
+                    x0_arr,
+                    [f"c{i}" for i in range(22)],
+                    lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
+                        base_value=float(1.0 + np.dot(g0, x - xr)),
+                        base_grad=g0.copy(),
+                        constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
+                        constraint_grads=rt,
+                    ),
+                    SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+                    base_bounds=bound_pair,
+                )
+                self.assertTrue(res.success, (sign, reverse, res.message))
+                self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

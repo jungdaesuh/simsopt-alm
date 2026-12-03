@@ -878,8 +878,8 @@ def nonnegative_kkt_witness(
 
                 if not _accept_lp(_solve_ent_lp(ent_hi, ent_lo)):
                     n_ent = int(ent_hi.size + ent_lo.size)
-                    if 1 < n_ent <= 32:
-                        lp_budget = 96
+                    if n_ent > 1:
+                        lp_budget = min(512, max(96, 4 * n_ent))
                         found_ok = False
                         tested_sets = {(tuple(ent_hi.tolist()), tuple(ent_lo.tolist()))}
                         drop_cache = {}
