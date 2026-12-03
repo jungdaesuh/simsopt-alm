@@ -2093,6 +2093,31 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
                 self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
                 self.assertLessEqual(res.kkt_witness.complementarity_gap, 1e-6)
 
+        # R26-F01: escape search must also cover coordinates that are
+        # unclipped at u=0 (r_init <= hi) but become clipped along the escape.
+        rows_r26 = np.array([[-1.0, -1.0, 0.0], [3.0, -1.0, 3.0]], dtype=float)
+        for bound_pair, sign in (([(0.0, None)] * 3, 1.0), ([(None, 0.0)] * 3, -1.0)):
+            for reverse in (False, True):
+                r_mat = sign * (rows_r26[::-1] if reverse else rows_r26)
+                x0_arr = sign * np.array([5e-7, 3e-6, 3e-6], dtype=float)
+                grad_arr = sign * np.array([-1.0, 9.0, -12.0], dtype=float)
+                r_tuple = tuple(r_mat[i].copy() for i in range(2))
+                res = minimize_boxed_sqp(
+                    x0_arr,
+                    ["c0", "c1"],
+                    lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
+                        base_value=float(1.0 + np.dot(g0, x - xr)),
+                        base_grad=g0.copy(),
+                        constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
+                        constraint_grads=rt,
+                    ),
+                    SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+                    base_bounds=bound_pair,
+                )
+                self.assertTrue(res.success, (sign, reverse, res.message))
+                self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
+                self.assertLessEqual(res.kkt_witness.complementarity_gap, 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -512,6 +512,28 @@ def stage2_spec_from_simsopt(
     curve_dofs = [
         _require_finite("curve dofs", curve.x).reshape(-1) for curve in base_curves
     ]
+    angles = (
+        2.0
+        * np.pi
+        * quadpoints[:, None]
+        * np.arange(1, order + 1, dtype=float)[None, :]
+    )
+    sines = np.sin(angles)
+    cosines = np.cos(angles)
+    for index, (curve, dofs) in enumerate(zip(base_curves, curve_dofs)):
+        coeffs = dofs.reshape(3, 2 * order + 1)
+        expected_gamma = (
+            coeffs[:, 0][None, :]
+            + sines @ coeffs[:, 1 : 2 * order : 2].T
+            + cosines @ coeffs[:, 2 : 2 * order + 1 : 2].T
+        )
+        actual_gamma = _require_finite("curve gamma", curve.gamma())
+        if actual_gamma.shape != expected_gamma.shape or not np.allclose(
+            actual_gamma, expected_gamma, rtol=1e-10, atol=1e-12
+        ):
+            raise ValueError(
+                f"base_curves[{index}] geometry does not match CurveXYZFourier(order={order}) dofs"
+            )
     current_triples = [_current_dof_and_scale(current) for current in currents]
     current_dofs = np.array([item[0] for item in current_triples], dtype=float)
     current_scales = np.array([item[1] for item in current_triples], dtype=float)

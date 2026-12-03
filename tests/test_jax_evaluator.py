@@ -20,6 +20,7 @@ from simsopt.geo import (
     CurveLength,
     CurveXYZFourier,
     MeanSquaredCurvature,
+    RotatedCurve,
     SurfaceRZFourier,
     create_equally_spaced_curves,
 )
@@ -723,7 +724,17 @@ class Stage2JAXControlValidationTests(unittest.TestCase):
         surf = SurfaceRZFourier(nfp=2, stellsym=True)
         for pair in ([c1, c2], [c2, c1]):
             with self.assertRaises(ValueError):
-                stage2_spec_from_simsopt(pair, [1.0, 1.0], surf)
+                stage2_spec_from_simsopt(pair, [Current(1.0), Current(1.0)], surf)
+
+    def test_extract_stellarator_data_rejects_transformed_curves(self):
+        # R26-F02: wrapped/transformed curves such as RotatedCurve expose
+        # underlying unrotated .x coefficients and must be rejected.
+        c1 = CurveXYZFourier(16, 1)
+        c1.x = np.ones(9)
+        rot = RotatedCurve(c1, 0.7, False)
+        surf = SurfaceRZFourier(nfp=2, stellsym=True)
+        with self.assertRaises(ValueError):
+            stage2_spec_from_simsopt([rot], [Current(1.0)], surf)
 
 
 if __name__ == "__main__":

@@ -923,7 +923,20 @@ def nonnegative_kkt_witness(
             ent_lo = np.flatnonzero(
                 (r_init < lo_scaled) & np.any(a_scaled > 1e-15, axis=1)
             )
-            if ent_hi.size > 0 or ent_lo.size > 0:
+            ent_hi_all = np.flatnonzero(
+                np.isfinite(hi_scaled)
+                & ((r_init > hi_scaled) | np.any(a_scaled > 1e-15, axis=1))
+            )
+            ent_lo_all = np.flatnonzero(
+                np.isfinite(lo_scaled)
+                & ((r_init < lo_scaled) | np.any(a_scaled < -1e-15, axis=1))
+            )
+            if (
+                ent_hi.size > 0
+                or ent_lo.size > 0
+                or ent_hi_all.size > 0
+                or ent_lo_all.size > 0
+            ):
                 def _solve_ent_lp(hi_idx: np.ndarray, lo_idx: np.ndarray):
                     lp_rows = []
                     lp_rhs_zero = []
@@ -1002,12 +1015,16 @@ def nonnegative_kkt_witness(
                         u_proj, stat_proj, comp_proj = u_lp, stat_lp, comp_lp
                     return lp_ok
 
-                if not _accept_lp(_solve_ent_lp(ent_hi, ent_lo)):
-                    n_ent = int(ent_hi.size + ent_lo.size)
+                def _run_ent_search(seed_hi: np.ndarray, seed_lo: np.ndarray) -> bool:
+                    if seed_hi.size == 0 and seed_lo.size == 0:
+                        return False
+                    if _accept_lp(_solve_ent_lp(seed_hi, seed_lo)):
+                        return True
+                    n_ent = int(seed_hi.size + seed_lo.size)
                     if n_ent > 1:
                         lp_budget = min(1024, max(256, 24 * n_ent))
                         found_ok = False
-                        tested_sets = {(tuple(ent_hi.tolist()), tuple(ent_lo.tolist()))}
+                        tested_sets = {(tuple(seed_hi.tolist()), tuple(seed_lo.tolist()))}
                         drop_cache = {}
 
                         def _next_drop_candidates(cur_hi, cur_lo):
@@ -1122,7 +1139,7 @@ def nonnegative_kkt_witness(
                         for mode, pick_idx in (("bound", 0), ("pos", 0), ("pos", -1)):
                             if found_ok or lp_budget <= 0:
                                 break
-                            g_hi, g_lo = ent_hi, ent_lo
+                            g_hi, g_lo = seed_hi, seed_lo
                             while (
                                 (g_hi.size + g_lo.size) > 1
                                 and lp_budget > 0
@@ -1155,9 +1172,9 @@ def nonnegative_kkt_witness(
                         # alternative drop branches without combinatorial FIFO blowup.
                         if not found_ok and lp_budget > 0:
                             tie_counter = 0
-                            _, _, _, root_score = _next_drop_candidates(ent_hi, ent_lo)
-                            pq = [(root_score, 0, tie_counter, ent_hi, ent_lo)]
-                            queued_sets = {(tuple(ent_hi.tolist()), tuple(ent_lo.tolist()))}
+                            _, _, _, root_score = _next_drop_candidates(seed_hi, seed_lo)
+                            pq = [(root_score, 0, tie_counter, seed_hi, seed_lo)]
+                            queued_sets = {(tuple(seed_hi.tolist()), tuple(seed_lo.tolist()))}
                             while pq and lp_budget > 0 and not found_ok:
                                 best_idx = min(range(len(pq)), key=pq.__getitem__)
                                 _, depth, _, cur_hi, cur_lo = pq.pop(best_idx)
@@ -1204,6 +1221,15 @@ def nonnegative_kkt_witness(
                                         pq.append(
                                             (score, depth + 1, tie_counter, nxt_hi, nxt_lo)
                                         )
+                        return found_ok
+                    return False
+
+                if not _run_ent_search(ent_hi, ent_lo):
+                    if not (
+                        np.array_equal(ent_hi_all, ent_hi)
+                        and np.array_equal(ent_lo_all, ent_lo)
+                    ):
+                        _run_ent_search(ent_hi_all, ent_lo_all)
 
         if stat_proj > stat_target:
             # Fallback ray along summed individual escape steps.
