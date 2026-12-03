@@ -1722,6 +1722,32 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
                 self.assertTrue(res.success, (sign, reverse, res.message))
                 self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
 
+        # R14-F01: dropping a zero-slack coordinate is required when the slack LP
+        # attributes positive slack only to another coordinate.
+        rows_r14 = np.array([[-1.5, -1.5, -1.25], [2.5, 0.5, 0.25]], dtype=float)
+        for bound_pair, sign in (([(0.0, None)] * 3, 1.0), ([(None, 0.0)] * 3, -1.0)):
+            for reverse in (False, True):
+                r_mat = sign * rows_r14
+                if reverse:
+                    r_mat = r_mat[::-1]
+                x0_arr = sign * np.array([9e-7, 3e-6, 3e-6], dtype=float)
+                grad_arr = np.full(3, sign * 10.0)
+                r_tuple = tuple(r_mat[i].copy() for i in range(2))
+                res = minimize_boxed_sqp(
+                    x0_arr,
+                    ["c0", "c1"],
+                    lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
+                        base_value=float(1.0 + np.dot(g0, x - xr)),
+                        base_grad=g0.copy(),
+                        constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
+                        constraint_grads=rt,
+                    ),
+                    SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+                    base_bounds=bound_pair,
+                )
+                self.assertTrue(res.success, (sign, reverse, res.message))
+                self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

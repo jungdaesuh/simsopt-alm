@@ -939,18 +939,20 @@ def nonnegative_kkt_witness(
                             )
                             lp_budget -= 1
                             if not (sl_res.success and sl_res.x is not None):
-                                drop_cache[key] = []
-                                return []
+                                drop_cache[key] = ([], [])
+                                return ([], [])
                             slacks = sl_res.x[n_active:]
-                            drop_order = [
+                            sorted_idx = np.argsort(-slacks)
+                            all_order = [s_map[m] for m in sorted_idx]
+                            pos_order = [
                                 s_map[m]
-                                for m in np.argsort(-slacks)
+                                for m in sorted_idx
                                 if slacks[m] > 1e-12
                             ]
-                            if not drop_order:
-                                drop_order = s_map
-                            drop_cache[key] = drop_order
-                            return drop_order
+                            if not pos_order:
+                                pos_order = all_order
+                            drop_cache[key] = (pos_order, all_order)
+                            return (pos_order, all_order)
 
                         def _drop_one(cur_hi, cur_lo, kind, pos):
                             if kind == "hi":
@@ -968,7 +970,7 @@ def nonnegative_kkt_witness(
                                 and lp_budget > 0
                                 and not found_ok
                             ):
-                                order = _next_drop_candidates(g_hi, g_lo)
+                                order, _ = _next_drop_candidates(g_hi, g_lo)
                                 if not order:
                                     break
                                 kind, pos = order[pick_idx]
@@ -984,13 +986,15 @@ def nonnegative_kkt_witness(
                                         break
                                 g_hi, g_lo = nxt_hi, nxt_lo
 
-                        # BFS fallback explores alternative drop branches if greedy missed.
+                        # BFS fallback explores alternative drop branches (including zero-slack
+                        # coordinates ordered after positive-slack ones) if greedy missed.
                         if not found_ok and lp_budget > 0:
                             queue = [(ent_hi, ent_lo)]
                             queued_sets = {(tuple(ent_hi.tolist()), tuple(ent_lo.tolist()))}
                             while queue and lp_budget > 0 and not found_ok:
                                 cur_hi, cur_lo = queue.pop(0)
-                                for kind, pos in _next_drop_candidates(cur_hi, cur_lo):
+                                _, all_order = _next_drop_candidates(cur_hi, cur_lo)
+                                for kind, pos in all_order:
                                     if lp_budget <= 0:
                                         break
                                     nxt_hi, nxt_lo = _drop_one(cur_hi, cur_lo, kind, pos)
