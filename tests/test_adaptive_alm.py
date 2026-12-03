@@ -1378,6 +1378,63 @@ class AdaptiveHardeningTests(unittest.TestCase):
         self.assertFalse(r_hc_surr_comp.success)
         self.assertNotEqual(r_hc_surr_comp.termination_reason, "converged")
 
+        # Codex R33-F01: exact augmented-gradient evaluation prevents 1e12-scale
+        # cancellation from falsely certifying stationarity in ALM.
+        r_r33 = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["g"],
+            lambda x: ALMPhysics(
+                1.0 - 3e11 * float(x[0]),
+                np.array([-3e11]),
+                np.array([3e-7 + 1e12 * float(x[0])]),
+                (np.array([1e12]),),
+            ),
+            AdaptiveALMSettings(
+                relative_penalty_init=1e6, max_outer_iterations=1
+            ),
+        )
+        self.assertFalse(r_r33.success)
+        self.assertNotEqual(r_r33.termination_reason, "converged")
+        self.assertAlmostEqual(
+            r_r33.history[0].stationarity_physical,
+            1.1102230246251565e-5,
+            places=12,
+        )
+
+        # Codex R33 advisory: extreme-scale gradients must not underflow to 0
+        # or overflow to inf/ValueError in adaptive ALM.
+        r_tiny_alm = minimize_adaptive_alm(
+            np.array([0.0]),
+            [],
+            lambda x: ALMPhysics(
+                1.0 + 1e-170 * float(x[0]),
+                np.array([1e-170]),
+                np.zeros(0),
+                (),
+            ),
+            AdaptiveALMSettings(
+                max_outer_iterations=1,
+                max_physics_evals=1,
+                stationarity_tol=5e-171,
+            ),
+        )
+        self.assertFalse(r_tiny_alm.success)
+        self.assertEqual(r_tiny_alm.stationarity_norm, 1e-170)
+
+        r_huge_alm = minimize_adaptive_alm(
+            np.array([0.0]),
+            [],
+            lambda x: ALMPhysics(
+                1.0 + 1e155 * float(x[0]),
+                np.array([1e155]),
+                np.zeros(0),
+                (),
+            ),
+            AdaptiveALMSettings(max_outer_iterations=1, max_physics_evals=1),
+        )
+        self.assertFalse(r_huge_alm.success)
+        self.assertEqual(r_huge_alm.stationarity_norm, 1e155)
+
         with self.assertRaises(ValueError):
             minimize_adaptive_alm(
                 np.array([0.0]),

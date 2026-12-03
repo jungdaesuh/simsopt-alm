@@ -994,6 +994,168 @@ def _run_topological_check(
     return bool(ok), reason
 
 
+def _float_to_int_exp(x: float) -> Tuple[int, int]:
+    """Return ``(mantissa_int, exp2)`` such that ``x == mantissa_int * 2**exp2``."""
+    num, den = x.as_integer_ratio()
+    return num, -(den.bit_length() - 1)
+
+
+def _round_int_pow2_to_float(total: int, exp2: int) -> float:
+    """Round exact dyadic ``total * 2**exp2`` to IEEE-754 nearest-even float64."""
+    if total == 0:
+        return 0.0
+    neg = total < 0
+    mag = -total if neg else total
+    bits = mag.bit_length()
+    shift = max(bits - 53, -1074 - exp2)
+    if shift > 0:
+        q = mag >> shift
+        rem = mag & ((1 << shift) - 1)
+        half = 1 << (shift - 1)
+        if rem > half or (rem == half and (q & 1)):
+            q += 1
+        out_exp = exp2 + shift
+        if q == (1 << 53):
+            q >>= 1
+            out_exp += 1
+    else:
+        q = mag
+        out_exp = exp2
+    if q == 0:
+        return -0.0 if neg else 0.0
+    if q.bit_length() + out_exp - 1 > 1023:
+        return -np.inf if neg else np.inf
+    val = float(np.ldexp(float(q), out_exp))
+    return -val if neg else val
+
+
+def _exact_fsum(values: Sequence[float]) -> float:
+    """Bit-exact order-invariant IEEE-754 sum with no overflow or underflow."""
+    terms: List[Tuple[int, int]] = []
+    pos_inf = False
+    neg_inf = False
+    for raw in values:
+        v = float(raw)
+        if v != v:
+            return float("nan")
+        if v == np.inf:
+            pos_inf = True
+            continue
+        if v == -np.inf:
+            neg_inf = True
+            continue
+        if v != 0.0:
+            terms.append(_float_to_int_exp(v))
+    if pos_inf and neg_inf:
+        return float("nan")
+    if pos_inf:
+        return float("inf")
+    if neg_inf:
+        return float("-inf")
+    if not terms:
+        return 0.0
+    e_min = min(e for _, e in terms)
+    total = 0
+    for m_i, e_i in terms:
+        total += m_i << (e_i - e_min)
+    return _round_int_pow2_to_float(total, e_min)
+
+
+def _exact_dot(a: np.ndarray, b: np.ndarray, extra: float = 0.0) -> float:
+    """Bit-exact column-order-invariant ``extra + dot(a, b)``."""
+    a_arr = np.asarray(a, dtype=float).reshape(-1)
+    b_arr = np.asarray(b, dtype=float).reshape(-1)
+    terms: List[Tuple[int, int]] = []
+    pos_inf = False
+    neg_inf = False
+    g_val = float(extra)
+    if g_val != g_val:
+        return float("nan")
+    if g_val == np.inf:
+        pos_inf = True
+    elif g_val == -np.inf:
+        neg_inf = True
+    elif g_val != 0.0:
+        terms.append(_float_to_int_exp(g_val))
+    for ai_raw, bi_raw in zip(a_arr.tolist(), b_arr.tolist()):
+        ai = float(ai_raw)
+        bi = float(bi_raw)
+        if ai != ai or bi != bi:
+            return float("nan")
+        if ai == np.inf or ai == -np.inf or bi == np.inf or bi == -np.inf:
+            prod = ai * bi
+            if prod != prod:
+                return float("nan")
+            if prod > 0.0:
+                pos_inf = True
+            else:
+                neg_inf = True
+            continue
+        if ai == 0.0 or bi == 0.0:
+            continue
+        ma, ea = _float_to_int_exp(ai)
+        mb, eb = _float_to_int_exp(bi)
+        terms.append((ma * mb, ea + eb))
+    if pos_inf and neg_inf:
+        return float("nan")
+    if pos_inf:
+        return float("inf")
+    if neg_inf:
+        return float("-inf")
+    if not terms:
+        return 0.0
+    e_min = min(e for _, e in terms)
+    total = 0
+    for m_i, e_i in terms:
+        total += m_i << (e_i - e_min)
+    return _round_int_pow2_to_float(total, e_min)
+
+
+def _exact_linear_residual(
+    g_f: np.ndarray, a_f: np.ndarray, u: np.ndarray
+) -> np.ndarray:
+    """Compute ``g_f + a_f @ u`` with exact integer-mantissa arithmetic."""
+    out = np.empty(g_f.size, dtype=float)
+    for i in range(g_f.size):
+        out[i] = _exact_dot(a_f[i], u, float(g_f[i]))
+    return out
+
+
+def _safe_l2_norm(vec: np.ndarray) -> float:
+    """Overflow- and underflow-safe Euclidean norm of a 1D real vector."""
+    arr = np.asarray(vec, dtype=float).reshape(-1)
+    if arr.size == 0:
+        return 0.0
+    if not np.all(np.isfinite(arr)):
+        return float(np.linalg.norm(arr))
+    peak = float(np.max(np.abs(arr)))
+    if peak == 0.0:
+        return 0.0
+    scaled = arr / peak
+    return float(peak * np.sqrt(float(np.dot(scaled, scaled))))
+
+
+def _safe_col_norms(mat: np.ndarray) -> np.ndarray:
+    """Overflow- and underflow-safe column Euclidean norms of a 2D matrix."""
+    arr = np.asarray(mat, dtype=float)
+    if arr.ndim != 2 or arr.shape[1] == 0:
+        return np.zeros(arr.shape[1] if arr.ndim == 2 else 0, dtype=float)
+    if arr.shape[0] == 0:
+        return np.zeros(arr.shape[1], dtype=float)
+    peaks = np.max(np.abs(arr), axis=0)
+    finite_pos = np.isfinite(peaks) & (peaks > 0.0)
+    out = np.zeros(arr.shape[1], dtype=float)
+    if np.any(finite_pos):
+        sub = arr[:, finite_pos] / peaks[finite_pos][np.newaxis, :]
+        out[finite_pos] = peaks[finite_pos] * np.sqrt(
+            np.sum(sub * sub, axis=0)
+        )
+    nonfinite = ~np.isfinite(peaks)
+    if np.any(nonfinite):
+        out[nonfinite] = np.linalg.norm(arr[:, nonfinite], axis=0)
+    return out
+
+
 def _bad_trial_barrier(
     z_value: np.ndarray,
     z_anchor: np.ndarray,
@@ -1009,9 +1171,9 @@ def _bad_trial_barrier(
     """
     anchor = np.asarray(z_anchor, dtype=float)
     delta = np.asarray(z_value, dtype=float) - anchor
-    dist = float(np.linalg.norm(delta))
+    dist = _safe_l2_norm(delta)
     grad_anchor = np.asarray(grad_anchor, dtype=float)
-    grad_norm = float(np.linalg.norm(grad_anchor))
+    grad_norm = _safe_l2_norm(grad_anchor)
     slope = max(
         1.0e2,
         10.0 * grad_norm,
@@ -1068,35 +1230,45 @@ def _measure(
     surrogate_shift = np.zeros(count, dtype=float)
     grad = np.asarray(physics.base_grad, dtype=float).copy()
     if active.size > 0:
-        shift[active] = np.maximum(
-            0.0,
-            multipliers[active] + float(penalty) * solver_smooth[active],
-        )
-        surrogate_shift[active] = np.maximum(
-            0.0,
-            multipliers[active] + float(penalty) * solver_surrogate[active],
-        )
+        pen_f = float(penalty)
+        for idx in active:
+            shift[idx] = max(
+                0.0,
+                _exact_dot(
+                    np.array([pen_f]),
+                    np.array([float(solver_smooth[idx])]),
+                    float(multipliers[idx]),
+                ),
+            )
+            surrogate_shift[idx] = max(
+                0.0,
+                _exact_dot(
+                    np.array([pen_f]),
+                    np.array([float(solver_surrogate[idx])]),
+                    float(multipliers[idx]),
+                ),
+            )
         grads = np.stack(
             [np.asarray(physics.constraint_grads[index], dtype=float)
              for index in active],
             axis=0,
         )
-        grad += np.tensordot(shift[active], grads, axes=(0, 0))
+        grad = _exact_linear_residual(grad, grads.T, shift[active])
     projected = _bound_projected_gradient(grad, x_phys, base_bounds)
-    complementarity = float(
-        np.sum(shift[active] * np.maximum(0.0, -solver_smooth[active]))
+    complementarity = _exact_dot(
+        shift[active], np.maximum(0.0, -solver_smooth[active]), 0.0
     )
-    solver_hard_complementarity = float(
-        np.sum(shift[active] * np.maximum(0.0, -solver_hard[active]))
+    solver_hard_complementarity = _exact_dot(
+        shift[active], np.maximum(0.0, -solver_hard[active]), 0.0
     )
-    hard_complementarity = float(
-        np.sum(shift[active] * np.maximum(0.0, -hard_signed[active]))
+    hard_complementarity = _exact_dot(
+        shift[active], np.maximum(0.0, -hard_signed[active]), 0.0
     )
-    solver_surrogate_complementarity = float(
-        np.sum(shift[active] * np.maximum(0.0, -solver_surrogate[active]))
+    solver_surrogate_complementarity = _exact_dot(
+        shift[active], np.maximum(0.0, -solver_surrogate[active]), 0.0
     )
-    surrogate_complementarity = float(
-        np.sum(shift[active] * np.maximum(0.0, -surrogate_signed[active]))
+    surrogate_complementarity = _exact_dot(
+        shift[active], np.maximum(0.0, -surrogate_signed[active]), 0.0
     )
     return {
         "objective": float(physics.base_value),
@@ -1106,7 +1278,7 @@ def _measure(
         "solver_surrogate_max_violation": float(solver_surrogate_max),
         "solver_hard_max_violation": float(solver_hard_max),
         "topological_max_violation": float(topological_max),
-        "stationarity_physical": float(np.linalg.norm(projected)),
+        "stationarity_physical": _safe_l2_norm(projected),
         "augmented_grad": grad,
         "complementarity_gap": complementarity,
         "solver_hard_complementarity_gap": solver_hard_complementarity,
@@ -1703,15 +1875,13 @@ def minimize_adaptive_alm(
         if use_scale_relative_tol:
             norm_grad = measure_dict["augmented_grad"] / fixed_reference
             if physical_bounds is not None:
-                stat_scaled = float(
-                    np.linalg.norm(
-                        _bound_projected_gradient(
-                            norm_grad, measure_dict["x_phys"], physical_bounds
-                        )
+                stat_scaled = _safe_l2_norm(
+                    _bound_projected_gradient(
+                        norm_grad, measure_dict["x_phys"], physical_bounds
                     )
                 )
             else:
-                stat_scaled = float(np.linalg.norm(norm_grad))
+                stat_scaled = _safe_l2_norm(norm_grad)
             comp_scaled = measure_dict["complementarity_gap"] / fixed_reference
             return (
                 stat_scaled <= settings.stationarity_tol
@@ -2179,15 +2349,13 @@ def minimize_adaptive_alm(
                 if use_scale_relative_tol:
                     norm_grad = measure["augmented_grad"] / fixed_reference
                     if physical_bounds is not None:
-                        stationarity_for_gate = float(
-                            np.linalg.norm(
-                                _bound_projected_gradient(
-                                    norm_grad, x_trial, physical_bounds
-                                )
+                        stationarity_for_gate = _safe_l2_norm(
+                            _bound_projected_gradient(
+                                norm_grad, x_trial, physical_bounds
                             )
                         )
                     else:
-                        stationarity_for_gate = float(np.linalg.norm(norm_grad))
+                        stationarity_for_gate = _safe_l2_norm(norm_grad)
                     penalty_for_gate = max(
                         1e-12, penalty_physical / fixed_reference
                     )

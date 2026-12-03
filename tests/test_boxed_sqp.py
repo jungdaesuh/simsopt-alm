@@ -2313,6 +2313,52 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
         )
         self.assertEqual(_exact_fsum([1e308, 1e308, -1e308, -1e308]), 0.0)
 
+        # Codex R33 advisory: scaled Euclidean norms prevent 1e-170 underflow
+        # false success and 1e155 overflow ValueError in witness and boxed SQP.
+        w_tiny = nonnegative_kkt_witness(
+            np.array([1e-170]), np.zeros(0), (), stationarity_tol=5e-171
+        )
+        self.assertEqual(w_tiny.stationarity_norm, 1e-170)
+        w_huge = nonnegative_kkt_witness(np.array([1e155]), np.zeros(0), ())
+        self.assertEqual(w_huge.stationarity_norm, 1e155)
+        r_sqp_tiny = minimize_boxed_sqp(
+            np.array([0.0]),
+            [],
+            lambda x: ALMPhysics(
+                1.0 + 1e-170 * float(x[0]),
+                np.array([1e-170]),
+                np.zeros(0),
+                (),
+            ),
+            SQPSettings(
+                max_outer_steps=1,
+                max_physics_evals=1,
+                stationarity_tol=5e-171,
+                dynamic_objective_scale=False,
+                global_step_box=None,
+            ),
+        )
+        self.assertFalse(r_sqp_tiny.success)
+        self.assertEqual(r_sqp_tiny.kkt_witness.stationarity_norm, 1e-170)
+        r_sqp_huge = minimize_boxed_sqp(
+            np.array([0.0]),
+            [],
+            lambda x: ALMPhysics(
+                1.0 + 1e155 * float(x[0]),
+                np.array([1e155]),
+                np.zeros(0),
+                (),
+            ),
+            SQPSettings(
+                max_outer_steps=1,
+                max_physics_evals=1,
+                dynamic_objective_scale=False,
+                global_step_box=None,
+            ),
+        )
+        self.assertFalse(r_sqp_huge.success)
+        self.assertEqual(r_sqp_huge.kkt_witness.stationarity_norm, 1e155)
+
     def test_sqp_and_hybrid_enforce_signal_mismatch_and_scalar_bounds(self) -> None:
         # Codex R29-F02: SQP and hybrid must refuse convergence when explicit
         # surrogate/hard channels disagree on a positive-multiplier row.
@@ -2542,6 +2588,31 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
         )
         self.assertFalse(r_sqp_sc.success)
         self.assertNotEqual(r_sqp_sc.termination_reason, "converged")
+
+        # Codex R33-F01: hybrid must not falsely certify 1e12-scale ALM
+        # cancellation across evaluation budgets 1, 2, and 5.
+        def r33_cancel_phys(x: np.ndarray) -> ALMPhysics:
+            v = float(x[0])
+            return ALMPhysics(
+                base_value=1.0 - 3e11 * v,
+                base_grad=np.array([-3e11]),
+                constraint_values=np.array([3e-7 + 1e12 * v]),
+                constraint_grads=(np.array([1e12]),),
+            )
+
+        for bud in (1, 2, 5):
+            r_h33 = minimize_alm_sqp_hybrid(
+                np.array([0.0]),
+                ["g"],
+                r33_cancel_phys,
+                alm_settings=AdaptiveALMSettings(
+                    relative_penalty_init=1e6, max_outer_iterations=1
+                ),
+                alm_eval_fraction=1.0,
+                max_physics_evals=bud,
+            )
+            self.assertFalse(r_h33.success, (bud, r_h33))
+            self.assertNotEqual(r_h33.termination_reason, "converged")
 
         # Codex R29-F03: scalar SciPy Bounds(-1, 1) and None endpoints work for multi-DOF.
         def quad2(x: np.ndarray) -> ALMPhysics:
