@@ -735,27 +735,46 @@ def nonnegative_kkt_witness(
                 if complementarity_tol is not None
                 else np.full(n_active, np.inf, dtype=float)
             )
+            free_pol = np.flatnonzero(ub_pol > 0.0)
             for _ in range(3):
+                if free_pol.size == 0:
+                    break
                 r_pol = g_scaled + a_scaled @ v_pol
                 interior_pol = (r_pol > lo_scaled) & (r_pol < hi_scaled)
                 if not np.any(interior_pol):
                     break
+                a_sub = a_scaled[np.ix_(interior_pol, free_pol)]
+                b_sub = -g_scaled[interior_pol]
+                b_norm = float(np.linalg.norm(b_sub))
+                if b_norm <= 1e-300:
+                    break
+                col_norms = np.linalg.norm(a_sub, axis=0)
+                col_scale = np.where(col_norms > 1e-300, col_norms, 1.0)
+                ub_sub = ub_pol[free_pol] * col_scale / b_norm
                 try:
                     ls_pol = lsq_linear(
-                        a_scaled[interior_pol],
-                        -g_scaled[interior_pol],
-                        bounds=(lb_pol, ub_pol),
+                        a_sub / col_scale[np.newaxis, :],
+                        b_sub / b_norm,
+                        bounds=(np.zeros(free_pol.size, dtype=float), ub_sub),
+                        tol=1e-14,
                     )
                 except (RuntimeError, ValueError):
                     break
                 if ls_pol.x is None:
                     break
-                v_next = np.maximum(0.0, np.asarray(ls_pol.x, dtype=float))
-                if (
-                    complementarity_tol is not None
-                    and float(np.dot(slack_scaled, v_next)) > complementarity_tol
-                ):
-                    break
+                v_next = np.zeros(n_active, dtype=float)
+                v_next[free_pol] = np.maximum(
+                    0.0,
+                    np.asarray(ls_pol.x, dtype=float) * (b_norm / col_scale),
+                )
+                if complementarity_tol is not None:
+                    pos_c = constraint_slack > 0.0
+                    s_next = float(np.dot(slack_scaled, v_next))
+                    if s_next > complementarity_tol and s_next > 0.0:
+                        sc = np.nextafter(complementarity_tol / s_next, 0.0)
+                        v_next[pos_c] *= max(0.0, float(sc))
+                        if float(np.dot(slack_scaled, v_next)) > complementarity_tol:
+                            v_next[pos_c] *= 1.0 - 1e-14
                 if _proj_obj(v_next) < _proj_obj(v_pol):
                     v_pol = v_next
                     u_cand = v_pol * v_scale
