@@ -1166,6 +1166,44 @@ class AdaptiveHardeningTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     AdaptiveALMCheckpoint.from_dict(broken)
 
+    def test_checkpoint_ignores_obsolete_floor_and_missing_margined_flag(self):
+        legacy_payload = AdaptiveALMCheckpoint(
+            x=np.array([0.8]),
+            multipliers_physical=np.array([0.0]),
+            penalty_physical=1.0,
+            relative_penalty=1.0,
+            fixed_reference=4.0,
+            previous_shifted_violation=0.0,
+            completed_outer_iterations=1,
+            total_inner_iterations=1,
+            total_physics_evals=1,
+            best_feasible_x=np.array([0.8]),
+            best_feasible_objective=1.44,
+        ).to_dict()
+        legacy_payload.pop("best_feasible_is_margined", None)
+        legacy_payload["infeasible_penalty_floor"] = 1e4
+        loaded = AdaptiveALMCheckpoint.from_dict(legacy_payload)
+        self.assertIsNone(loaded.best_feasible_is_margined)
+        self.assertNotIn("infeasible_penalty_floor", loaded.to_dict())
+
+        def quadratic_physics(x):
+            return ALMPhysics(
+                base_value=float((x[0] - 2.0) ** 2),
+                base_grad=np.array([2.0 * (x[0] - 2.0)]),
+                constraint_values=np.array([float(x[0] - 1.0)]),
+                constraint_grads=(np.array([1.0]),),
+            )
+
+        resumed = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["g"],
+            quadratic_physics,
+            AdaptiveALMSettings(max_outer_iterations=25, inner_maxiter_per_outer=20),
+            resume_from=legacy_payload,
+        )
+        self.assertTrue(resumed.success, resumed.termination_reason)
+        self.assertAlmostEqual(float(resumed.x[0]), 1.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

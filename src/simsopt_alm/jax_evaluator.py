@@ -24,15 +24,16 @@ Conventions match SIMSOPT's ``CurveXYZFourier``, ``coils_via_symmetries``,
 Smooth signed constraints mirror :mod:`simsopt_alm.signed_constraints`:
 log-sum-exp surrogates over every sampled curvature, coil-coil pair (with the
 exact symmetry-orbit weights) and coil-surface pair. The data domain is
-``n_base in [1, 64]``, ``order in [1, 32]``, ``n_quad in [8, 1024]``, a surface
+``n_base in [1, 64]``, ``order in [1, 32]``, ``n_quad in [8, 4096]``, a surface
 grid up to ``256 x 256``, finite coefficients/currents, and constraint
-temperatures in ``[1e-12, 1]``; anything else raises ``ValueError``.
+temperatures in ``[1e-100, 1e100]``; anything else raises ``ValueError``.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from numbers import Integral, Real
 from typing import Dict, Optional, Tuple
 
 import jax
@@ -68,8 +69,46 @@ def _require_finite(name: str, value) -> np.ndarray:
     return array
 
 
+def _require_real_array(name: str, value) -> np.ndarray:
+    """Return ``value`` as a finite float array, rejecting non-real dtypes."""
+    raw = np.asarray(value)
+    if raw.dtype.kind not in ("i", "u", "f"):
+        raise ValueError(
+            f"{name} must be a real numeric array; got dtype {raw.dtype}"
+        )
+    array = raw.astype(float, copy=False)
+    if not np.all(np.isfinite(array)):
+        raise ValueError(f"{name} must be finite")
+    return array
+
+
+def _require_real_float(name: str, value) -> float:
+    """Return a finite real float, rejecting bools, complexes and strings."""
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a finite real number; got {value!r}")
+    if isinstance(value, Real):
+        result = float(value)
+    elif np.ndim(value) == 0:
+        scalar = np.asarray(value)
+        if scalar.dtype.kind not in ("i", "u", "f"):
+            raise ValueError(
+                f"{name} must be a finite real number; got {value!r}"
+            )
+        result = float(scalar)
+    else:
+        raise ValueError(f"{name} must be a finite real number; got {value!r}")
+    if not np.isfinite(result):
+        raise ValueError(f"{name} must be finite; got {value!r}")
+    return result
+
+
+def _require_strict_positive_int(name: str, value) -> int:
+    """Return an integer >= 1, rejecting bools and non-integral numbers."""
+    return _require_count(name, value, 1, None)
+
+
 def _require_temperature(name: str, value) -> float:
-    temperature = float(value)
+    temperature = _require_real_float(name, value)
     lower, upper = _TEMPERATURE_RANGE
     if not lower <= temperature <= upper:
         raise ValueError(
@@ -78,22 +117,24 @@ def _require_temperature(name: str, value) -> float:
     return temperature
 
 
-def _require_count(name: str, value, lower: int, upper: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+def _require_count(
+    name: str, value, lower: int, upper: Optional[int]
+) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
         raise ValueError(f"{name} must be an integer; got {value!r}")
     count = int(value)
-    if not lower <= count <= upper:
-        raise ValueError(f"{name} must lie in [{lower}, {upper}]; got {value!r}")
+    if count < lower or (upper is not None and count > upper):
+        bound_desc = (
+            f"[{lower}, {upper}]" if upper is not None else f">= {lower}"
+        )
+        raise ValueError(f"{name} must lie in {bound_desc}; got {value!r}")
     return count
 
 
 def _require_threshold(name: str, value) -> Optional[float]:
     if value is None:
         return None
-    threshold = float(value)
-    if not np.isfinite(threshold):
-        raise ValueError(f"{name} must be finite or None; got {value!r}")
-    return threshold
+    return _require_real_float(name, value)
 
 
 @dataclass(frozen=True)
@@ -904,13 +945,11 @@ class Stage2JAXEvaluator:
 
     # -------------------------------------------------------------------- public
     def _validate_x(self, x) -> np.ndarray:
-        array = np.asarray(x, dtype=float)
+        array = _require_real_array("x", x)
         if array.ndim != 1 or array.shape[0] != self.spec.n_dof:
             raise ValueError(
                 f"x must have shape ({self.spec.n_dof},); got {array.shape}"
             )
-        if not np.all(np.isfinite(array)):
-            raise ValueError("x must be finite")
         return array
 
     def __call__(self, x) -> ALMPhysics:
@@ -957,15 +996,15 @@ class Stage2JAXEvaluator:
 
     def evaluate_batch(self, xs) -> Dict[str, np.ndarray]:
         """Evaluate a ``(B, n_dof)`` batch, returning NumPy arrays."""
-        array = np.asarray(xs, dtype=float)
+        array = _require_real_array("xs", xs)
         if array.ndim == 1:
             array = array[None, :]
         if array.ndim != 2 or array.shape[1] != self.spec.n_dof:
             raise ValueError(
                 f"xs must have shape (B, {self.spec.n_dof}); got {array.shape}"
             )
-        if not np.all(np.isfinite(array)):
-            raise ValueError("xs must be finite")
+        if array.shape[0] < 1:
+            raise ValueError("xs must contain at least one batch row")
         (
             base_value,
             base_grad,
@@ -973,13 +1012,35 @@ class Stage2JAXEvaluator:
             constraint_jacobian,
             hard_values,
         ) = self._batch_jit(jnp.asarray(array))
+        base_value_arr = np.asarray(base_value)
+        base_grad_arr = np.asarray(base_grad)
+        constraint_values_arr = np.asarray(constraint_values)
+        constraint_jacobian_arr = np.asarray(constraint_jacobian)
+        hard_values_arr = np.asarray(hard_values)
+        finite_rows = np.ones(base_value_arr.shape[0], dtype=bool)
+        for values in (
+            base_value_arr,
+            base_grad_arr,
+            constraint_values_arr,
+            constraint_jacobian_arr,
+            hard_values_arr,
+        ):
+            finite_rows &= np.all(
+                np.isfinite(values).reshape(values.shape[0], -1), axis=1
+            )
+        if not np.all(finite_rows):
+            bad_row = int(np.flatnonzero(~finite_rows)[0])
+            raise ValueError(
+                "the JAX Stage-2 batch evaluation is not finite at batch row "
+                f"{bad_row}"
+            )
         self.batch_eval_count += 1
         return {
-            "base_value": np.asarray(base_value),
-            "base_grad": np.asarray(base_grad),
-            "constraint_values": np.asarray(constraint_values),
-            "constraint_grads": np.asarray(constraint_jacobian),
-            "hard_constraint_values": np.asarray(hard_values),
+            "base_value": base_value_arr,
+            "base_grad": base_grad_arr,
+            "constraint_values": constraint_values_arr,
+            "constraint_grads": constraint_jacobian_arr,
+            "hard_constraint_values": hard_values_arr,
         }
 
     # ------------------------------------------------------------------- solver
@@ -999,9 +1060,22 @@ class Stage2JAXEvaluator:
             return self._batch_step_jit
 
         def inner_step(carry, _index):
-            z, prev_z, prev_grad, has_prev, scales, multipliers, penalty, reference = carry
+            (
+                z,
+                prev_z,
+                prev_grad,
+                has_prev,
+                had_nonfinite,
+                scales,
+                multipliers,
+                penalty,
+                reference,
+            ) = carry
             value, grad = jax.value_and_grad(self._scaled_phr_value)(
                 z, scales, multipliers, penalty, reference
+            )
+            step_nonfinite = jnp.logical_not(
+                jnp.isfinite(value) & jnp.all(jnp.isfinite(grad))
             )
             grad_norm_sq = jnp.sum(grad * grad)
             dz = z - prev_z
@@ -1044,6 +1118,7 @@ class Stage2JAXEvaluator:
                 z,
                 grad,
                 accepted,
+                had_nonfinite | step_nonfinite,
                 scales,
                 multipliers,
                 penalty,
@@ -1068,6 +1143,10 @@ class Stage2JAXEvaluator:
             )
             initial_obj = self._base_objective(x0)
             initial_constraints = self._constraint_values(x0)
+            initial_nonfinite = jnp.logical_not(
+                jnp.isfinite(initial_obj)
+                & jnp.all(jnp.isfinite(initial_constraints))
+            )
             initial_violation = jnp.max(initial_constraints, initial=0.0)
             relative_penalty = jnp.asarray(relative_penalty_min, dtype=jnp.float64)
             z0 = x0 / scales
@@ -1081,22 +1160,39 @@ class Stage2JAXEvaluator:
                     best_x,
                     best_violation,
                     best_objective,
+                    had_nonfinite,
                 ) = carry
                 x_start = z * scales
+                start_obj = self._base_objective(x_start)
                 reference = jnp.maximum(
-                    jnp.abs(self._base_objective(x_start)), reference_floor
+                    jnp.abs(start_obj), reference_floor
                 )
                 penalty = relative_penalty * reference
                 zero_z = jnp.zeros_like(z)
-                (z, _, _, _, _, _, _, _), _ = jax.lax.scan(
+                (z, _, _, _, inner_nonfinite, _, _, _, _), _ = jax.lax.scan(
                     inner_step,
-                    (z, zero_z, zero_z, False, scales, multipliers, penalty, reference),
+                    (
+                        z,
+                        zero_z,
+                        zero_z,
+                        False,
+                        False,
+                        scales,
+                        multipliers,
+                        penalty,
+                        reference,
+                    ),
                     None,
                     length=inner_steps,
                 )
                 x = z * scales
                 obj = self._base_objective(x)
                 constraints = self._constraint_values(x)
+                outer_nonfinite = jnp.logical_not(
+                    jnp.isfinite(start_obj)
+                    & jnp.isfinite(obj)
+                    & jnp.all(jnp.isfinite(constraints))
+                )
                 violation = jnp.max(constraints, initial=0.0)
                 shifted_violation = (
                     jnp.max(
@@ -1142,6 +1238,7 @@ class Stage2JAXEvaluator:
                     jnp.where(better, x, best_x),
                     jnp.where(better, violation, best_violation),
                     jnp.where(better, obj, best_objective),
+                    had_nonfinite | inner_nonfinite | outer_nonfinite,
                 ), None
 
             (
@@ -1152,6 +1249,7 @@ class Stage2JAXEvaluator:
                 best_x,
                 best_violation,
                 best_objective,
+                had_nonfinite,
             ), _ = jax.lax.scan(
                 outer_step,
                 (
@@ -1162,6 +1260,7 @@ class Stage2JAXEvaluator:
                     x0,
                     initial_violation,
                     initial_obj,
+                    initial_nonfinite,
                 ),
                 None,
                 length=max_outer,
@@ -1182,6 +1281,7 @@ class Stage2JAXEvaluator:
                 best_x,
                 best_violation,
                 best_objective,
+                had_nonfinite,
             )
 
         batched = jax.jit(
@@ -1212,27 +1312,68 @@ class Stage2JAXEvaluator:
         Barzilai-Borwein step sizing and Armijo backtracking from ``(B, n_dof)``
         starts. Returns one NumPy array per result field after a single host
         transfer at the end."""
-        array = np.asarray(xs0, dtype=float)
+        array = _require_real_array("xs0", xs0)
         if array.ndim != 2 or array.shape[1] != self.spec.n_dof:
             raise ValueError(
                 f"xs0 must have shape (B, {self.spec.n_dof}); got {array.shape}"
             )
-        if not np.all(np.isfinite(array)):
-            raise ValueError("xs0 must be finite")
+        if array.shape[0] < 1:
+            raise ValueError("xs0 must contain at least one batch row")
         if variable_scales is None:
             scales_arr = np.ones((self.spec.n_dof,), dtype=float)
         else:
-            scales_arr = np.asarray(variable_scales, dtype=float).reshape(-1)
-            if scales_arr.shape != (self.spec.n_dof,):
+            scales_arr = _require_real_array(
+                "variable_scales", variable_scales
+            )
+            if scales_arr.ndim != 1 or scales_arr.shape != (self.spec.n_dof,):
                 raise ValueError(
-                    f"variable_scales must have length {self.spec.n_dof}; got {scales_arr.shape}"
+                    "variable_scales must be a 1D array of length "
+                    f"{self.spec.n_dof}; got shape {scales_arr.shape}"
                 )
-            if not np.all(np.isfinite(scales_arr)) or np.any(scales_arr <= 0.0):
-                raise ValueError("variable_scales must be finite and positive")
-        max_outer = int(max_outer)
-        inner_steps = int(inner_steps)
-        if max_outer < 1 or inner_steps < 1:
-            raise ValueError("max_outer and inner_steps must be positive")
+            if np.any(scales_arr <= 0.0):
+                raise ValueError(
+                    "variable_scales must be finite and positive"
+                )
+        max_outer = _require_strict_positive_int("max_outer", max_outer)
+        inner_steps = _require_strict_positive_int("inner_steps", inner_steps)
+        penalty_factor = _require_real_float("penalty_factor", penalty_factor)
+        if not penalty_factor > 1.0:
+            raise ValueError(
+                f"penalty_factor must be > 1.0; got {penalty_factor!r}"
+            )
+        penalty_relax = _require_real_float("penalty_relax", penalty_relax)
+        if not 0.0 < penalty_relax <= 1.0:
+            raise ValueError(
+                f"penalty_relax must lie in (0.0, 1.0]; got {penalty_relax!r}"
+            )
+        relative_penalty_min = _require_real_float(
+            "relative_penalty_min", relative_penalty_min
+        )
+        if not relative_penalty_min > 0.0:
+            raise ValueError(
+                "relative_penalty_min must be > 0.0; got "
+                f"{relative_penalty_min!r}"
+            )
+        penalty_cap = _require_real_float("penalty_cap", penalty_cap)
+        if not penalty_cap >= relative_penalty_min:
+            raise ValueError(
+                "penalty_cap must be finite and >= "
+                f"relative_penalty_min; got {penalty_cap!r}"
+            )
+        feasibility_tol = _require_real_float(
+            "feasibility_tol", feasibility_tol
+        )
+        if not feasibility_tol > 0.0:
+            raise ValueError(
+                f"feasibility_tol must be > 0.0; got {feasibility_tol!r}"
+            )
+        reference_floor = _require_real_float(
+            "reference_floor", reference_floor
+        )
+        if not reference_floor > 0.0:
+            raise ValueError(
+                f"reference_floor must be > 0.0; got {reference_floor!r}"
+            )
         batched = self._build_batch_step()
         (
             x,
@@ -1244,19 +1385,20 @@ class Stage2JAXEvaluator:
             best_x,
             best_violation,
             best_objective,
+            had_nonfinite,
         ) = batched(
             jnp.asarray(array),
             jnp.asarray(scales_arr),
             max_outer,
             inner_steps,
-            float(penalty_factor),
-            float(penalty_relax),
-            float(relative_penalty_min),
-            float(penalty_cap),
-            float(feasibility_tol),
-            float(reference_floor),
+            penalty_factor,
+            penalty_relax,
+            relative_penalty_min,
+            penalty_cap,
+            feasibility_tol,
+            reference_floor,
         )
-        return {
+        results = {
             "x": np.asarray(x),
             "multipliers": np.asarray(multipliers),
             "penalty": np.asarray(penalty),
@@ -1267,3 +1409,16 @@ class Stage2JAXEvaluator:
             "best_max_violation": np.asarray(best_violation),
             "best_objective": np.asarray(best_objective),
         }
+        batch_size = array.shape[0]
+        finite_rows = ~np.asarray(had_nonfinite, dtype=bool).reshape(batch_size)
+        for values in results.values():
+            finite_rows &= np.all(
+                np.isfinite(values).reshape(batch_size, -1), axis=1
+            )
+        if not np.all(finite_rows):
+            bad_row = int(np.flatnonzero(~finite_rows)[0])
+            raise ValueError(
+                "the JAX Stage-2 batched solve produced non-finite results at "
+                f"batch row {bad_row}"
+            )
+        return results

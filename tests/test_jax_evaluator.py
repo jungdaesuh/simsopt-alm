@@ -529,6 +529,187 @@ class Stage2JAXFastPathTests(unittest.TestCase):
             evaluator(np.array([np.nan] * spec.n_dof))
         with self.assertRaisesRegex(ValueError, "shape"):
             evaluator(np.zeros(spec.n_dof + 1))
+        # OP-08: 0-d NumPy/JAX scalars are accepted for thresholds/temperatures.
+        scalar_spec = Stage2JAXSpec(**dict(base, cc_threshold=np.float64(0.05)))
+        self.assertAlmostEqual(scalar_spec.cc_threshold, 0.05)
+
+
+def _normalized_single_current_fixture():
+    """Circular coil around a toroidal surface with one free current."""
+    phi = np.linspace(0.0, 1.0, 6, endpoint=False)
+    theta = np.linspace(0.0, 1.0, 5, endpoint=False)
+    surface = SurfaceRZFourier(
+        nfp=1,
+        stellsym=False,
+        mpol=1,
+        ntor=0,
+        quadpoints_phi=phi,
+        quadpoints_theta=theta,
+    )
+    surface.set("rc(0,0)", 1.0)
+    surface.set("rc(1,0)", 0.4)
+    curve = create_equally_spaced_curves(
+        1, 1, stellsym=False, R0=1.0, R1=0.35, order=1, numquadpoints=8
+    )[0]
+    current = Current(1.0e4)
+    coils = coils_via_symmetries([curve], [current], 1, False)
+    spec, x0, _names = stage2_spec_from_simsopt(
+        [curve],
+        [current],
+        surface,
+        coils=coils,
+        flux_definition="normalized",
+    )
+    return Stage2JAXEvaluator(spec), spec, x0
+
+
+class Stage2JAXNonfiniteBatchRejectionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.evaluator, cls.spec, cls.x0 = _normalized_single_current_fixture()
+        cls.zero_current = cls.x0.copy()
+        cls.zero_current[-1] = 0.0
+
+    def test_nonzero_free_current_stays_finite_everywhere(self):
+        physics = self.evaluator(self.x0)
+        self.assertTrue(np.isfinite(physics.base_value))
+        self.assertTrue(np.all(np.isfinite(physics.base_grad)))
+        batch = self.evaluator.evaluate_batch(self.x0)
+        for values in batch.values():
+            self.assertTrue(np.all(np.isfinite(values)))
+        result = self.evaluator.solve_batch_adaptive_alm(
+            np.stack([self.x0]), max_outer=2, inner_steps=2
+        )
+        for values in result.values():
+            self.assertTrue(np.all(np.isfinite(values)))
+
+    def test_zero_free_current_is_rejected_by_call(self):
+        with self.assertRaisesRegex(ValueError, "not finite"):
+            self.evaluator(self.zero_current)
+
+    def test_zero_free_current_is_rejected_by_evaluate_batch_without_counting(self):
+        before = self.evaluator.batch_eval_count
+        with self.assertRaisesRegex(ValueError, "batch row 0"):
+            self.evaluator.evaluate_batch(self.zero_current)
+        self.assertEqual(self.evaluator.batch_eval_count, before)
+
+    def test_zero_free_current_is_rejected_by_solver(self):
+        with self.assertRaisesRegex(ValueError, "non-finite results"):
+            self.evaluator.solve_batch_adaptive_alm(
+                np.stack([self.zero_current]), max_outer=2, inner_steps=2
+            )
+
+    def test_mixed_batch_names_the_first_bad_row_without_counting(self):
+        before = self.evaluator.batch_eval_count
+        with self.assertRaisesRegex(ValueError, "batch row 1"):
+            self.evaluator.evaluate_batch(
+                np.stack([self.x0, self.zero_current])
+            )
+        self.assertEqual(self.evaluator.batch_eval_count, before)
+
+    def test_evaluate_batch_rejects_empty_boolean_and_complex_inputs(self):
+        with self.assertRaises(ValueError):
+            self.evaluator.evaluate_batch(
+                np.empty((0, self.spec.n_dof), dtype=float)
+            )
+        with self.assertRaises(ValueError):
+            self.evaluator.evaluate_batch(
+                np.ones((1, self.spec.n_dof), dtype=bool)
+            )
+        with self.assertRaises(ValueError):
+            self.evaluator.evaluate_batch(
+                np.ones((1, self.spec.n_dof), dtype=complex)
+            )
+
+    def test_solve_batch_rejects_nonfinite_internal_curvature_gradient(self):
+        # R2-F03: planar coil with zero curvature at t=0 has NaN dkappa; batched
+        # solve must reject rather than silently retaining the starting point.
+        n_quad = 8
+        coil_dofs = np.array(
+            [
+                0.0, 0.0, 1.0, 0.0, -0.25,
+                0.0, 1.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0, 0.0,
+            ]
+        )
+        spec = Stage2JAXSpec(
+            n_basecurves=1,
+            order=2,
+            n_quad=n_quad,
+            nfp=1,
+            stellsym=False,
+            quadpoints=np.arange(n_quad, dtype=float) / n_quad,
+            surface_gamma=np.array([[[0.0, 0.0, 2.0]]]),
+            surface_unitnormal=np.array([[[0.0, 0.0, 1.0]]]),
+            surface_normal_norm=np.ones((1, 1)),
+            free_current_mask=np.array([True]),
+            fixed_currents=np.array([1.0e4]),
+            length_weight=1.0e-6,
+            flux_definition="quadratic_flux",
+            curvature_threshold=5.0,
+            curvature_temperature=0.05,
+            msc_threshold=None,
+            cc_threshold=None,
+            cc_temperature=0.01,
+            cs_threshold=None,
+            cs_temperature=0.01,
+        )
+        evaluator = Stage2JAXEvaluator(spec)
+        bad_x = np.concatenate([coil_dofs, np.array([1.0e4])])
+        good_x = bad_x.copy()
+        good_x[4] = 0.0
+        with self.assertRaisesRegex(ValueError, "batch row 1"):
+            evaluator.solve_batch_adaptive_alm(
+                np.stack([good_x, bad_x]), max_outer=2, inner_steps=2
+            )
+
+
+class Stage2JAXControlValidationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.evaluator, cls.spec, cls.x0 = _normalized_single_current_fixture()
+        cls.starts = np.stack([cls.x0])
+        cls.n_dof = cls.spec.n_dof
+
+    def test_invalid_controls_fail_before_jit_compilation(self):
+        invalid_options = [
+            {"max_outer": 1.9},
+            {"inner_steps": True},
+            {"penalty_cap": -1.0},
+            {"relative_penalty_min": 0.0},
+            {"reference_floor": float("nan")},
+            {"penalty_relax": 2.0},
+            {"max_outer": 0},
+            {"inner_steps": False},
+            {"inner_steps": np.bool_(True)},
+            {"penalty_factor": 1.0},
+            {"penalty_factor": 0.5},
+            {"penalty_factor": True},
+            {"penalty_relax": 0.0},
+            {"penalty_cap": 0.5},
+            {"feasibility_tol": 0.0},
+            {"feasibility_tol": -1.0e-6},
+            {"reference_floor": 0.0},
+            {"reference_floor": np.inf},
+            {"xs0": np.empty((0, self.n_dof), dtype=float)},
+            {"variable_scales": np.ones((2, self.n_dof))},
+            {"variable_scales": np.ones(self.n_dof, dtype=bool)},
+            {"variable_scales": np.ones(self.n_dof, dtype=complex)},
+        ]
+        for options in invalid_options:
+            with self.subTest(options=options):
+                arguments = dict(options)
+                xs0 = arguments.pop("xs0", self.starts)
+                before = self.evaluator.jit_compile_count
+                with self.assertRaises(ValueError):
+                    self.evaluator.solve_batch_adaptive_alm(
+                        xs0, **arguments
+                    )
+                self.assertEqual(
+                    self.evaluator.jit_compile_count,
+                    before,
+                    msg="invalid controls must not trigger JIT compilation",
+                )
 
 
 if __name__ == "__main__":

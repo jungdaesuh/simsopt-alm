@@ -18,11 +18,11 @@ force-limited stellarator benchmarks:
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from numbers import Integral
+from numbers import Integral, Real
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.optimize import minimize, nnls
+from scipy.optimize import linprog, lsq_linear, minimize, nnls
 
 from ._src.alm_math import _bound_projected_gradient
 from ._src.problem.physics import ALMPhysics
@@ -80,6 +80,20 @@ def _nonnegative_float(name: str, value) -> float:
     if value_f < 0.0:
         raise ValueError(f"{name} must be nonnegative")
     return value_f
+
+
+def _optional_nonnegative_tol(name: str, value) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a nonnegative finite float")
+    if isinstance(value, Real):
+        return _nonnegative_float(name, value)
+    if np.ndim(value) == 0:
+        scalar = np.asarray(value)
+        if scalar.dtype.kind in ("i", "u", "f"):
+            return _nonnegative_float(name, float(scalar))
+    raise ValueError(f"{name} must be a nonnegative finite float")
 
 
 def _max_violation(values: np.ndarray) -> float:
@@ -319,18 +333,28 @@ def nonnegative_kkt_witness(
     x=None,
     base_bounds=None,
     active_tol: float = 1e-4,
+    stationarity_tol: Optional[float] = None,
+    complementarity_tol: Optional[float] = None,
 ) -> KKTWitness:
     """Fit nonnegative multipliers and report physical-units KKT residuals.
 
-    Active rows are those with ``g_i >= -active_tol``.  NNLS solves
-    ``min ||J_active^T lam + grad_f||`` with ``lam >= 0``; the result is then
-    explicitly clipped with ``np.maximum(0.0, ...)`` before every diagnostic is
-    recomputed, so a tiny negative multiplier can never escape.  With
-    ``base_bounds`` the stationarity norm is the bound-projected gradient norm
-    at ``x`` (the same projection ALM uses); otherwise it is the plain L2 norm.
+    Active rows are those with ``g_i >= -active_tol``.  A minimum-stationarity
+    NNLS fit is refined on the same optimal face by a minimum-complementarity
+    linear program, and (when tolerances are supplied) by a slack-capped joint
+    fit.  Every candidate is explicitly clipped with
+    ``np.maximum(0.0, ...)`` and re-scored in physical units, so a tiny negative
+    multiplier can never escape.  With ``base_bounds`` the stationarity norm is
+    the bound-projected gradient norm at ``x`` (the same projection ALM uses);
+    otherwise it is the plain L2 norm.
     """
 
-    active_tol_f = _nonnegative_float("active_tol", active_tol)
+    active_tol_f = _optional_nonnegative_tol("active_tol", active_tol)
+    stationarity_tol = _optional_nonnegative_tol(
+        "stationarity_tol", stationarity_tol
+    )
+    complementarity_tol = _optional_nonnegative_tol(
+        "complementarity_tol", complementarity_tol
+    )
     grad, values, rows = _validate_witness_inputs(
         base_grad, constraint_values, constraint_grads
     )
@@ -341,6 +365,32 @@ def nonnegative_kkt_witness(
     active_mask = values >= -active_tol_f
     active_indices = tuple(int(index) for index in np.flatnonzero(active_mask))
     multipliers = np.zeros(count, dtype=float)
+    max_violation = _max_violation(values)
+
+    def _stationarity(residual: np.ndarray) -> float:
+        if checked_bounds is None:
+            return float(np.linalg.norm(residual))
+        x_array, bounds = checked_bounds
+        return float(
+            np.linalg.norm(
+                _bound_projected_gradient(residual, x_array, bounds)
+            )
+        )
+
+    # Fast path: without active rows every multiplier is zero, so there is no
+    # reason to build (possibly thousands of) bound columns or call NNLS.
+    if not active_indices:
+        return KKTWitness(
+            multipliers=multipliers,
+            stationarity_norm=_stationarity(grad.copy()),
+            complementarity_gap=0.0,
+            max_violation=max_violation,
+            active_indices=active_indices,
+        )
+
+    active_idx_arr = np.asarray(active_indices, dtype=int)
+    n_active = int(active_idx_arr.size)
+    constraint_slack = np.maximum(0.0, -values[active_idx_arr])
 
     bound_columns: List[np.ndarray] = []
     if checked_bounds is not None:
@@ -359,39 +409,232 @@ def nonnegative_kkt_witness(
                     col[i] = 1.0
                     bound_columns.append(col)
 
+    active_constraint_matrix = np.column_stack(
+        [rows[index] for index in active_indices]
+    )
     fit_columns = [rows[index] for index in active_indices] + bound_columns
-    if fit_columns:
-        active_matrix = np.column_stack(fit_columns)
-        try:
-            fitted, _residual_norm = nnls(active_matrix, -grad)
-        except RuntimeError:
-            fitted = np.zeros(len(fit_columns), dtype=float)
-        fitted = np.maximum(0.0, np.asarray(fitted, dtype=float))
-        if active_indices:
-            multipliers[np.asarray(active_indices, dtype=int)] = fitted[: len(active_indices)]
+    active_matrix = np.column_stack(fit_columns)
+    fit_count = int(active_matrix.shape[1])
+    slack_ext = np.concatenate(
+        [constraint_slack, np.zeros(len(bound_columns), dtype=float)]
+    )
 
-    # Recompute everything from the projected multipliers in physical units.
-    residual = grad.copy()
-    if count:
-        residual = grad + np.asarray(rows, dtype=float).T @ multipliers
-    if checked_bounds is None:
-        stationarity_norm = float(np.linalg.norm(residual))
-    else:
-        x_array, bounds = checked_bounds
-        stationarity_norm = float(
-            np.linalg.norm(_bound_projected_gradient(residual, x_array, bounds))
+    def _metrics(fit_lam: np.ndarray) -> Tuple[float, float]:
+        fit_lam = np.maximum(
+            0.0, np.asarray(fit_lam, dtype=float).reshape(-1)
         )
-    complementarity_gap = (
-        float(np.sum(multipliers * np.maximum(0.0, -values))) if count else 0.0
-    )
+        lam_active = fit_lam[:n_active]
+        residual = grad + active_constraint_matrix @ lam_active
+        return (
+            _stationarity(residual),
+            float(np.dot(constraint_slack, lam_active)),
+        )
 
-    return KKTWitness(
-        multipliers=multipliers,
-        stationarity_norm=stationarity_norm,
-        complementarity_gap=complementarity_gap,
-        max_violation=_max_violation(values),
-        active_indices=active_indices,
-    )
+    def _witness(fit_lam: np.ndarray) -> KKTWitness:
+        fit_lam = np.maximum(
+            0.0, np.asarray(fit_lam, dtype=float).reshape(-1)
+        )
+        full = np.zeros(count, dtype=float)
+        full[active_idx_arr] = fit_lam[:n_active]
+        stat, comp = _metrics(fit_lam)
+        return KKTWitness(
+            multipliers=full,
+            stationarity_norm=stat,
+            complementarity_gap=comp,
+            max_violation=max_violation,
+            active_indices=active_indices,
+        )
+
+    # Stage 1: minimum-stationarity nonnegative least squares.
+    try:
+        fitted, _residual_norm = nnls(active_matrix, -grad)
+    except RuntimeError:
+        fitted = np.zeros(fit_count, dtype=float)
+    u_best = np.maximum(0.0, np.asarray(fitted, dtype=float))
+    stat_best, comp_best = _metrics(u_best)
+    qr_cache = None
+
+    # Stage 2: minimum-complementarity representative on the optimal face.
+    # This always runs (even without a tolerance) so diagnostics do not depend
+    # on which of several equally stationary NNLS solutions SciPy returns.
+    if float(np.dot(slack_ext, u_best)) > 0.0:
+        q_matrix, r_matrix = np.linalg.qr(
+            active_matrix, mode="reduced"
+        )
+        qr_cache = (q_matrix, r_matrix)
+        rhs = r_matrix @ np.maximum(
+            0.0, np.asarray(fitted, dtype=float)
+        )
+        col_norms = np.linalg.norm(r_matrix, axis=0)
+        col_scale = np.where(col_norms > 1e-30, col_norms, 1.0)
+        r_scaled = r_matrix / col_scale[np.newaxis, :]
+        lp_slack = slack_ext / col_scale
+        slack_max = float(np.max(lp_slack))
+        lp_cost = lp_slack / slack_max if slack_max > 0.0 else lp_slack
+        lp_res = linprog(
+            lp_cost,
+            A_eq=r_scaled,
+            b_eq=rhs,
+            bounds=(0.0, None),
+            method="highs",
+        )
+        if not (lp_res.success and lp_res.x is not None):
+            tol_eq = 1e-12 * max(
+                1.0, float(np.max(np.abs(rhs))) if rhs.size else 0.0
+            )
+            lp_res = linprog(
+                lp_cost,
+                A_ub=np.vstack([r_scaled, -r_scaled]),
+                b_ub=np.concatenate([rhs + tol_eq, -rhs + tol_eq]),
+                bounds=(0.0, None),
+                method="highs",
+            )
+        if lp_res.success and lp_res.x is not None:
+            u_lp = np.maximum(
+                0.0, np.asarray(lp_res.x, dtype=float) / col_scale
+            )
+            stat_lp, comp_lp = _metrics(u_lp)
+            stat_scale = max(1.0, stat_best, float(np.linalg.norm(grad)))
+            stat_within_tol = (
+                stationarity_tol is None
+                or stat_best > stationarity_tol
+                or stat_lp <= stationarity_tol
+            )
+            if (
+                stat_within_tol
+                and stat_lp <= stat_best + 1e-11 * stat_scale
+                and comp_lp < comp_best
+            ):
+                u_best = u_lp
+                stat_best, comp_best = stat_lp, comp_lp
+
+    # Stage 3: joint stationarity/complementarity fit within the supplied
+    # tolerances.  Individual slack caps are not enough when several active
+    # rows each consume part of the complementarity budget.
+    if (
+        complementarity_tol is not None
+        and comp_best > complementarity_tol
+    ):
+        if qr_cache is None:
+            q_matrix, r_matrix = np.linalg.qr(
+                active_matrix, mode="reduced"
+            )
+            qr_cache = (q_matrix, r_matrix)
+        else:
+            q_matrix, r_matrix = qr_cache
+        g_proj = q_matrix.T @ (-grad)
+        upper = np.full(fit_count, np.inf, dtype=float)
+        positive_slack = slack_ext > 0.0
+        upper[positive_slack] = (
+            complementarity_tol / slack_ext[positive_slack]
+        )
+        free_cols = upper > 0.0
+        u_cap = np.zeros(fit_count, dtype=float)
+        g_norm_val = float(np.linalg.norm(g_proj))
+        g_scale = g_norm_val if g_norm_val > 1e-30 else 1.0
+        if np.any(free_cols):
+            r_free = r_matrix[:, free_cols]
+            col_norms = np.linalg.norm(r_free, axis=0)
+            col_scale = np.where(col_norms > 1e-30, col_norms, 1.0)
+            r_norm = r_free / col_scale[np.newaxis, :]
+            g_norm = g_proj / g_scale
+            ub_norm = upper[free_cols] * (col_scale / g_scale)
+            try:
+                ls_res = lsq_linear(
+                    r_norm,
+                    g_norm,
+                    bounds=(0.0, ub_norm),
+                    method="trf",
+                    tol=1e-15,
+                )
+                u_cap[free_cols] = np.maximum(
+                    0.0,
+                    np.asarray(ls_res.x, dtype=float) * (g_scale / col_scale),
+                )
+            except (RuntimeError, ValueError):
+                u_cap = np.minimum(u_best, upper)
+
+        stat_ls, comp_ls = _metrics(u_cap)
+        if comp_ls > complementarity_tol or (
+            stationarity_tol is not None and stat_ls > stationarity_tol
+        ):
+            all_col_norms = np.linalg.norm(r_matrix, axis=0)
+            all_col_scale = np.where(
+                all_col_norms > 1e-30, all_col_norms, 1.0
+            )
+            var_scale = g_scale / all_col_scale
+            r_qp = r_matrix / all_col_scale[np.newaxis, :]
+            g_qp = g_proj / g_scale
+            ub_qp = upper / var_scale
+            slack_qp = slack_ext * var_scale
+            v_start = np.where(var_scale > 0.0, u_cap / var_scale, 0.0)
+            slack_dot = float(np.dot(slack_qp, v_start))
+            if slack_dot > complementarity_tol and slack_dot > 0.0:
+                v_start[positive_slack] *= complementarity_tol / slack_dot
+
+            comp_scale = (
+                complementarity_tol if complementarity_tol > 1e-30 else 1.0
+            )
+
+            def _qp_objective(v_vec):
+                diff = r_qp @ v_vec - g_qp
+                return 0.5 * float(np.dot(diff, diff))
+
+            def _qp_gradient(v_vec):
+                return r_qp.T @ (r_qp @ v_vec - g_qp)
+
+            def _budget(v_vec):
+                return (
+                    complementarity_tol - float(np.dot(slack_qp, v_vec))
+                ) / comp_scale
+
+            def _budget_jac(v_vec):
+                return -slack_qp / comp_scale
+
+            qp_bounds = [
+                (
+                    0.0,
+                    None if not np.isfinite(ub_i) else float(ub_i),
+                )
+                for ub_i in ub_qp
+            ]
+            try:
+                qp_res = minimize(
+                    _qp_objective,
+                    v_start,
+                    jac=_qp_gradient,
+                    bounds=qp_bounds,
+                    constraints=(
+                        {
+                            "type": "ineq",
+                            "fun": _budget,
+                            "jac": _budget_jac,
+                        },
+                    ),
+                    method="SLSQP",
+                    options={"maxiter": 200, "ftol": 1e-15},
+                )
+                if qp_res.x is not None:
+                    u_cap = np.maximum(
+                        0.0, np.asarray(qp_res.x, dtype=float) * var_scale
+                    )
+            except (RuntimeError, ValueError):
+                u_cap = np.maximum(0.0, v_start * var_scale)
+
+            slack_dot = float(np.dot(slack_ext, u_cap))
+            if slack_dot > complementarity_tol and slack_dot > 0.0:
+                scale = np.nextafter(complementarity_tol / slack_dot, 0.0)
+                u_cap[positive_slack] *= max(0.0, float(scale))
+                if float(np.dot(slack_ext, u_cap)) > complementarity_tol:
+                    u_cap[positive_slack] *= 1.0 - 1e-14
+
+        stat_cap, comp_cap = _metrics(u_cap)
+        stat_limit = stat_best if stationarity_tol is None else stationarity_tol
+        if comp_cap <= complementarity_tol and stat_cap <= stat_limit:
+            u_best = u_cap
+            stat_best, comp_best = stat_cap, comp_cap
+
+    return _witness(u_best)
 
 
 class _BudgetExhausted(Exception):
@@ -435,15 +678,34 @@ def _validate_base_bounds(base_bounds, dimension: int):
     return lower, upper, witness_bounds
 
 
-def _margined_max_violation(
-    hard_values, margins, topological_indices
+def _candidate_margined_violation(
+    smooth_values,
+    hard_values,
+    hard_max_violation: float,
+    margins,
+    smooth_indices,
 ) -> float:
-    values = np.asarray(hard_values, dtype=float).reshape(-1)
-    shifted = values + np.asarray(margins, dtype=float).reshape(-1)
-    if topological_indices:
-        index_array = np.asarray(topological_indices, dtype=int)
-        shifted[index_array] = values[index_array]
-    return _max_violation(shifted)
+    """Rank a candidate with both smooth and hard margin channels.
+
+    Topological rows are excluded here: their smooth surrogates are not part
+    of the smooth feasibility contract, and their hard values are certified
+    separately by the topological gate.
+    """
+    smooth = np.asarray(smooth_values, dtype=float).reshape(-1)
+    hard = np.asarray(hard_values, dtype=float).reshape(-1)
+    margin_arr = np.asarray(margins, dtype=float).reshape(-1)
+    smooth_idx = np.asarray(smooth_indices, dtype=int).reshape(-1)
+    if smooth_idx.size > 0:
+        smooth_eff = _max_violation(
+            smooth[smooth_idx] + margin_arr[smooth_idx]
+        )
+        hard_eff = _max_violation(
+            hard[smooth_idx] + margin_arr[smooth_idx]
+        )
+    else:
+        smooth_eff = 0.0
+        hard_eff = 0.0
+    return max(smooth_eff, hard_eff, float(hard_max_violation))
 
 
 def _prefer_sqp_candidate(
@@ -865,12 +1127,17 @@ def minimize_boxed_sqp(
         smooth_grads = tuple(
             physics_obj.constraint_grads[idx] for idx in smooth_indices
         )
+        fit_kwargs = {}
+        if apply_margins:
+            fit_kwargs["stationarity_tol"] = eff_stationarity_tol
+            fit_kwargs["complementarity_tol"] = eff_comp_tol
         sub_witness = nonnegative_kkt_witness(
             np.asarray(physics_obj.base_grad, dtype=float) / grad_scale,
             smooth_vals,
             smooth_grads,
             x=x_phys,
             base_bounds=witness_bounds,
+            **fit_kwargs
         )
         full_multipliers = np.zeros(count, dtype=float)
         if smooth_idx_arr.size > 0:
@@ -1290,7 +1557,7 @@ def minimize_boxed_sqp(
     selected_best = (
         best_margined if best_margined["x"] is not None else best_physical
     )
-    if selected_best["x"] is not None:
+    if termination_reason != "converged" and selected_best["x"] is not None:
         returned_x = np.asarray(selected_best["x"], dtype=float).copy()
         returned_entry = selected_best["entry"]
         returned_physics = selected_best["physics"]
@@ -1418,6 +1685,10 @@ def minimize_alm_sqp_hybrid(
     topological_indices = _validate_topological_constraint_indices(
         topological_constraint_indices, count
     )
+    topological = set(topological_indices)
+    smooth_indices = tuple(
+        index for index in range(count) if index not in topological
+    )
     if topological_check_fn is not None and not callable(topological_check_fn):
         raise TypeError("topological_check_fn must be callable")
     if inner_callback is not None and not callable(inner_callback):
@@ -1465,17 +1736,21 @@ def minimize_alm_sqp_hybrid(
         alm_topo_ok = alm_topo_ok and all(
             float(alm_hard_values[i]) <= 0.0 for i in topological_indices
         )
-    alm_eff_viol = _margined_max_violation(
-        alm_hard_values, margins, topological_indices
+    alm_eff_viol = _candidate_margined_violation(
+        alm_res.constraint_values,
+        alm_hard_values,
+        float(alm_res.hard_max_violation),
+        margins,
+        smooth_indices,
     )
     alm_margined_ok = bool(
         alm_topo_ok
         and alm_eff_viol <= sqp_cfg.feasibility_tol
-        and alm_res.hard_max_violation <= sqp_cfg.feasibility_tol
+        and float(alm_res.hard_max_violation) <= sqp_cfg.feasibility_tol
     )
     alm_physical_ok = bool(
         alm_topo_ok
-        and alm_res.hard_max_violation <= sqp_cfg.feasibility_tol
+        and float(alm_res.hard_max_violation) <= sqp_cfg.feasibility_tol
     )
 
     remaining_budget = None
@@ -1519,17 +1794,21 @@ def minimize_alm_sqp_hybrid(
     sqp_hard_values = np.asarray(
         sqp_res.hard_constraint_values, dtype=float
     ).reshape(-1)
-    sqp_eff_viol = _margined_max_violation(
-        sqp_hard_values, margins, topological_indices
+    sqp_eff_viol = _candidate_margined_violation(
+        sqp_res.constraint_values,
+        sqp_hard_values,
+        float(sqp_res.hard_max_violation),
+        margins,
+        smooth_indices,
     )
     sqp_margined_ok = bool(
         sqp_res.topological_ok
         and sqp_eff_viol <= sqp_cfg.feasibility_tol
-        and sqp_res.hard_max_violation <= sqp_cfg.feasibility_tol
+        and float(sqp_res.hard_max_violation) <= sqp_cfg.feasibility_tol
     )
     sqp_physical_ok = bool(
         sqp_res.topological_ok
-        and sqp_res.hard_max_violation <= sqp_cfg.feasibility_tol
+        and float(sqp_res.hard_max_violation) <= sqp_cfg.feasibility_tol
     )
 
     choose_sqp = _prefer_sqp_candidate(

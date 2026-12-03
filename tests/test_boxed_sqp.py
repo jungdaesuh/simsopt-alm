@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 from typing import List, Tuple
 
 import numpy as np
@@ -948,6 +949,420 @@ class BoxedSQPTests(unittest.TestCase):
                 max_physics_evals=1,
                 topological_check_fn=lambda x: ("bad", "bad"),
             )
+
+
+class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
+    def test_converged_iterate_is_not_replaced_by_lower_objective_incumbent(
+        self,
+    ) -> None:
+        # P1: the KKT-converged iterate must beat a slightly infeasible,
+        # marginally lower-objective warm-start incumbent.
+        def physics(x):
+            return ALMPhysics(
+                base_value=float((x[0] - 2.0) ** 2 + x[1] ** 2),
+                base_grad=np.array(
+                    [2.0 * (x[0] - 2.0), 2.0 * x[1]]
+                ),
+                constraint_values=np.array([float(x[0] - 1.0)]),
+                constraint_grads=(np.array([1.0, 0.0]),),
+            )
+
+        result = minimize_boxed_sqp(
+            np.array([1.0 + 5e-7, 1e-4]),
+            ["c"],
+            physics,
+            SQPSettings(max_outer_steps=20, global_step_box=None),
+        )
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(result.termination_reason, "converged")
+        self.assertFalse(result.restored_best_feasible)
+        np.testing.assert_array_equal(result.x, result.last_x)
+        np.testing.assert_allclose(result.x, [1.0, 0.0], atol=1e-6)
+
+    def test_hybrid_selects_margined_sqp_over_smooth_infeasible_alm(
+        self,
+    ) -> None:
+        # P2: ALM ignores its smooth violation while SQP drives it negative.
+        def physics(x):
+            hard = float(x[0] - 0.95)
+            return ALMPhysics(
+                base_value=float((x[0] - 0.94) ** 2),
+                base_grad=np.array([2.0 * (x[0] - 0.94)]),
+                constraint_values=np.array([float(x[0] - 0.85)]),
+                constraint_grads=(np.array([1.0]),),
+                extras={
+                    "hard_signed_constraint_values": np.array([hard]),
+                    "hard_violation_values": np.array([max(hard, 0.0)]),
+                },
+            )
+
+        result = minimize_alm_sqp_hybrid(
+            np.array([0.84]),
+            ["g"],
+            physics,
+            alm_settings=AdaptiveALMSettings(max_physics_evals=1),
+            sqp_settings=SQPSettings(
+                max_outer_steps=20, global_step_box=None
+            ),
+            constraint_margins=0.1,
+            max_physics_evals=40,
+        )
+        self.assertEqual(result.selected, "sqp")
+        self.assertTrue(result.success, result.termination_reason)
+        self.assertGreater(
+            float(result.alm_result.constraint_values[0]) + 0.1,
+            1e-6,
+        )
+        self.assertLessEqual(
+            float(result.sqp_result.constraint_values[0]) + 0.1,
+            1e-6,
+        )
+        np.testing.assert_allclose(result.x, [0.75], atol=1e-5)
+
+    def test_hybrid_topological_surrogate_does_not_break_margined_gate(
+        self,
+    ) -> None:
+        # The topological smooth surrogate is +0.1 while its hard value is
+        # -1.0; the surrogate must not mark the candidate margin-infeasible.
+        def physics(x):
+            return ALMPhysics(
+                base_value=float(1.0 + x[0] ** 2),
+                base_grad=np.array([2.0 * x[0]]),
+                constraint_values=np.array([-1.0, 0.1]),
+                constraint_grads=(np.zeros(1), np.zeros(1)),
+                extras={
+                    "hard_signed_constraint_values": np.array(
+                        [-1.0, -1.0]
+                    )
+                },
+            )
+
+        result = minimize_alm_sqp_hybrid(
+            np.array([0.0]),
+            ["smooth", "topo"],
+            physics,
+            constraint_margins=0.1,
+            topological_constraint_indices=(1,),
+            max_physics_evals=40,
+        )
+        self.assertTrue(result.topological_ok)
+        self.assertTrue(result.success, result.termination_reason)
+
+    def test_kkt_witness_row_order_independent_on_tied_slacks(self) -> None:
+        # P3: both orderings admit the same zero-complementarity witness.
+        grad = np.array([-2.0])
+        rows = (np.array([1.0]), np.array([1.0]))
+        outcomes = []
+        for order in (0, 1):
+            if order == 0:
+                values = np.array([-1e-5, 0.0])
+            else:
+                values = np.array([0.0, -1e-5])
+
+            def physics(x, order=order):
+                if order == 0:
+                    constraint_values = np.array(
+                        [x[0] - 1.0 - 1e-5, x[0] - 1.0]
+                    )
+                else:
+                    constraint_values = np.array(
+                        [x[0] - 1.0, x[0] - 1.0 - 1e-5]
+                    )
+                return ALMPhysics(
+                    base_value=float((x[0] - 2.0) ** 2),
+                    base_grad=np.array([2.0 * (x[0] - 2.0)]),
+                    constraint_values=constraint_values,
+                    constraint_grads=(
+                        np.array([1.0]),
+                        np.array([1.0]),
+                    ),
+                )
+
+            witness = nonnegative_kkt_witness(grad, values, rows)
+            result = minimize_boxed_sqp(
+                np.array([1.0]),
+                ["a", "b"],
+                physics,
+                SQPSettings(max_outer_steps=20, global_step_box=None),
+            )
+            self.assertTrue(result.success, result.message)
+            self.assertTrue(result.termination_reason == "converged")
+            self.assertAlmostEqual(witness.complementarity_gap, 0.0)
+            self.assertAlmostEqual(
+                result.kkt_witness.complementarity_gap, 0.0
+            )
+            self.assertAlmostEqual(
+                witness.stationarity_norm,
+                result.kkt_witness.stationarity_norm,
+                places=9,
+            )
+            outcomes.append(
+                (
+                    witness.stationarity_norm,
+                    witness.complementarity_gap,
+                    result.success,
+                )
+            )
+        np.testing.assert_allclose(outcomes[0], outcomes[1], atol=1e-9)
+
+    def test_kkt_witness_unequal_slacks_selects_tighter_row(self) -> None:
+        grad = np.array([-2.0])
+        rows = (np.array([1.0]), np.array([1.0]))
+        for order in (0, 1):
+            if order == 0:
+                values = np.array([-1e-5, -1e-9])
+                tight_index = 1
+            else:
+                values = np.array([-1e-9, -1e-5])
+                tight_index = 0
+            witness = nonnegative_kkt_witness(grad, values, rows)
+            self.assertAlmostEqual(
+                witness.complementarity_gap, 2e-9, places=12
+            )
+            self.assertGreater(witness.multipliers[tight_index], 1.9)
+            self.assertAlmostEqual(
+                witness.multipliers[1 - tight_index], 0.0
+            )
+
+    def test_kkt_witness_near_parallel_rows_joint_certificate(self) -> None:
+        grad = np.array([-2.0, -2e-7])
+        values = np.array([-1e-4, 0.0])
+        rows = (
+            np.array([1.0, 1e-7]),
+            np.array([1.0, 0.0]),
+        )
+        witness = nonnegative_kkt_witness(
+            grad,
+            values,
+            rows,
+            stationarity_tol=1e-6,
+            complementarity_tol=1e-6,
+        )
+        self.assertLessEqual(witness.stationarity_norm, 1e-6)
+        self.assertLessEqual(witness.complementarity_gap, 1e-6)
+
+        def physics(x):
+            return ALMPhysics(
+                base_value=1.0,
+                base_grad=grad,
+                constraint_values=values,
+                constraint_grads=rows,
+            )
+
+        result = minimize_boxed_sqp(
+            np.array([1.0, 0.0]),
+            ["a", "b"],
+            physics,
+            SQPSettings(max_outer_steps=5, global_step_box=None),
+        )
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(result.termination_reason, "converged")
+
+    def test_kkt_witness_respects_multi_slack_complementarity_budget(
+        self,
+    ) -> None:
+        grad = np.array([-0.016, -0.016])
+        values = np.array([-1e-4, -1e-4])
+        rows = (
+            np.array([1.0, 0.0]),
+            np.array([0.0, 1.0]),
+        )
+        # Each individual cap is 0.01 but the required multipliers sum to
+        # 0.032, so only the joint budget can produce a <= 1e-6 witness.
+        witness = nonnegative_kkt_witness(
+            grad,
+            values,
+            rows,
+            stationarity_tol=0.02,
+            complementarity_tol=1e-6,
+        )
+        self.assertLessEqual(witness.complementarity_gap, 1e-6)
+        self.assertLessEqual(witness.stationarity_norm, 0.02)
+        # Without enough stationarity budget no joint witness may be claimed.
+        strict = nonnegative_kkt_witness(
+            grad,
+            values,
+            rows,
+            stationarity_tol=1e-6,
+            complementarity_tol=1e-6,
+        )
+        self.assertGreater(strict.complementarity_gap, 1e-6)
+
+        # A point whose gradient cannot be represented at all stays failed.
+        def non_kkt(x):
+            return ALMPhysics(
+                base_value=1.0,
+                base_grad=np.array([1.0]),
+                constraint_values=np.array([0.0]),
+                constraint_grads=(np.array([0.0]),),
+            )
+
+        failed = minimize_boxed_sqp(
+            np.array([0.0]),
+            ["g"],
+            non_kkt,
+            SQPSettings(max_outer_steps=5, global_step_box=None),
+        )
+        self.assertFalse(failed.success)
+
+    def test_kkt_witness_active_bound_beats_parallel_slack(self) -> None:
+        witness = nonnegative_kkt_witness(
+            np.array([2.0]),
+            np.array([-1e-5]),
+            (np.array([1.0]),),
+            x=np.array([0.0]),
+            base_bounds=[(0.0, None)],
+        )
+        self.assertEqual(float(witness.multipliers[0]), 0.0)
+        self.assertEqual(witness.complementarity_gap, 0.0)
+        self.assertAlmostEqual(witness.stationarity_norm, 0.0)
+
+        def physics(x):
+            return ALMPhysics(
+                base_value=1.0,
+                base_grad=np.array([2.0]),
+                constraint_values=np.array([-1e-5]),
+                constraint_grads=(np.array([1.0]),),
+            )
+
+        result = minimize_boxed_sqp(
+            np.array([0.0]),
+            ["g"],
+            physics,
+            SQPSettings(max_outer_steps=5, global_step_box=None),
+            base_bounds=[(0.0, None)],
+        )
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(float(result.kkt_witness.multipliers[0]), 0.0)
+        self.assertEqual(result.kkt_witness.complementarity_gap, 0.0)
+
+        # Genuinely parallel active upper bound vs slack constraint: both
+        # lam=2 and mu_hi=2 cancel grad=-2, so Stage 2 must pick mu_hi=2.
+        parallel_upper = nonnegative_kkt_witness(
+            np.array([-2.0]),
+            np.array([-1e-5]),
+            (np.array([1.0]),),
+            x=np.array([1.0]),
+            base_bounds=[(None, 1.0)],
+        )
+        self.assertEqual(float(parallel_upper.multipliers[0]), 0.0)
+        self.assertEqual(parallel_upper.complementarity_gap, 0.0)
+        self.assertAlmostEqual(parallel_upper.stationarity_norm, 0.0, places=12)
+
+    def test_kkt_witness_zero_complementarity_tol_solves_over_tight_rows(self) -> None:
+        witness = nonnegative_kkt_witness(
+            np.array([-2.0, -2e-7]),
+            np.array([-1e-4, 0.0]),
+            (np.array([1.0, 1e-7]), np.array([1.0, 0.0])),
+            stationarity_tol=1e-6,
+            complementarity_tol=0.0,
+        )
+        self.assertEqual(float(witness.multipliers[0]), 0.0)
+        self.assertAlmostEqual(float(witness.multipliers[1]), 2.0, places=12)
+        self.assertEqual(witness.complementarity_gap, 0.0)
+        self.assertLessEqual(witness.stationarity_norm, 1e-6)
+
+    def test_kkt_witness_bound_only_10000_dof_is_cheap(self) -> None:
+        dimension = 10000
+        with patch(
+            "simsopt_alm.sqp.nnls",
+            side_effect=AssertionError("nnls should not run without active constraints"),
+        ):
+            witness = nonnegative_kkt_witness(
+                np.ones(dimension),
+                np.zeros(0),
+                (),
+                x=np.zeros(dimension),
+                base_bounds=[(0.0, None)] * dimension,
+            )
+        self.assertEqual(witness.multipliers.shape, (0,))
+        self.assertEqual(witness.complementarity_gap, 0.0)
+        self.assertAlmostEqual(witness.stationarity_norm, 0.0)
+
+    def test_kkt_witness_without_stationarity_tol_does_not_worsen_stationarity(self) -> None:
+        # OP-03: passing only complementarity_tol must not degrade stationarity.
+        witness = nonnegative_kkt_witness(
+            np.array([-2.0]),
+            np.array([-1e-4]),
+            (np.array([1.0]),),
+            complementarity_tol=1e-6,
+        )
+        self.assertAlmostEqual(witness.stationarity_norm, 0.0, places=12)
+        self.assertAlmostEqual(float(witness.multipliers[0]), 2.0, places=12)
+
+    def test_kkt_witness_rejects_invalid_tolerance_arguments(self) -> None:
+        for name in ("active_tol", "stationarity_tol", "complementarity_tol"):
+            for bad_value in (True, np.bool_(True), np.array(True), "1e-6", -1.0, np.nan):
+                with self.subTest(name=name, bad_value=bad_value):
+                    with self.assertRaises(ValueError):
+                        nonnegative_kkt_witness(
+                            np.zeros(1),
+                            np.zeros(0),
+                            (),
+                            **{name: bad_value}
+                        )
+
+    def test_kkt_witness_tiny_scaled_rows_and_joint_fit_convergence(self) -> None:
+        # R2-F01: tiny 1e-10 constraint gradients must remain row-order invariant.
+        for reverse in (False, True):
+            def tiny_physics(x):
+                g = np.array([1e-10 * (x[0] - 1.0) - 1e-5, 1e-10 * (x[0] - 1.0)])
+                if reverse:
+                    g = g[::-1]
+                return ALMPhysics(
+                    base_value=float((x[0] - 2.0) ** 2),
+                    base_grad=np.array([2.0 * (x[0] - 2.0)]),
+                    constraint_values=g,
+                    constraint_grads=(np.array([1e-10]), np.array([1e-10])),
+                )
+
+            res = minimize_boxed_sqp(
+                np.ones(1),
+                ["slack", "active"],
+                tiny_physics,
+                SQPSettings(max_outer_steps=5, global_step_box=None),
+            )
+            self.assertTrue(res.success, (reverse, res.message))
+            self.assertAlmostEqual(res.kkt_witness.complementarity_gap, 0.0, places=12)
+
+        # R2-F02: lsq_linear premature stopping must still reach joint witness.
+        witness = nonnegative_kkt_witness(
+            np.array([-5e-7, -1e-5]),
+            np.array([-1e-4, -1e-4]),
+            (np.array([5e-5, 0.0]), np.array([0.0, 1e-3])),
+            stationarity_tol=1e-6,
+            complementarity_tol=1e-6,
+        )
+        self.assertLessEqual(witness.stationarity_norm, 1e-6)
+        self.assertLessEqual(witness.complementarity_gap, 1e-6)
+
+        # R3-F01: mixed-scale RHS [1e6, 5e-6] must preserve exact witness.
+        mixed_rhs = nonnegative_kkt_witness(
+            np.array([-1e6, -5e-6]),
+            np.array([0.0, -1e-5]),
+            (np.array([1.0, 0.0]), np.array([0.0, 1.0])),
+            stationarity_tol=1e-6,
+            complementarity_tol=1e-6,
+        )
+        self.assertLessEqual(mixed_rhs.stationarity_norm, 1e-6)
+        self.assertLessEqual(mixed_rhs.complementarity_gap, 1e-6)
+
+        # R3-F02: poorly scaled QP multiplier coordinates [~1e5, ~1e8].
+        for reverse in (False, True):
+            g_vals = np.array([-1e-11, -1e-14])
+            g_rows = [np.array([5e-12, 0.0]), np.array([0.0, 1e-10])]
+            if reverse:
+                g_vals = g_vals[::-1]
+                g_rows = list(reversed(g_rows))
+            scaled_qp = nonnegative_kkt_witness(
+                np.array([-5e-7, -1e-2]),
+                g_vals,
+                tuple(g_rows),
+                stationarity_tol=1e-6,
+                complementarity_tol=1e-6,
+            )
+            self.assertLessEqual(scaled_qp.stationarity_norm, 1e-6, reverse)
+            self.assertLessEqual(scaled_qp.complementarity_gap, 1e-6, reverse)
 
 
 if __name__ == "__main__":
