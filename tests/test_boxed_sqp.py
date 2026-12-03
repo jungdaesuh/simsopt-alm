@@ -1891,6 +1891,49 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
         )
         self.assertLessEqual(w_default.stationarity_norm, 1e-6)
 
+        # R20-F01: best-first search ordered by clipped stationarity resolves
+        # 4-block systems where the smallest-bound coordinate is not the right drop.
+        block_r20 = np.array([[-1.5, -1.5, -1.25], [25.0, 0.5, 0.25]], dtype=float)
+        rows_r20 = np.kron(np.eye(4), block_r20)
+        x0_r20_base = np.tile([4.5e-7, 4e-7, 3e-6], 4)
+        for bound_pair, sign in (([(0.0, None)] * 12, 1.0), ([(None, 0.0)] * 12, -1.0)):
+            for reverse in (False, True):
+                r_mat = sign * (rows_r20[::-1] if reverse else rows_r20)
+                x0_arr = sign * x0_r20_base
+                grad_arr = np.full(12, sign * 10.0)
+                r_tuple = tuple(r_mat[i].copy() for i in range(8))
+                res = minimize_boxed_sqp(
+                    x0_arr,
+                    [f"c{i}" for i in range(8)],
+                    lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
+                        base_value=float(1.0 + np.dot(g0, x - xr)),
+                        base_grad=g0.copy(),
+                        constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
+                        constraint_grads=rt,
+                    ),
+                    SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+                    base_bounds=bound_pair,
+                )
+                self.assertTrue(res.success, (sign, reverse, res.message))
+                self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
+
+        # R20-F02: fallback search with stationarity_tol=None must not stop
+        # early on the first feasible LP before finding the tightest certificate.
+        rows_r20_2 = np.kron(np.eye(2), block_r20)
+        x0_r20_2 = np.tile([9e-7 / np.sqrt(2.0), 8e-7 / np.sqrt(2.0), 3e-6], 2)
+        for bound_pair, sign in (([(0.0, None)] * 6, 1.0), ([(None, 0.0)] * 6, -1.0)):
+            for reverse in (False, True):
+                r_mat = sign * (rows_r20_2[::-1] if reverse else rows_r20_2)
+                w_r20 = nonnegative_kkt_witness(
+                    np.full(6, sign * 10.0),
+                    np.zeros(4),
+                    tuple(r_mat[i].copy() for i in range(4)),
+                    x=sign * x0_r20_2,
+                    base_bounds=bound_pair,
+                    stationarity_tol=None,
+                )
+                self.assertLessEqual(w_r20.stationarity_norm, 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

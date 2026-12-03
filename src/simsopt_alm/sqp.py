@@ -18,6 +18,7 @@ force-limited stellarator benchmarks:
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import heapq
 from numbers import Integral, Real
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -879,7 +880,7 @@ def nonnegative_kkt_witness(
                 if not _accept_lp(_solve_ent_lp(ent_hi, ent_lo)):
                     n_ent = int(ent_hi.size + ent_lo.size)
                     if n_ent > 1:
-                        lp_budget = min(512, max(256, 8 * n_ent))
+                        lp_budget = min(1024, max(256, 24 * n_ent))
                         found_ok = False
                         tested_sets = {(tuple(ent_hi.tolist()), tuple(ent_lo.tolist()))}
                         drop_cache = {}
@@ -890,7 +891,7 @@ def nonnegative_kkt_witness(
                             if key in drop_cache:
                                 return drop_cache[key]
                             if lp_budget <= 0:
-                                return ([], [], [])
+                                return ([], [], [], np.inf)
                             s_rows = []
                             s_rhs = []
                             s_slack_idx = []
@@ -922,8 +923,8 @@ def nonnegative_kkt_witness(
                                         s_slack_idx.append(m)
                             n_slacks = len(s_map)
                             if n_slacks <= 1:
-                                drop_cache[key] = ([], [], [])
-                                return ([], [], [])
+                                drop_cache[key] = ([], [], [], np.inf)
+                                return ([], [], [], np.inf)
                             s_mat = np.zeros((len(s_rows), n_slacks), dtype=float)
                             s_mat[np.arange(len(s_rows)), s_slack_idx] = -1.0
                             a_sl = np.hstack([np.vstack(s_rows), s_mat])
@@ -956,9 +957,19 @@ def nonnegative_kkt_witness(
                             )
                             lp_budget -= 1
                             if not (sl_res.success and sl_res.x is not None):
-                                drop_cache[key] = ([], [], [])
-                                return ([], [], [])
+                                drop_cache[key] = ([], [], [], np.inf)
+                                return ([], [], [], np.inf)
                             slacks = sl_res.x[n_active:]
+                            stat_sl = float(
+                                np.linalg.norm(
+                                    np.clip(
+                                        g_scaled + a_scaled @ sl_res.x[:n_active],
+                                        lo_scaled,
+                                        hi_scaled,
+                                    )
+                                )
+                                * g_scale
+                            )
                             sorted_idx = np.argsort(-slacks)
                             all_order = [s_map[m] for m in sorted_idx]
                             pos_order = [
@@ -972,8 +983,8 @@ def nonnegative_kkt_witness(
                                 s_map[m]
                                 for m in np.lexsort((-slacks, w_arr))
                             ]
-                            drop_cache[key] = (pos_order, bound_order, all_order)
-                            return (pos_order, bound_order, all_order)
+                            drop_cache[key] = (pos_order, bound_order, all_order, stat_sl)
+                            return (pos_order, bound_order, all_order, stat_sl)
 
                         def _drop_one(cur_hi, cur_lo, kind, pos):
                             if kind == "hi":
@@ -992,7 +1003,7 @@ def nonnegative_kkt_witness(
                                 and lp_budget > 0
                                 and not found_ok
                             ):
-                                pos_order, bound_order, _ = _next_drop_candidates(
+                                pos_order, bound_order, _, _ = _next_drop_candidates(
                                     g_hi, g_lo
                                 )
                                 order = pos_order if mode == "pos" else bound_order
@@ -1015,14 +1026,16 @@ def nonnegative_kkt_witness(
                                         break
                                 g_hi, g_lo = nxt_hi, nxt_lo
 
-                        # BFS fallback explores alternative drop branches (including zero-slack
-                        # coordinates ordered after positive-slack ones) if greedy missed.
+                        # Best-first fallback (ordered by clipped stationarity norm) explores
+                        # alternative drop branches without combinatorial FIFO blowup.
                         if not found_ok and lp_budget > 0:
-                            queue = [(ent_hi, ent_lo)]
+                            tie_counter = 0
+                            _, _, _, root_score = _next_drop_candidates(ent_hi, ent_lo)
+                            pq = [(root_score, 0, tie_counter, ent_hi, ent_lo)]
                             queued_sets = {(tuple(ent_hi.tolist()), tuple(ent_lo.tolist()))}
-                            while queue and lp_budget > 0 and not found_ok:
-                                cur_hi, cur_lo = queue.pop(0)
-                                _, _, all_order = _next_drop_candidates(cur_hi, cur_lo)
+                            while pq and lp_budget > 0 and not found_ok:
+                                _, depth, _, cur_hi, cur_lo = heapq.heappop(pq)
+                                _, _, all_order, _ = _next_drop_candidates(cur_hi, cur_lo)
                                 for kind, pos in all_order:
                                     if lp_budget <= 0:
                                         break
@@ -1030,15 +1043,41 @@ def nonnegative_kkt_witness(
                                     if nxt_hi.size + nxt_lo.size == 0:
                                         continue
                                     key = (tuple(nxt_hi.tolist()), tuple(nxt_lo.tolist()))
+                                    res_lp = None
                                     if key not in tested_sets:
                                         tested_sets.add(key)
                                         lp_budget -= 1
-                                        if _accept_lp(_solve_ent_lp(nxt_hi, nxt_lo)):
+                                        res_lp = _solve_ent_lp(nxt_hi, nxt_lo)
+                                        accepted = _accept_lp(res_lp)
+                                        if accepted and (
+                                            stationarity_tol is not None
+                                            or stat_proj <= stat_target
+                                        ):
                                             found_ok = True
                                             break
-                                    if key not in queued_sets:
+                                    if key not in queued_sets and lp_budget > 0:
                                         queued_sets.add(key)
-                                        queue.append((nxt_hi, nxt_lo))
+                                        if res_lp is not None and res_lp.success and res_lp.x is not None:
+                                            score = float(
+                                                np.linalg.norm(
+                                                    np.clip(
+                                                        g_scaled
+                                                        + a_scaled
+                                                        @ np.asarray(res_lp.x, dtype=float),
+                                                        lo_scaled,
+                                                        hi_scaled,
+                                                    )
+                                                )
+                                                * g_scale
+                                            )
+                                        else:
+                                            _, _, _, score = _next_drop_candidates(
+                                                nxt_hi, nxt_lo
+                                            )
+                                        tie_counter += 1
+                                        heapq.heappush(
+                                            pq, (score, depth + 1, tie_counter, nxt_hi, nxt_lo)
+                                        )
 
         if stat_proj > stat_target:
             # Fallback ray along summed individual escape steps.
