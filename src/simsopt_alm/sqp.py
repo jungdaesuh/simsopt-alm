@@ -893,21 +893,38 @@ def nonnegative_kkt_witness(
                                 return []
                             s_rows = []
                             s_rhs = []
+                            s_slack_idx = []
                             s_map = []
                             if cur_hi.size > 0:
-                                s_rows.append(a_scaled[cur_hi])
-                                s_rhs.append(hi_scaled[cur_hi] - g_scaled[cur_hi])
-                                s_map.extend(("hi", int(k)) for k in range(int(cur_hi.size)))
+                                for k, idx_hi in enumerate(cur_hi):
+                                    m = len(s_map)
+                                    s_map.append(("hi", int(k)))
+                                    s_rows.append(a_scaled[idx_hi])
+                                    s_rhs.append(hi_scaled[idx_hi] - g_scaled[idx_hi])
+                                    s_slack_idx.append(m)
+                                    if not np.isfinite(lo_scaled[idx_hi]):
+                                        s_rows.append(-a_scaled[idx_hi])
+                                        s_rhs.append(g_scaled[idx_hi])
+                                        s_slack_idx.append(m)
                             if cur_lo.size > 0:
-                                s_rows.append(-a_scaled[cur_lo])
-                                s_rhs.append(g_scaled[cur_lo] - lo_scaled[cur_lo])
-                                s_map.extend(("lo", int(k)) for k in range(int(cur_lo.size)))
+                                for k, idx_lo in enumerate(cur_lo):
+                                    m = len(s_map)
+                                    s_map.append(("lo", int(k)))
+                                    s_rows.append(-a_scaled[idx_lo])
+                                    s_rhs.append(g_scaled[idx_lo] - lo_scaled[idx_lo])
+                                    s_slack_idx.append(m)
+                                    if not np.isfinite(hi_scaled[idx_lo]):
+                                        s_rows.append(a_scaled[idx_lo])
+                                        s_rhs.append(-g_scaled[idx_lo])
+                                        s_slack_idx.append(m)
                             n_slacks = len(s_map)
                             if n_slacks <= 1:
                                 drop_cache[key] = []
                                 return []
-                            a_sl = np.hstack([np.vstack(s_rows), -np.eye(n_slacks)])
-                            b_sl = np.concatenate(s_rhs)
+                            s_mat = np.zeros((len(s_rows), n_slacks), dtype=float)
+                            s_mat[np.arange(len(s_rows)), s_slack_idx] = -1.0
+                            a_sl = np.hstack([np.vstack(s_rows), s_mat])
+                            b_sl = np.asarray(s_rhs, dtype=float)
                             if complementarity_tol is not None and np.any(constraint_slack > 0.0):
                                 comp_r = np.concatenate([slack_scaled / c_scale, np.zeros(n_slacks)])
                                 a_sl = np.vstack([a_sl, comp_r[np.newaxis, :]])
@@ -940,23 +957,32 @@ def nonnegative_kkt_witness(
                                 return np.delete(cur_hi, pos), cur_lo
                             return cur_hi, np.delete(cur_lo, pos)
 
-                        # Greedy pass handles deep multi-block conflicts in O(depth) LP calls.
-                        g_hi, g_lo = ent_hi, ent_lo
-                        while (g_hi.size + g_lo.size) > 1 and lp_budget > 0 and not found_ok:
-                            order = _next_drop_candidates(g_hi, g_lo)
-                            if not order:
+                        # Greedy passes handle deep multi-block conflicts in O(depth) LP calls:
+                        # try largest-slack-first and smallest-positive-slack-first.
+                        for pick_idx in (0, -1):
+                            if found_ok or lp_budget <= 0:
                                 break
-                            nxt_hi, nxt_lo = _drop_one(g_hi, g_lo, order[0][0], order[0][1])
-                            if nxt_hi.size + nxt_lo.size == 0:
-                                break
-                            key = (tuple(nxt_hi.tolist()), tuple(nxt_lo.tolist()))
-                            if key not in tested_sets:
-                                tested_sets.add(key)
-                                lp_budget -= 1
-                                if _accept_lp(_solve_ent_lp(nxt_hi, nxt_lo)):
-                                    found_ok = True
+                            g_hi, g_lo = ent_hi, ent_lo
+                            while (
+                                (g_hi.size + g_lo.size) > 1
+                                and lp_budget > 0
+                                and not found_ok
+                            ):
+                                order = _next_drop_candidates(g_hi, g_lo)
+                                if not order:
                                     break
-                            g_hi, g_lo = nxt_hi, nxt_lo
+                                kind, pos = order[pick_idx]
+                                nxt_hi, nxt_lo = _drop_one(g_hi, g_lo, kind, pos)
+                                if nxt_hi.size + nxt_lo.size == 0:
+                                    break
+                                key = (tuple(nxt_hi.tolist()), tuple(nxt_lo.tolist()))
+                                if key not in tested_sets:
+                                    tested_sets.add(key)
+                                    lp_budget -= 1
+                                    if _accept_lp(_solve_ent_lp(nxt_hi, nxt_lo)):
+                                        found_ok = True
+                                        break
+                                g_hi, g_lo = nxt_hi, nxt_lo
 
                         # BFS fallback explores alternative drop branches if greedy missed.
                         if not found_ok and lp_budget > 0:
