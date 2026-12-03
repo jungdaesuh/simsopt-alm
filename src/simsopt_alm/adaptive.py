@@ -1123,25 +1123,27 @@ def _normalize_base_bounds(base_bounds, n_dof: int):
     if isinstance(base_bounds, Bounds) or (
         hasattr(base_bounds, "lb") and hasattr(base_bounds, "ub")
     ):
-        lb_arr = _real_array(
-            "base_bounds.lb", base_bounds.lb, allow_nonfinite=True
-        )
-        ub_arr = _real_array(
-            "base_bounds.ub", base_bounds.ub, allow_nonfinite=True
-        )
-        if lb_arr.ndim == 0:
-            lb_arr = np.full(n_dof, float(lb_arr.item()), dtype=float)
-        elif lb_arr.shape != (n_dof,):
-            raise ValueError(
-                f"base_bounds.lb shape {lb_arr.shape} != ({n_dof},)"
-            )
-        if ub_arr.ndim == 0:
-            ub_arr = np.full(n_dof, float(ub_arr.item()), dtype=float)
-        elif ub_arr.shape != (n_dof,):
-            raise ValueError(
-                f"base_bounds.ub shape {ub_arr.shape} != ({n_dof},)"
-            )
-        raw_pairs = list(zip(lb_arr.tolist(), ub_arr.tolist()))
+        def _extract_bound_vec(raw_side, side_name: str) -> List[object]:
+            if isinstance(raw_side, (str, bytes, bool, np.bool_)):
+                raise ValueError(f"{side_name} must be a real numeric bound")
+            arr = np.asarray(raw_side)
+            if arr.dtype.kind not in ("f", "i", "u", "O"):
+                raise ValueError(f"{side_name} must be a real numeric bound")
+            if arr.ndim == 0:
+                return [arr.item()] * n_dof
+            if arr.ndim != 1:
+                raise ValueError(f"{side_name} must be 1-dimensional")
+            if arr.shape == (1,):
+                return [arr[0]] * n_dof
+            if arr.shape != (n_dof,):
+                raise ValueError(
+                    f"{side_name} shape {arr.shape} != ({n_dof},)"
+                )
+            return list(arr)
+
+        lb_list = _extract_bound_vec(base_bounds.lb, "base_bounds.lb")
+        ub_list = _extract_bound_vec(base_bounds.ub, "base_bounds.ub")
+        raw_pairs = list(zip(lb_list, ub_list))
     else:
         if isinstance(base_bounds, (str, bytes)):
             raise ValueError(

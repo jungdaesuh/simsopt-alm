@@ -366,6 +366,154 @@ def _validate_witness_bounds(base_bounds, dimension: int, x):
     return x_array, bounds
 
 
+def _polish_clip_pattern(
+    grad: np.ndarray,
+    active_constraint_matrix: np.ndarray,
+    constraint_slack: np.ndarray,
+    lo_diff: np.ndarray,
+    hi_diff: np.ndarray,
+    clip_hi: np.ndarray,
+    clip_lo: np.ndarray,
+    u_seed: np.ndarray,
+    r_scale: float,
+    complementarity_tol: Optional[float],
+) -> List[np.ndarray]:
+    """Polish multipliers to machine precision for a fixed MILP clipping pattern."""
+    _n, m = active_constraint_matrix.shape
+    exact_hi = np.isfinite(hi_diff) & (hi_diff == 0.0)
+    exact_lo = np.isfinite(lo_diff) & (lo_diff == 0.0)
+    exact_both = exact_hi & exact_lo
+    free_rows = ~(clip_hi | clip_lo | exact_hi | exact_lo)
+    hi_con = (clip_hi | exact_hi) & ~exact_both
+    lo_con = (clip_lo | exact_lo) & ~exact_both
+    if not np.any(free_rows):
+        return []
+
+    a_f = active_constraint_matrix[free_rows]
+    g_f = grad[free_rows]
+    cands: List[np.ndarray] = []
+
+    # 1) Direct QR/SVD least squares on interior rows (no SLSQP ftol floor).
+    col_norms = np.linalg.norm(active_constraint_matrix, axis=0)
+    col_scale = np.where(col_norms > 1e-30, col_norms, 1.0)
+    g_norm = float(np.linalg.norm(grad))
+    v_scale = max(g_norm, r_scale, 1e-30) / col_scale
+    a_fv = a_f * v_scale[np.newaxis, :]
+    slack_v = constraint_slack * v_scale
+    b_f = -g_f
+    b_norm = float(np.linalg.norm(b_f))
+    if b_norm > 1e-300:
+        ub_v = np.full(m, np.inf, dtype=float)
+        if complementarity_tol is not None:
+            pos_s = slack_v > 0.0
+            ub_v[pos_s] = complementarity_tol / slack_v[pos_s]
+        try:
+            ls = lsq_linear(
+                a_fv / b_norm,
+                b_f / b_norm,
+                bounds=(np.zeros(m, dtype=float), ub_v),
+            )
+            if ls.x is not None and np.all(np.isfinite(ls.x)):
+                cands.append(
+                    np.maximum(0.0, np.asarray(ls.x, dtype=float) * v_scale)
+                )
+        except (RuntimeError, ValueError):
+            pass
+    else:
+        cands.append(np.zeros(m, dtype=float))
+
+    # 2) Unit-conditioned residual-shift convex QP around u_seed honoring all
+    # pattern clipping inequalities and the complementarity budget.
+    r0 = g_f + a_f @ u_seed
+    r0_norm = float(np.linalg.norm(r0))
+    f_scale = max(r0_norm, r_scale, 1e-30)
+    f_col_norms = np.linalg.norm(a_f, axis=0)
+    f_col_scale = np.where(f_col_norms > 1e-30, f_col_norms, col_scale)
+    with np.errstate(over="ignore", divide="ignore"):
+        du_scale = f_scale / f_col_scale
+    if not (np.all(np.isfinite(du_scale)) and np.all(du_scale > 0.0)):
+        return cands
+    a_d = (a_f * du_scale[np.newaxis, :]) / f_scale
+    r0_d = r0 / f_scale
+    if not (np.all(np.isfinite(a_d)) and np.all(np.isfinite(r0_d))):
+        return cands
+
+    def _obj(d_vec: np.ndarray) -> Tuple[float, np.ndarray]:
+        res_v = r0_d + a_d @ d_vec
+        return 0.5 * float(np.dot(res_v, res_v)), a_d.T @ res_v
+
+    cons = []
+    if complementarity_tol is not None and np.any(constraint_slack > 0.0):
+        s_d = constraint_slack * du_scale
+        s_rem = complementarity_tol - float(np.dot(constraint_slack, u_seed))
+        c_sc = max(float(np.linalg.norm(s_d)), abs(s_rem), 1e-30)
+        cons.append(
+            {
+                "type": "ineq",
+                "fun": lambda d_vec, sd=s_d / c_sc, rem=s_rem / c_sc: rem
+                - float(np.dot(sd, d_vec)),
+                "jac": lambda _d, sd=s_d / c_sc: -sd,
+            }
+        )
+    for idx in np.flatnonzero(hi_con):
+        row_i = active_constraint_matrix[idx]
+        a_row_d = row_i * du_scale
+        rem_i = float(grad[idx] + np.dot(row_i, u_seed) - hi_diff[idx])
+        sc_i = max(float(np.linalg.norm(a_row_d)), abs(rem_i), 1e-30)
+        cons.append(
+            {
+                "type": "ineq",
+                "fun": lambda d_vec, ad=a_row_d / sc_i, rm=rem_i / sc_i: rm
+                + float(np.dot(ad, d_vec)),
+                "jac": lambda _d, ad=a_row_d / sc_i: ad,
+            }
+        )
+    for idx in np.flatnonzero(lo_con):
+        row_i = active_constraint_matrix[idx]
+        a_row_d = -row_i * du_scale
+        rem_i = float(lo_diff[idx] - grad[idx] - np.dot(row_i, u_seed))
+        sc_i = max(float(np.linalg.norm(a_row_d)), abs(rem_i), 1e-30)
+        cons.append(
+            {
+                "type": "ineq",
+                "fun": lambda d_vec, ad=a_row_d / sc_i, rm=rem_i / sc_i: rm
+                + float(np.dot(ad, d_vec)),
+                "jac": lambda _d, ad=a_row_d / sc_i: ad,
+            }
+        )
+    bounds_d = []
+    for j in range(m):
+        lo_j = float(-u_seed[j] / du_scale[j])
+        if complementarity_tol is not None and constraint_slack[j] > 0.0:
+            hi_j = float(
+                (complementarity_tol / constraint_slack[j] - u_seed[j])
+                / du_scale[j]
+            )
+            if hi_j < lo_j:
+                hi_j = lo_j
+        else:
+            hi_j = None
+        bounds_d.append((lo_j, hi_j))
+    try:
+        qp_res = minimize(
+            _obj,
+            np.zeros(m, dtype=float),
+            jac=True,
+            bounds=bounds_d,
+            constraints=cons,
+            method="SLSQP",
+            options={"maxiter": 200, "ftol": 1e-15},
+        )
+        if qp_res.x is not None and np.all(np.isfinite(qp_res.x)):
+            u_qp = np.maximum(
+                0.0, u_seed + np.asarray(qp_res.x, dtype=float) * du_scale
+            )
+            cands.append(u_qp)
+    except (RuntimeError, ValueError):
+        pass
+    return cands
+
+
 def _milp_bound_projected_candidates(
     grad: np.ndarray,
     active_constraint_matrix: np.ndarray,
@@ -374,12 +522,14 @@ def _milp_bound_projected_candidates(
     hi_diff: np.ndarray,
     stationarity_tol: Optional[float],
     complementarity_tol: Optional[float],
-) -> List[np.ndarray]:
-    """Solve exact row-normalized HiGHS MILPs for bound-projected KKT multipliers.
+) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Solve exact row-scaled HiGHS MILPs for bound-projected KKT multipliers.
 
     Models ``clip(grad + A u, lo_diff, hi_diff)`` with binary clipping indicators
-    on every finite near-bound coordinate and a 7-tangent L2-squared epigraph on
+    on every finite near-bound coordinate and a 10-tangent L2-squared epigraph on
     interior residuals, subject to ``u >= 0`` and ``slack @ u <= complementarity_tol``.
+    Returns ``(u, clip_hi_mask, clip_lo_mask)`` tuples for pattern-conditioned
+    machine-precision polishing.
     """
     n, m = active_constraint_matrix.shape
     if n == 0 or m == 0:
@@ -414,10 +564,15 @@ def _milp_bound_projected_candidates(
         np.maximum(np.abs(grad), np.max(np.abs(a_phys_v), axis=1)),
         r_scale,
     )
+    # Keep equality rows scaled near r_scale (capped so matrix entries stay <= 1e9)
+    # so HiGHS's 1e-7 primal tolerance resolves residuals well below stationarity_tol.
+    row_s_eff = np.maximum(r_scale, row_s * 1e-9)
     slack_s = constraint_slack * v_scale
     tangent_pts = (0.125, 0.25, 0.5, 0.75, 1.0, 2.0, 4.0, 8.0, 32.0, 128.0)
 
-    def _solve_once(big_m: float) -> Tuple[Optional[np.ndarray], bool]:
+    def _solve_once(
+        big_m: float,
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], bool]:
         idx_cur = m
         z_pos_idx = np.full(n, -1, dtype=int)
         z_neg_idx = np.full(n, -1, dtype=int)
@@ -482,10 +637,11 @@ def _milp_bound_projected_candidates(
         for i in range(n):
             if z_pos_idx[i] < 0:
                 continue
-            rs = float(row_s[i])
-            z_coeff = r_scale / rs
+            rs_eq = float(row_s_eff[i])
+            rs_raw = float(row_s[i])
+            z_coeff = r_scale / rs_eq
             entries = [
-                (j, float(a_phys_v[i, j]) / rs)
+                (j, float(a_phys_v[i, j]) / rs_eq)
                 for j in range(m)
                 if a_phys_v[i, j] != 0.0
             ]
@@ -505,7 +661,7 @@ def _milp_bound_projected_candidates(
                     ck * ck,
                 )
             if p_idx[i] >= 0:
-                entries.append((int(p_idx[i]), -1.0))
+                entries.append((int(p_idx[i]), -rs_raw / rs_eq))
                 if y_hi_idx[i] >= 0:
                     yi = int(y_hi_idx[i])
                     hi_si = float(hi_s[i])
@@ -513,7 +669,7 @@ def _milp_bound_projected_candidates(
                     ub[yi] = 1.0
                     hi_cap = min(hi_si, 1e3)
                     c_obj[yi] = hi_cap * hi_cap + 1e-4 * hi_cap
-                    entries.append((yi, -float(hi_diff[i]) / rs))
+                    entries.append((yi, -float(hi_diff[i]) / rs_eq))
                     _add_row([(int(p_idx[i]), 1.0), (yi, -big_m)], -np.inf, 0.0)
                     ub[z_pos_idx[i]] = hi_si
                     sz = max(1.0, hi_si)
@@ -525,7 +681,7 @@ def _milp_bound_projected_candidates(
                 else:
                     ub[z_pos_idx[i]] = 0.0
             if q_idx[i] >= 0:
-                entries.append((int(q_idx[i]), 1.0))
+                entries.append((int(q_idx[i]), rs_raw / rs_eq))
                 if y_lo_idx[i] >= 0:
                     yi = int(y_lo_idx[i])
                     lo_mag = float(-lo_s[i])
@@ -533,7 +689,7 @@ def _milp_bound_projected_candidates(
                     ub[yi] = 1.0
                     lo_cap = min(lo_mag, 1e3)
                     c_obj[yi] = lo_cap * lo_cap + 1e-4 * lo_cap
-                    entries.append((yi, -float(lo_diff[i]) / rs))
+                    entries.append((yi, -float(lo_diff[i]) / rs_eq))
                     _add_row([(int(q_idx[i]), 1.0), (yi, -big_m)], -np.inf, 0.0)
                     ub[z_neg_idx[i]] = lo_mag
                     sz = max(1.0, lo_mag)
@@ -570,7 +726,7 @@ def _milp_bound_projected_candidates(
                     -np.inf,
                     lo_mag / sz_l,
                 )
-            _add_row(entries, -float(grad[i]) / rs, -float(grad[i]) / rs)
+            _add_row(entries, -float(grad[i]) / rs_eq, -float(grad[i]) / rs_eq)
 
         if complementarity_tol is not None and np.any(slack_s > 0.0):
             c_sc = complementarity_tol if complementarity_tol > 1e-30 else 1.0
@@ -595,6 +751,7 @@ def _milp_bound_projected_candidates(
                 if y_hi_idx[i] >= 0:
                     if hi_diff[i] > stationarity_tol * (1.0 + 1e-12):
                         ub[y_hi_idx[i]] = 0.0
+                        ub[p_idx[i]] = 0.0
                     else:
                         cap_entries.append(
                             (int(y_hi_idx[i]), (float(hi_diff[i]) ** 2) / cap_scale)
@@ -602,6 +759,7 @@ def _milp_bound_projected_candidates(
                 if y_lo_idx[i] >= 0:
                     if -lo_diff[i] > stationarity_tol * (1.0 + 1e-12):
                         ub[y_lo_idx[i]] = 0.0
+                        ub[q_idx[i]] = 0.0
                     else:
                         cap_entries.append(
                             (int(y_lo_idx[i]), (float(lo_diff[i]) ** 2) / cap_scale)
@@ -610,7 +768,7 @@ def _milp_bound_projected_candidates(
                 _add_row(cap_entries, -np.inf, 1.0 + 1e-9)
 
         if r_id == 0:
-            return None, False
+            return None, None, None, False
         a_csc = csc_matrix((vals, (rows_i, cols_j)), shape=(r_id, n_vars))
         try:
             res = milp(
@@ -621,10 +779,18 @@ def _milp_bound_projected_candidates(
                 options={"time_limit": 0.5, "mip_rel_gap": 1e-9},
             )
         except (RuntimeError, ValueError):
-            return None, True
+            return None, None, None, True
         if not (res.success and res.x is not None):
-            return None, True
+            return None, None, None, True
         u_sol = np.maximum(0.0, np.asarray(res.x[:m], dtype=float) * v_scale)
+        clip_hi_mask = np.array(
+            [bool(y_hi_idx[i] >= 0 and res.x[y_hi_idx[i]] > 0.5) for i in range(n)],
+            dtype=bool,
+        )
+        clip_lo_mask = np.array(
+            [bool(y_lo_idx[i] >= 0 and res.x[y_lo_idx[i]] > 0.5) for i in range(n)],
+            dtype=bool,
+        )
         pq_indices = np.concatenate(
             [p_idx[y_hi_idx >= 0], q_idx[y_lo_idx >= 0]]
         )
@@ -632,13 +798,13 @@ def _milp_bound_projected_candidates(
             pq_indices.size > 0
             and float(np.max(res.x[pq_indices])) >= 0.85 * big_m
         )
-        return u_sol, hit_big_m
+        return u_sol, clip_hi_mask, clip_lo_mask, hit_big_m
 
-    candidates: List[np.ndarray] = []
-    for step_idx, big_m in enumerate((50.0, 1e4, 1e7)):
-        u_cand, hit_m = _solve_once(big_m)
+    candidates: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    for step_idx, big_m in enumerate((2.0, 50.0, 1e4, 1e7)):
+        u_cand, clip_hi_m, clip_lo_m, hit_m = _solve_once(big_m)
         if u_cand is not None:
-            candidates.append(u_cand)
+            candidates.append((u_cand, clip_hi_m, clip_lo_m))
             r_cand = grad + active_constraint_matrix @ u_cand
             stat_cand = float(np.linalg.norm(np.clip(r_cand, lo_diff, hi_diff)))
             comp_cand = float(np.dot(constraint_slack, u_cand))
@@ -651,7 +817,7 @@ def _milp_bound_projected_candidates(
                 )
             ):
                 break
-        if step_idx == 1 and not hit_m and u_cand is not None:
+        if step_idx >= 1 and not hit_m and u_cand is not None:
             break
     return candidates
 
@@ -1210,42 +1376,86 @@ def nonnegative_kkt_witness(
                 stationarity_tol,
                 complementarity_tol,
             )
-            for u_milp in milp_candidates:
-                u_milp_proj = u_milp.copy()
-                if complementarity_tol is not None:
-                    pos_c = constraint_slack > 0.0
-                    s_m = float(np.dot(constraint_slack, u_milp_proj))
-                    if s_m > complementarity_tol and s_m > 0.0:
-                        sc = np.nextafter(complementarity_tol / s_m, 0.0)
-                        u_milp_proj[pos_c] *= max(0.0, float(sc))
-                        if float(np.dot(constraint_slack, u_milp_proj)) > complementarity_tol:
-                            u_milp_proj[pos_c] *= 1.0 - 1e-14
-                s_m0, c_m0 = _metrics(u_milp_proj)
-                v_seed_m = np.where(v_scale > 0.0, u_milp_proj / v_scale, 0.0)
-                u_mp, s_mp, c_mp = _run_proj_from(v_seed_m)
-                for cand_u, cand_s, cand_c in (
-                    (u_milp_proj, s_m0, c_m0),
-                    (u_mp, s_mp, c_mp),
+            has_near_hi_w = np.isfinite(hi_diff) & (hi_diff > 0.0)
+            has_near_lo_w = np.isfinite(lo_diff) & (lo_diff < 0.0)
+            pol_r_scale = (
+                float(stationarity_tol)
+                if (stationarity_tol is not None and stationarity_tol > 0.0)
+                else max(float(np.linalg.norm(grad)) * 1e-6, 1e-12)
+            )
+            for u_milp, clip_hi_y, clip_lo_y in milp_candidates:
+                raw_cands: List[np.ndarray] = [u_milp]
+                raw_cands.extend(
+                    _polish_clip_pattern(
+                        grad,
+                        active_constraint_matrix,
+                        constraint_slack,
+                        lo_diff,
+                        hi_diff,
+                        clip_hi_y,
+                        clip_lo_y,
+                        u_milp,
+                        pol_r_scale,
+                        complementarity_tol,
+                    )
+                )
+                r_milp = grad + active_constraint_matrix @ u_milp
+                clip_hi_r = has_near_hi_w & (r_milp >= hi_diff)
+                clip_lo_r = has_near_lo_w & (r_milp <= lo_diff)
+                if not (
+                    np.array_equal(clip_hi_r, clip_hi_y)
+                    and np.array_equal(clip_lo_r, clip_lo_y)
                 ):
-                    cand_ok = (
-                        (stationarity_tol is None or cand_s <= stationarity_tol)
-                        and (
-                            complementarity_tol is None
-                            or cand_c <= complementarity_tol
+                    raw_cands.extend(
+                        _polish_clip_pattern(
+                            grad,
+                            active_constraint_matrix,
+                            constraint_slack,
+                            lo_diff,
+                            hi_diff,
+                            clip_hi_r,
+                            clip_lo_r,
+                            u_milp,
+                            pol_r_scale,
+                            complementarity_tol,
                         )
                     )
-                    cur_ok = (
-                        (stationarity_tol is None or stat_proj <= stationarity_tol)
-                        and (
-                            complementarity_tol is None
-                            or comp_proj <= complementarity_tol
-                        )
-                    )
-                    if (cand_ok and not cur_ok) or (
-                        cand_ok == cur_ok
-                        and (cand_s, cand_c) < (stat_proj, comp_proj)
+                for u_raw_c in raw_cands:
+                    u_c = u_raw_c.copy()
+                    if complementarity_tol is not None:
+                        pos_c = constraint_slack > 0.0
+                        s_m = float(np.dot(constraint_slack, u_c))
+                        if s_m > complementarity_tol and s_m > 0.0:
+                            sc = np.nextafter(complementarity_tol / s_m, 0.0)
+                            u_c[pos_c] *= max(0.0, float(sc))
+                            if float(np.dot(constraint_slack, u_c)) > complementarity_tol:
+                                u_c[pos_c] *= 1.0 - 1e-14
+                    s_m0, c_m0 = _metrics(u_c)
+                    v_seed_m = np.where(v_scale > 0.0, u_c / v_scale, 0.0)
+                    u_mp, s_mp, c_mp = _run_proj_from(v_seed_m)
+                    for cand_u, cand_s, cand_c in (
+                        (u_c, s_m0, c_m0),
+                        (u_mp, s_mp, c_mp),
                     ):
-                        u_proj, stat_proj, comp_proj = cand_u, cand_s, cand_c
+                        cand_ok = (
+                            (stationarity_tol is None or cand_s <= stationarity_tol)
+                            and (
+                                complementarity_tol is None
+                                or cand_c <= complementarity_tol
+                            )
+                        )
+                        cur_ok = (
+                            (stationarity_tol is None or stat_proj <= stationarity_tol)
+                            and (
+                                complementarity_tol is None
+                                or comp_proj <= complementarity_tol
+                            )
+                        )
+                        if (cand_ok and not cur_ok) or (
+                            cand_ok == cur_ok
+                            and (cand_s, cand_c) < (stat_proj, comp_proj)
+                        ):
+                            u_proj, stat_proj, comp_proj = cand_u, cand_s, cand_c
         proj_ok = (
             (stationarity_tol is None or stat_proj <= stationarity_tol)
             and (
@@ -1487,6 +1697,7 @@ def _physics_arrays(physics, dimension: int, count: int) -> Dict[str, object]:
         "grad": grad,
         "values": values,
         "surrogate_values": surrogate_values,
+        "has_explicit_surrogate": "surrogate_signed_constraint_values" in extras,
         "hard_values": hard_values,
         "hard_violation_values": hard_violation_values,
         "hard_max_violation": hard_max_violation,
@@ -1854,6 +2065,36 @@ def minimize_boxed_sqp(
             grad_scale=initial_reference,
         )
 
+    def _has_signal_mismatch(
+        entry_obj: dict, witness_obj: KKTWitness, *, apply_margins: bool
+    ) -> bool:
+        if not entry_obj.get("has_explicit_surrogate", False) or smooth_idx_arr.size == 0:
+            return False
+        u_smooth = np.asarray(witness_obj.multipliers, dtype=float)[smooth_idx_arr]
+        if not np.any(u_smooth > 0.0):
+            return False
+        surr_smooth = np.asarray(entry_obj["surrogate_values"], dtype=float)[
+            smooth_idx_arr
+        ]
+        hard_smooth = np.asarray(entry_obj["hard_values"], dtype=float)[
+            smooth_idx_arr
+        ]
+        if np.any(
+            (u_smooth > 0.0)
+            & (np.abs(surr_smooth - hard_smooth) > settings.feasibility_tol)
+        ):
+            return True
+        if apply_margins:
+            hard_comp = float(
+                np.dot(
+                    u_smooth,
+                    np.maximum(0.0, -(hard_smooth + smooth_margins_arr)),
+                )
+            )
+            return hard_comp > shifted_comp_tol
+        hard_comp = float(np.dot(u_smooth, np.maximum(0.0, -hard_smooth)))
+        return hard_comp > eff_comp_tol
+
     def _is_sqp_converged(
         physics_obj: ALMPhysics, entry_obj: dict, x_phys: np.ndarray
     ) -> bool:
@@ -1868,6 +2109,8 @@ def minimize_boxed_sqp(
             or shifted_w.complementarity_gap > shifted_comp_tol
         ):
             return False
+        if _has_signal_mismatch(entry_obj, shifted_w, apply_margins=True):
+            return False
         if not has_smooth_margins:
             phys_w = _fit_witness(
                 physics_obj,
@@ -1877,6 +2120,8 @@ def minimize_boxed_sqp(
                 grad_scale=1.0,
             )
             if phys_w.complementarity_gap > eff_comp_tol:
+                return False
+            if _has_signal_mismatch(entry_obj, phys_w, apply_margins=False):
                 return False
         return True
 
@@ -2334,9 +2579,17 @@ def minimize_boxed_sqp(
         and returned_entry["topological_ok"]
         and shifted_returned_witness.stationarity_norm <= eff_stationarity_tol
         and shifted_returned_witness.complementarity_gap <= shifted_comp_tol
+        and not _has_signal_mismatch(
+            returned_entry, shifted_returned_witness, apply_margins=True
+        )
         and (
             has_smooth_margins
-            or witness.complementarity_gap <= eff_comp_tol
+            or (
+                witness.complementarity_gap <= eff_comp_tol
+                and not _has_signal_mismatch(
+                    returned_entry, witness, apply_margins=False
+                )
+            )
         )
     )
 

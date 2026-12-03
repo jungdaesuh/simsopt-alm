@@ -1389,7 +1389,8 @@ class AdaptiveHardeningTests(unittest.TestCase):
         self.assertTrue(r_sc.success)
         self.assertLessEqual(r_sc.stationarity_norm, 1e-6)
 
-        # #8 & #18: Bounds accepted; (inf, inf), bool bounds, scale overflow, and corrupt checkpoints rejected.
+        # #8 & #18: Bounds accepted (including scalar Bounds for multi-DOF and None endpoints);
+        # (inf, inf), bool bounds, scale overflow, and corrupt checkpoints rejected.
         r_b = minimize_adaptive_alm(
             np.array([0.0]),
             [],
@@ -1398,6 +1399,16 @@ class AdaptiveHardeningTests(unittest.TestCase):
         )
         self.assertTrue(r_b.success)
         self.assertAlmostEqual(float(r_b.x[0]), 1.0, places=5)
+
+        for b_multi in (Bounds(-1, 1), Bounds(None, 1.0)):
+            r_b2 = minimize_adaptive_alm(
+                np.array([0.0, 0.0]),
+                [],
+                lambda x: ALMPhysics(float(np.sum((x - 2.0) ** 2)), 2.0 * (x - 2.0), np.zeros(0), ()),
+                base_bounds=b_multi,
+            )
+            self.assertTrue(r_b2.success)
+            np.testing.assert_allclose(r_b2.x, [1.0, 1.0], atol=1e-5)
 
         for bad_b in ([(np.inf, np.inf)], [(-np.inf, -np.inf)], [(False, True)]):
             with self.assertRaises(ValueError):

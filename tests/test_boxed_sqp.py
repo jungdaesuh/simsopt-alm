@@ -2164,6 +2164,86 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
         )
         self.assertLessEqual(w_60.stationarity_norm, 1e-6)
 
+        # Codex R29-F01: large-gradient row scaling must not wash out interior
+        # residuals below HiGHS's primal tolerance; pattern polish hits 6.5e-7.
+        for mult in (1.0, 1e3, 1e6):
+            w_scale = nonnegative_kkt_witness(
+                mult * np.array([-92.0, -156.7, 658.0]),
+                np.array([-1e-7, -1e-7]),
+                (
+                    mult * np.array([0.0, 100.0, -300.0]),
+                    mult * np.array([200.0, 0.0, -400.0]),
+                ),
+                x=1e-6 * np.array([0.83, 0.65, 2.59]),
+                base_bounds=[(0.0, None)] * 3,
+                stationarity_tol=7e-7,
+                complementarity_tol=2.061e-7,
+            )
+            self.assertLessEqual(w_scale.stationarity_norm, 7e-7)
+            self.assertLessEqual(w_scale.complementarity_gap, 2.061e-7)
+
+    def test_sqp_and_hybrid_enforce_signal_mismatch_and_scalar_bounds(self) -> None:
+        # Codex R29-F02: SQP and hybrid must refuse convergence when explicit
+        # surrogate/hard channels disagree on a positive-multiplier row.
+        def mismatch_phys(x: np.ndarray) -> ALMPhysics:
+            v = float(x[0])
+            surr = np.array([-v - 1e-9])
+            hard = np.array([-v - 0.5])
+            return ALMPhysics(
+                base_value=1.0 + v,
+                base_grad=np.array([1.0]),
+                constraint_values=surr,
+                constraint_grads=(np.array([-1.0]),),
+                extras={
+                    "hard_signed_constraint_values": hard,
+                    "hard_violation_values": np.maximum(hard, 0.0),
+                    "surrogate_signed_constraint_values": surr,
+                    "hard_dual_update_values": hard,
+                },
+            )
+
+        r_sqp = minimize_boxed_sqp(
+            np.array([0.0]), ["c"], mismatch_phys, SQPSettings(max_outer_steps=2)
+        )
+        self.assertFalse(r_sqp.success)
+        self.assertNotEqual(r_sqp.termination_reason, "converged")
+
+        r_hyb = minimize_alm_sqp_hybrid(
+            np.array([0.0]),
+            ["c"],
+            mismatch_phys,
+            alm_settings=AdaptiveALMSettings(max_outer_iterations=2),
+            sqp_settings=SQPSettings(max_outer_steps=2),
+        )
+        self.assertFalse(r_hyb.success)
+        self.assertNotEqual(r_hyb.termination_reason, "converged")
+
+        # Codex R29-F03: scalar SciPy Bounds(-1, 1) and None endpoints work for multi-DOF.
+        def quad2(x: np.ndarray) -> ALMPhysics:
+            return ALMPhysics(
+                float(np.sum((x - 2.0) ** 2)),
+                2.0 * (x - 2.0),
+                np.zeros(0),
+                (),
+            )
+
+        for b_multi in (Bounds(-1, 1), Bounds(None, 1.0)):
+            r_s2 = minimize_boxed_sqp(np.array([0.0, 0.0]), [], quad2, base_bounds=b_multi)
+            self.assertTrue(r_s2.success)
+            np.testing.assert_allclose(r_s2.x, [1.0, 1.0], atol=1e-5)
+            r_h2 = minimize_alm_sqp_hybrid(np.array([0.0, 0.0]), [], quad2, base_bounds=b_multi)
+            self.assertTrue(r_h2.success)
+            np.testing.assert_allclose(r_h2.x, [1.0, 1.0], atol=1e-5)
+
+        w_b2 = nonnegative_kkt_witness(
+            np.array([-2.0, -2.0]),
+            np.zeros(0),
+            (),
+            x=np.array([1.0, 1.0]),
+            base_bounds=Bounds(-1, 1),
+        )
+        self.assertEqual(w_b2.stationarity_norm, 0.0)
+
     def test_audit_sqp_and_hybrid_contract_regressions(self) -> None:
         # #1 & #2: max_violation honors feasibility_values/topo; invalid extras rejected.
         r_leg = minimize_boxed_sqp(
