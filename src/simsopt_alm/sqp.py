@@ -366,92 +366,127 @@ def _validate_witness_bounds(base_bounds, dimension: int, x):
     return x_array, bounds
 
 
-def _exact_fsum(values: Sequence[float]) -> float:
-    """Order-invariant exact floating-point sum (Shewchuk expansion)."""
-    partials: List[float] = []
-    for x in values:
-        val = float(x)
-        if val == 0.0:
-            continue
-        i = 0
-        for y in partials:
-            if abs(val) < abs(y):
-                val, y = y, val
-            hi = val + y
-            lo = y - (hi - val)
-            if lo != 0.0:
-                partials[i] = lo
-                i += 1
-            val = hi
-        partials[i:] = [val]
-    n = len(partials)
-    if n == 0:
+def _float_to_int_exp(x: float) -> Tuple[int, int]:
+    """Return ``(mantissa_int, exp2)`` such that ``x == mantissa_int * 2**exp2``."""
+    num, den = x.as_integer_ratio()
+    return num, -(den.bit_length() - 1)
+
+
+def _round_int_pow2_to_float(total: int, exp2: int) -> float:
+    """Round exact dyadic ``total * 2**exp2`` to IEEE-754 nearest-even float64."""
+    if total == 0:
         return 0.0
-    hi = partials[-1]
-    n -= 1
-    while n > 0:
-        n -= 1
-        y = partials[n]
-        new_hi = hi + y
-        lo = y - (new_hi - hi)
-        hi = new_hi
-        if lo != 0.0:
-            if n > 0 and (
-                (lo < 0.0 and partials[n - 1] < 0.0)
-                or (lo > 0.0 and partials[n - 1] > 0.0)
-            ):
-                y2 = lo * 2.0
-                x2 = hi + y2
-                if y2 == x2 - hi:
-                    hi = x2
-            break
-    return hi
+    neg = total < 0
+    mag = -total if neg else total
+    bits = mag.bit_length()
+    shift = max(bits - 53, -1074 - exp2)
+    if shift > 0:
+        q = mag >> shift
+        rem = mag & ((1 << shift) - 1)
+        half = 1 << (shift - 1)
+        if rem > half or (rem == half and (q & 1)):
+            q += 1
+        out_exp = exp2 + shift
+        if q == (1 << 53):
+            q >>= 1
+            out_exp += 1
+    else:
+        q = mag
+        out_exp = exp2
+    if q == 0:
+        return -0.0 if neg else 0.0
+    if q.bit_length() + out_exp - 1 > 1023:
+        return -np.inf if neg else np.inf
+    val = float(np.ldexp(float(q), out_exp))
+    return -val if neg else val
+
+
+def _exact_fsum(values: Sequence[float]) -> float:
+    """Bit-exact order-invariant IEEE-754 sum with no overflow or underflow."""
+    terms: List[Tuple[int, int]] = []
+    pos_inf = False
+    neg_inf = False
+    for raw in values:
+        v = float(raw)
+        if v != v:
+            return float("nan")
+        if v == np.inf:
+            pos_inf = True
+            continue
+        if v == -np.inf:
+            neg_inf = True
+            continue
+        if v != 0.0:
+            terms.append(_float_to_int_exp(v))
+    if pos_inf and neg_inf:
+        return float("nan")
+    if pos_inf:
+        return float("inf")
+    if neg_inf:
+        return float("-inf")
+    if not terms:
+        return 0.0
+    e_min = min(e for _, e in terms)
+    total = 0
+    for m_i, e_i in terms:
+        total += m_i << (e_i - e_min)
+    return _round_int_pow2_to_float(total, e_min)
 
 
 def _exact_dot(a: np.ndarray, b: np.ndarray, extra: float = 0.0) -> float:
-    """Exact column-order-invariant ``extra + dot(a, b)`` via TwoProd + expansion."""
+    """Bit-exact column-order-invariant ``extra + dot(a, b)``."""
     a_arr = np.asarray(a, dtype=float).reshape(-1)
     b_arr = np.asarray(b, dtype=float).reshape(-1)
-    nz = (a_arr != 0.0) & (b_arr != 0.0)
+    terms: List[Tuple[int, int]] = []
+    pos_inf = False
+    neg_inf = False
     g_val = float(extra)
-    if not np.any(nz):
-        return g_val
-    am, ae = np.frexp(a_arr[nz])
-    bm, be = np.frexp(b_arr[nz])
-    prod_e = ae + be
-    e_ref = int(np.max(prod_e))
-    if g_val != 0.0:
-        gm, ge = np.frexp(g_val)
-        if int(ge) > e_ref:
-            e_ref = int(ge)
-    else:
-        gm, ge = 0.0, 0
-    # Veltkamp-Dekker TwoProd on mantissas in [0.5, 1): exact, no over/underflow.
-    split = 134217729.0
-    p = am * bm
-    ca = split * am
-    a_hi = ca - (ca - am)
-    a_lo = am - a_hi
-    cb = split * bm
-    b_hi = cb - (cb - bm)
-    b_lo = bm - b_hi
-    err = ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo
-    shifts = prod_e - e_ref
-    terms: List[float] = []
-    if g_val != 0.0:
-        terms.append(float(np.ldexp(gm, int(ge) - e_ref)))
-    terms.extend(np.ldexp(p, shifts).tolist())
-    terms.extend(np.ldexp(err, shifts).tolist())
-    res = float(np.ldexp(_exact_fsum(terms), e_ref))
-    if not np.isfinite(res):
-        return float(g_val + np.dot(a_arr, b_arr))
-    return res
+    if g_val != g_val:
+        return float("nan")
+    if g_val == np.inf:
+        pos_inf = True
+    elif g_val == -np.inf:
+        neg_inf = True
+    elif g_val != 0.0:
+        terms.append(_float_to_int_exp(g_val))
+    for ai_raw, bi_raw in zip(a_arr.tolist(), b_arr.tolist()):
+        ai = float(ai_raw)
+        bi = float(bi_raw)
+        if ai != ai or bi != bi:
+            return float("nan")
+        if ai == np.inf or ai == -np.inf or bi == np.inf or bi == -np.inf:
+            prod = ai * bi
+            if prod != prod:
+                return float("nan")
+            if prod > 0.0:
+                pos_inf = True
+            else:
+                neg_inf = True
+            continue
+        if ai == 0.0 or bi == 0.0:
+            continue
+        ma, ea = _float_to_int_exp(ai)
+        mb, eb = _float_to_int_exp(bi)
+        terms.append((ma * mb, ea + eb))
+    if pos_inf and neg_inf:
+        return float("nan")
+    if pos_inf:
+        return float("inf")
+    if neg_inf:
+        return float("-inf")
+    if not terms:
+        return 0.0
+    e_min = min(e for _, e in terms)
+    total = 0
+    for m_i, e_i in terms:
+        total += m_i << (e_i - e_min)
+    return _round_int_pow2_to_float(total, e_min)
 
 
 def _exact_linear_residual(
     g_f: np.ndarray, a_f: np.ndarray, u: np.ndarray
 ) -> np.ndarray:
-    """Compute ``g_f + a_f @ u`` with exact TwoProd + expansion summation."""
+    """Compute ``g_f + a_f @ u`` with exact integer-mantissa arithmetic."""
     out = np.empty(g_f.size, dtype=float)
     for i in range(g_f.size):
         out[i] = _exact_dot(a_f[i], u, float(g_f[i]))
@@ -477,11 +512,15 @@ def _iterative_refine_free_rows(
     g_f = grad[free_rows]
     m = active_constraint_matrix.shape[1]
     best_u = u_init.copy()
-    best_comp = float(np.dot(constraint_slack, best_u))
+    best_comp = _exact_dot(constraint_slack, best_u, 0.0)
     best_ok = complementarity_tol is None or best_comp <= complementarity_tol
     best_s = float(
         np.linalg.norm(
-            np.clip(grad + active_constraint_matrix @ best_u, lo_diff, hi_diff)
+            np.clip(
+                _exact_linear_residual(grad, active_constraint_matrix, best_u),
+                lo_diff,
+                hi_diff,
+            )
         )
     )
     col_norms = np.linalg.norm(a_f, axis=0)
@@ -491,12 +530,16 @@ def _iterative_refine_free_rows(
         nonlocal best_u, best_comp, best_ok, best_s
         if not np.all(np.isfinite(u_try)):
             return
-        comp_try = float(np.dot(constraint_slack, u_try))
+        comp_try = _exact_dot(constraint_slack, u_try, 0.0)
         ok_try = complementarity_tol is None or comp_try <= complementarity_tol
         s_try = float(
             np.linalg.norm(
                 np.clip(
-                    grad + active_constraint_matrix @ u_try, lo_diff, hi_diff
+                    _exact_linear_residual(
+                        grad, active_constraint_matrix, u_try
+                    ),
+                    lo_diff,
+                    hi_diff,
                 )
             )
         )
@@ -529,9 +572,24 @@ def _iterative_refine_free_rows(
             uk_next = uk.copy()
             uk_next[idx] = np.maximum(0.0, uk_next[idx] + du)
             _consider(uk_next)
+            if np.array_equal(uk_next, uk):
+                # When coarse coordinates are already on their nearest float64
+                # lattice point (|du_j| < 0.5 ulp), test symmetric 1D exact
+                # coordinate shifts so finer coordinates can still cancel residual.
+                for j_col in idx:
+                    col_vec = a_f[:, j_col]
+                    denom = _exact_dot(col_vec, col_vec, 0.0)
+                    if denom > 0.0 and np.isfinite(denom):
+                        step_j = -_exact_dot(col_vec, r, 0.0) / denom
+                        if np.isfinite(step_j) and step_j != 0.0:
+                            u_1d = uk.copy()
+                            u_1d[j_col] = max(0.0, float(u_1d[j_col] + step_j))
+                            _consider(u_1d)
+                break
             if (
                 complementarity_tol is not None
-                and float(np.dot(constraint_slack, uk_next)) > complementarity_tol
+                and _exact_dot(constraint_slack, uk_next, 0.0)
+                > complementarity_tol
             ):
                 s_sub = constraint_slack[idx] / col_scale[idx]
                 s_norm = float(np.linalg.norm(s_sub))
@@ -558,7 +616,7 @@ def _iterative_refine_free_rows(
                             uk_c[idx] = np.maximum(0.0, uk_c[idx] + du_c)
                             _consider(uk_c)
                             uk_c_best = uk_c
-                            comp_c = float(np.dot(constraint_slack, uk_c))
+                            comp_c = _exact_dot(constraint_slack, uk_c, 0.0)
                             if comp_c > complementarity_tol and comp_c > 0.0:
                                 uk_safe = uk_c.copy()
                                 sc = np.nextafter(
@@ -566,7 +624,7 @@ def _iterative_refine_free_rows(
                                 )
                                 uk_safe[pos_slack] *= max(0.0, float(sc))
                                 if (
-                                    float(np.dot(constraint_slack, uk_safe))
+                                    _exact_dot(constraint_slack, uk_safe, 0.0)
                                     > complementarity_tol
                                 ):
                                     uk_safe[pos_slack] *= 1.0 - 1e-14
@@ -580,8 +638,7 @@ def _iterative_refine_free_rows(
             else:
                 uk = uk_next
 
-    # Bounded 1-ULP lattice polish around best_u so float64 A @ u rounding
-    # cannot leave a worse neighbor when ||A|| >> stationarity_tol.
+    # Bounded 1-ULP lattice polish around best_u using exact residuals.
     if best_s > 0.0:
         nz = np.flatnonzero(best_u > 0.0)
         if 1 <= nz.size <= 3:
@@ -683,7 +740,7 @@ def _polish_clip_pattern(
 
     # 2) Unit-conditioned residual-shift convex QP around u_seed honoring all
     # pattern clipping inequalities and the complementarity budget.
-    r0 = g_f + a_f @ u_seed
+    r0 = _exact_linear_residual(g_f, a_f, u_seed)
     r0_norm = float(np.linalg.norm(r0))
     f_scale = max(r0_norm, r_scale, 1e-30)
     f_col_norms = np.linalg.norm(a_f, axis=0)
@@ -704,7 +761,7 @@ def _polish_clip_pattern(
     cons = []
     if complementarity_tol is not None and np.any(constraint_slack > 0.0):
         s_d = constraint_slack * du_scale
-        s_rem = complementarity_tol - float(np.dot(constraint_slack, u_seed))
+        s_rem = complementarity_tol - _exact_dot(constraint_slack, u_seed, 0.0)
         c_sc = max(float(np.linalg.norm(s_d)), abs(s_rem), 1e-30)
         cons.append(
             {
@@ -717,7 +774,9 @@ def _polish_clip_pattern(
     for idx in np.flatnonzero(hi_con):
         row_i = active_constraint_matrix[idx]
         a_row_d = row_i * du_scale
-        rem_i = float(grad[idx] + np.dot(row_i, u_seed) - hi_diff[idx])
+        rem_i = float(
+            _exact_dot(row_i, u_seed, float(grad[idx])) - hi_diff[idx]
+        )
         sc_i = max(float(np.linalg.norm(a_row_d)), abs(rem_i), 1e-30)
         cons.append(
             {
@@ -730,7 +789,9 @@ def _polish_clip_pattern(
     for idx in np.flatnonzero(lo_con):
         row_i = active_constraint_matrix[idx]
         a_row_d = -row_i * du_scale
-        rem_i = float(lo_diff[idx] - grad[idx] - np.dot(row_i, u_seed))
+        rem_i = float(
+            lo_diff[idx] - _exact_dot(row_i, u_seed, float(grad[idx]))
+        )
         sc_i = max(float(np.linalg.norm(a_row_d)), abs(rem_i), 1e-30)
         cons.append(
             {
@@ -1094,11 +1155,13 @@ def _milp_bound_projected_candidates(
             if u_cand is not None:
                 any_ok = True
                 candidates.append((u_cand, clip_hi_m, clip_lo_m))
-                r_cand = grad + active_constraint_matrix @ u_cand
+                r_cand = _exact_linear_residual(
+                    grad, active_constraint_matrix, u_cand
+                )
                 stat_cand = float(
                     np.linalg.norm(np.clip(r_cand, lo_diff, hi_diff))
                 )
-                comp_cand = float(np.dot(constraint_slack, u_cand))
+                comp_cand = _exact_dot(constraint_slack, u_cand, 0.0)
                 if (
                     stationarity_tol is not None
                     and stat_cand <= stationarity_tol
@@ -1216,10 +1279,12 @@ def nonnegative_kkt_witness(
             0.0, np.asarray(fit_lam, dtype=float).reshape(-1)
         )
         lam_active = fit_lam[:n_active]
-        residual = grad + active_constraint_matrix @ lam_active
+        residual = _exact_linear_residual(
+            grad, active_constraint_matrix, lam_active
+        )
         return (
             _stationarity(residual),
-            float(np.dot(constraint_slack, lam_active)),
+            _exact_dot(constraint_slack, lam_active, 0.0),
         )
 
     def _witness(fit_lam: np.ndarray) -> KKTWitness:
@@ -1408,11 +1473,11 @@ def nonnegative_kkt_witness(
                 except (RuntimeError, ValueError):
                     u_cap = np.maximum(0.0, v_start * v_scale)
 
-                s_dot = float(np.dot(s_ext, u_cap))
+                s_dot = _exact_dot(s_ext, u_cap, 0.0)
                 if s_dot > complementarity_tol and s_dot > 0.0:
                     scale = np.nextafter(complementarity_tol / s_dot, 0.0)
                     u_cap[pos_slack] *= max(0.0, float(scale))
-                    if float(np.dot(s_ext, u_cap)) > complementarity_tol:
+                    if _exact_dot(s_ext, u_cap, 0.0) > complementarity_tol:
                         u_cap[pos_slack] *= 1.0 - 1e-14
 
             s_cap, c_cap = _metrics(u_cap)
@@ -1639,11 +1704,11 @@ def nonnegative_kkt_witness(
                     break
             if complementarity_tol is not None:
                 pos_c = constraint_slack > 0.0
-                s_d = float(np.dot(constraint_slack, u_cand))
+                s_d = _exact_dot(constraint_slack, u_cand, 0.0)
                 if s_d > complementarity_tol and s_d > 0.0:
                     sc = np.nextafter(complementarity_tol / s_d, 0.0)
                     u_cand[pos_c] *= max(0.0, float(sc))
-                    if float(np.dot(constraint_slack, u_cand)) > complementarity_tol:
+                    if _exact_dot(constraint_slack, u_cand, 0.0) > complementarity_tol:
                         u_cand[pos_c] *= 1.0 - 1e-14
             s_c, c_c = _metrics(u_cand)
             return u_cand, s_c, c_c
@@ -1702,7 +1767,9 @@ def nonnegative_kkt_witness(
                         complementarity_tol,
                     )
                 )
-                r_milp = grad + active_constraint_matrix @ u_milp
+                r_milp = _exact_linear_residual(
+                    grad, active_constraint_matrix, u_milp
+                )
                 clip_hi_r = has_near_hi_w & (r_milp >= hi_diff)
                 clip_lo_r = has_near_lo_w & (r_milp <= lo_diff)
                 if not (
@@ -1727,11 +1794,11 @@ def nonnegative_kkt_witness(
                     u_c = u_raw_c.copy()
                     if complementarity_tol is not None:
                         pos_c = constraint_slack > 0.0
-                        s_m = float(np.dot(constraint_slack, u_c))
+                        s_m = _exact_dot(constraint_slack, u_c, 0.0)
                         if s_m > complementarity_tol and s_m > 0.0:
                             sc = np.nextafter(complementarity_tol / s_m, 0.0)
                             u_c[pos_c] *= max(0.0, float(sc))
-                            if float(np.dot(constraint_slack, u_c)) > complementarity_tol:
+                            if _exact_dot(constraint_slack, u_c, 0.0) > complementarity_tol:
                                 u_c[pos_c] *= 1.0 - 1e-14
                     s_m0, c_m0 = _metrics(u_c)
                     v_seed_m = np.where(v_scale > 0.0, u_c / v_scale, 0.0)
@@ -1811,7 +1878,9 @@ def nonnegative_kkt_witness(
                     ],
                     dtype=float,
                 )
-                r_cur = grad + active_constraint_matrix @ u_best_active
+                r_cur = _exact_linear_residual(
+                    grad, active_constraint_matrix, u_best_active
+                )
                 free_ref = (r_cur > lo_ref) & (r_cur < hi_ref)
             if np.any(free_ref):
                 u_ref = _iterative_refine_free_rows(
@@ -2465,15 +2534,20 @@ def minimize_boxed_sqp(
         ):
             return True
         if apply_margins:
-            hard_comp = float(
-                np.dot(
-                    u_smooth,
-                    np.maximum(0.0, -(hard_smooth + smooth_margins_arr)),
-                )
+            hard_comp = _exact_dot(
+                u_smooth,
+                np.maximum(0.0, -(hard_smooth + smooth_margins_arr)),
+                0.0,
             )
-            return hard_comp > shifted_comp_tol
-        hard_comp = float(np.dot(u_smooth, np.maximum(0.0, -hard_smooth)))
-        return hard_comp > eff_comp_tol
+            surr_comp = _exact_dot(
+                u_smooth,
+                np.maximum(0.0, -(surr_smooth + smooth_margins_arr)),
+                0.0,
+            )
+            return max(hard_comp, surr_comp) > shifted_comp_tol
+        hard_comp = _exact_dot(u_smooth, np.maximum(0.0, -hard_smooth), 0.0)
+        surr_comp = _exact_dot(u_smooth, np.maximum(0.0, -surr_smooth), 0.0)
+        return max(hard_comp, surr_comp) > eff_comp_tol
 
     def _is_sqp_converged(
         physics_obj: ALMPhysics, entry_obj: dict, x_phys: np.ndarray
@@ -3090,10 +3164,33 @@ def minimize_alm_sqp_hybrid(
             alm_budget = min(alm_budget, int(alm_cfg.max_physics_evals))
         alm_cfg = replace(alm_cfg, max_physics_evals=alm_budget)
 
+    surrogate_by_x: Dict[bytes, Optional[np.ndarray]] = {}
+
+    def _x_cache_key(x_val: np.ndarray) -> bytes:
+        return (np.asarray(x_val, dtype=float).reshape(-1) + 0.0).tobytes()
+
+    def _tracked_physics(x_val: np.ndarray) -> ALMPhysics:
+        phys = evaluate_physics(x_val)
+        if isinstance(phys, ALMPhysics):
+            x_key = _x_cache_key(x_val)
+            if "surrogate_signed_constraint_values" in phys.extras:
+                try:
+                    surr_arr = np.asarray(
+                        phys.extras["surrogate_signed_constraint_values"],
+                        dtype=float,
+                    ).reshape(-1)
+                    if surr_arr.size == count and np.all(np.isfinite(surr_arr)):
+                        surrogate_by_x[x_key] = surr_arr.copy()
+                except (TypeError, ValueError):
+                    pass
+            else:
+                surrogate_by_x[x_key] = None
+        return phys
+
     alm_res = minimize_adaptive_alm(
         x0,
         names,
-        evaluate_physics,
+        _tracked_physics,
         alm_cfg,
         variable_scales=variable_scales,
         base_bounds=base_bounds,
@@ -3109,6 +3206,12 @@ def minimize_alm_sqp_hybrid(
     alm_smooth_values = np.asarray(
         alm_res.constraint_values, dtype=float
     ).reshape(-1)
+    alm_tracked_surr = surrogate_by_x.get(_x_cache_key(alm_res.x))
+    alm_surrogate_values = (
+        alm_smooth_values
+        if alm_tracked_surr is None
+        else alm_tracked_surr
+    )
     alm_multipliers = np.asarray(
         alm_res.multipliers, dtype=float
     ).reshape(-1)
@@ -3119,6 +3222,7 @@ def minimize_alm_sqp_hybrid(
     alm_hard_comp_ok = True
     if smooth_idx_arr.size > 0:
         alm_s_vals = alm_smooth_values[smooth_idx_arr]
+        alm_surr_vals = alm_surrogate_values[smooth_idx_arr]
         alm_h_vals = alm_hard_values[smooth_idx_arr]
         alm_u_vals = alm_multipliers[smooth_idx_arr]
         alm_shift_vals = np.maximum(
@@ -3126,7 +3230,15 @@ def minimize_alm_sqp_hybrid(
             alm_u_vals
             + float(alm_res.penalty) * (alm_s_vals + margins[smooth_idx_arr]),
         )
-        alm_eff_u = np.maximum(alm_u_vals, alm_shift_vals)
+        alm_surr_shift_vals = np.maximum(
+            0.0,
+            alm_u_vals
+            + float(alm_res.penalty)
+            * (alm_surr_vals + margins[smooth_idx_arr]),
+        )
+        alm_eff_u = np.maximum(
+            np.maximum(alm_u_vals, alm_shift_vals), alm_surr_shift_vals
+        )
         if np.any(alm_eff_u > 0.0):
             sqp_ref = max(
                 abs(float(alm_res.objective)),
@@ -3137,37 +3249,63 @@ def minimize_alm_sqp_hybrid(
                 if sqp_cfg.dynamic_objective_scale
                 else sqp_cfg.feasibility_tol
             )
-            if np.any(alm_s_vals != alm_h_vals) and np.any(
+            if np.any(
+                (alm_s_vals != alm_h_vals) | (alm_surr_vals != alm_h_vals)
+            ) and np.any(
                 (alm_eff_u > 0.0)
-                & (np.abs(alm_s_vals - alm_h_vals) > sqp_cfg.feasibility_tol)
+                & (
+                    np.maximum(
+                        np.abs(alm_s_vals - alm_h_vals),
+                        np.abs(alm_surr_vals - alm_h_vals),
+                    )
+                    > sqp_cfg.feasibility_tol
+                )
             ):
                 alm_hard_comp_ok = False
             else:
-                alm_shifted_hard_comp = float(
-                    np.dot(
-                        alm_eff_u,
-                        np.maximum(0.0, -(alm_h_vals + margins[smooth_idx_arr])),
-                    )
+                alm_shifted_hard_comp = _exact_dot(
+                    alm_eff_u,
+                    np.maximum(0.0, -(alm_h_vals + margins[smooth_idx_arr])),
+                    0.0,
                 )
-                if alm_shifted_hard_comp > shifted_hard_tol:
+                alm_shifted_surr_comp = _exact_dot(
+                    alm_eff_u,
+                    np.maximum(
+                        0.0, -(alm_surr_vals + margins[smooth_idx_arr])
+                    ),
+                    0.0,
+                )
+                if max(alm_shifted_hard_comp, alm_shifted_surr_comp) > shifted_hard_tol:
                     alm_hard_comp_ok = False
                 elif not has_smooth_margins:
-                    alm_hard_comp = float(
-                        np.dot(alm_eff_u, np.maximum(0.0, -alm_h_vals))
+                    alm_hard_comp = _exact_dot(
+                        alm_eff_u, np.maximum(0.0, -alm_h_vals), 0.0
                     )
-                    if alm_hard_comp > sqp_cfg.feasibility_tol:
+                    alm_surr_comp = _exact_dot(
+                        alm_eff_u, np.maximum(0.0, -alm_surr_vals), 0.0
+                    )
+                    if max(alm_hard_comp, alm_surr_comp) > sqp_cfg.feasibility_tol:
                         alm_hard_comp_ok = False
     alm_topo_ok = _run_topological_check(topological_check_fn, alm_res.x)[0]
     if topological_indices:
         alm_topo_ok = alm_topo_ok and all(
             float(alm_hard_values[i]) <= 0.0 for i in topological_indices
         )
-    alm_eff_viol = _candidate_margined_violation(
-        alm_res.constraint_values,
-        alm_hard_values,
-        float(alm_res.hard_max_violation),
-        margins,
-        smooth_indices,
+    alm_eff_viol = max(
+        _candidate_margined_violation(
+            alm_res.constraint_values,
+            alm_hard_values,
+            float(alm_res.hard_max_violation),
+            margins,
+            smooth_indices,
+        ),
+        _candidate_margined_violation(
+            alm_surrogate_values,
+            alm_hard_values,
+            float(alm_res.hard_max_violation),
+            margins,
+            smooth_indices,
+        ),
     )
     alm_margined_ok = bool(
         alm_topo_ok
@@ -3218,7 +3356,7 @@ def minimize_alm_sqp_hybrid(
     sqp_res = minimize_boxed_sqp(
         np.array(alm_res.x, dtype=float, copy=True),
         names,
-        evaluate_physics,
+        _tracked_physics,
         sqp_cfg,
         variable_scales=variable_scales,
         base_bounds=base_bounds,
@@ -3231,12 +3369,27 @@ def minimize_alm_sqp_hybrid(
     sqp_hard_values = np.asarray(
         sqp_res.hard_constraint_values, dtype=float
     ).reshape(-1)
-    sqp_eff_viol = _candidate_margined_violation(
-        sqp_res.constraint_values,
-        sqp_hard_values,
-        float(sqp_res.hard_max_violation),
-        margins,
-        smooth_indices,
+    sqp_tracked_surr = surrogate_by_x.get(_x_cache_key(sqp_res.x))
+    sqp_surrogate_values = (
+        np.asarray(sqp_res.constraint_values, dtype=float).reshape(-1)
+        if sqp_tracked_surr is None
+        else sqp_tracked_surr
+    )
+    sqp_eff_viol = max(
+        _candidate_margined_violation(
+            sqp_res.constraint_values,
+            sqp_hard_values,
+            float(sqp_res.hard_max_violation),
+            margins,
+            smooth_indices,
+        ),
+        _candidate_margined_violation(
+            sqp_surrogate_values,
+            sqp_hard_values,
+            float(sqp_res.hard_max_violation),
+            margins,
+            smooth_indices,
+        ),
     )
     sqp_margined_ok = bool(
         sqp_res.topological_ok

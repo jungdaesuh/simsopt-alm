@@ -15,6 +15,8 @@ from simsopt_alm.sqp import (
     HybridALMSQPResult,
     KKTWitness,
     SQPSettings,
+    _exact_dot,
+    _exact_fsum,
     _prefer_sqp_candidate,
     minimize_alm_sqp_hybrid,
     minimize_boxed_sqp,
@@ -2256,6 +2258,61 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
                 )
                 self.assertTrue(r_s31.success, (rev, r_s31.message))
 
+        # Codex R32-F02: exact scoring eliminates FMA false positives and keeps
+        # witness + SQP decisions strictly row-order invariant at 1e9 scale.
+        g_r32 = 1e8 * np.array([-671.0, 856.0, 594.0])
+        cg_r32 = (
+            1e9 * np.array([-19.0, 9.0, 4.0]),
+            1e9 * np.array([30.0, -25.0, -26.0]),
+        )
+        cv_r32 = np.array([-5e-8, -1e-7])
+        x_r32 = np.array([3.1e-6, 5e-7, 3.8e-6])
+        b_r32 = [(0.0, None)] * 3
+        w32_f = nonnegative_kkt_witness(
+            g_r32, cv_r32, cg_r32, x=x_r32, base_bounds=b_r32,
+            stationarity_tol=7e-7, complementarity_tol=7e-7,
+        )
+        w32_t = nonnegative_kkt_witness(
+            g_r32, cv_r32[::-1], (cg_r32[1], cg_r32[0]), x=x_r32, base_bounds=b_r32,
+            stationarity_tol=7e-7, complementarity_tol=7e-7,
+        )
+        self.assertGreater(w32_f.stationarity_norm, 7e-7)
+        self.assertGreater(w32_t.stationarity_norm, 7e-7)
+        self.assertAlmostEqual(
+            w32_f.stationarity_norm, w32_t.stationarity_norm, places=12
+        )
+        for rev in (False, True):
+            cg = (cg_r32[1], cg_r32[0]) if rev else cg_r32
+            cv = cv_r32[::-1] if rev else cv_r32
+            r_s32 = minimize_boxed_sqp(
+                x_r32,
+                ["c0", "c1"],
+                lambda x, cg=cg, cv=cv: ALMPhysics(
+                    base_value=float(1.0 + np.dot(g_r32, x - x_r32)),
+                    base_grad=g_r32.copy(),
+                    constraint_values=cv
+                    + np.array([float(np.dot(row, x - x_r32)) for row in cg]),
+                    constraint_grads=cg,
+                ),
+                SQPSettings(
+                    max_outer_steps=1,
+                    max_physics_evals=1,
+                    feasibility_tol=7e-7,
+                    stationarity_tol=7e-7,
+                    dynamic_objective_scale=False,
+                    global_step_box=None,
+                ),
+                base_bounds=b_r32,
+            )
+            self.assertFalse(r_s32.success, (rev, r_s32.message))
+
+        # Codex R32 exact arithmetic advisory: extreme exponent spans never
+        # underflow or overflow to NaN.
+        self.assertEqual(
+            _exact_dot(np.array([1e300, -1e300, 1e-300]), np.ones(3)), 1e-300
+        )
+        self.assertEqual(_exact_fsum([1e308, 1e308, -1e308, -1e308]), 0.0)
+
     def test_sqp_and_hybrid_enforce_signal_mismatch_and_scalar_bounds(self) -> None:
         # Codex R29-F02: SQP and hybrid must refuse convergence when explicit
         # surrogate/hard channels disagree on a positive-multiplier row.
@@ -2425,6 +2482,66 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
             )
             self.assertFalse(r_hyb_sh.success)
             self.assertNotEqual(r_hyb_sh.termination_reason, "converged")
+
+        # Codex R32-F01: hybrid must enforce explicit surrogate disagreement
+        # during certification even when smooth == hard (with/without margins).
+        def surr_disagree_phys(x: np.ndarray) -> ALMPhysics:
+            v = float(x[0])
+            sh = np.array([-v - 1e-9])
+            surr = np.array([-v - 5e-5])
+            return ALMPhysics(
+                base_value=1.0 + v,
+                base_grad=np.array([1.0]),
+                constraint_values=sh,
+                constraint_grads=(np.array([-1.0]),),
+                extras={
+                    "hard_signed_constraint_values": sh,
+                    "hard_violation_values": np.maximum(sh, 0.0),
+                    "surrogate_signed_constraint_values": surr,
+                    "hard_dual_update_values": sh,
+                },
+            )
+
+        for marg in (None, [1e-8]):
+            for bud in (4, 5):
+                r_sd = minimize_alm_sqp_hybrid(
+                    np.array([0.0]),
+                    ["c"],
+                    surr_disagree_phys,
+                    alm_settings=AdaptiveALMSettings(
+                        feasibility_tol=1e-4, max_outer_iterations=4
+                    ),
+                    sqp_settings=SQPSettings(),
+                    alm_eval_fraction=1.0,
+                    max_physics_evals=bud,
+                    constraint_margins=marg,
+                )
+                self.assertFalse(r_sd.success, (marg, bud, r_sd))
+                self.assertNotEqual(r_sd.termination_reason, "converged")
+
+        # Surrogate complementarity > tol when |surr - hard| <= tol and smooth == hard.
+        def surr_comp_phys(x: np.ndarray) -> ALMPhysics:
+            v = float(x[0])
+            sh = np.array([-v - 1e-9])
+            surr = np.array([-v - 1e-7])
+            return ALMPhysics(
+                base_value=1.0 + 100.0 * v,
+                base_grad=np.array([100.0]),
+                constraint_values=sh,
+                constraint_grads=(np.array([-1.0]),),
+                extras={
+                    "hard_signed_constraint_values": sh,
+                    "hard_violation_values": np.maximum(sh, 0.0),
+                    "surrogate_signed_constraint_values": surr,
+                    "hard_dual_update_values": sh,
+                },
+            )
+
+        r_sqp_sc = minimize_boxed_sqp(
+            np.array([0.0]), ["c"], surr_comp_phys, SQPSettings(max_outer_steps=2)
+        )
+        self.assertFalse(r_sqp_sc.success)
+        self.assertNotEqual(r_sqp_sc.termination_reason, "converged")
 
         # Codex R29-F03: scalar SciPy Bounds(-1, 1) and None endpoints work for multi-DOF.
         def quad2(x: np.ndarray) -> ALMPhysics:

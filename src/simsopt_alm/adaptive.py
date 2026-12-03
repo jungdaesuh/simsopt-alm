@@ -1092,6 +1092,12 @@ def _measure(
     hard_complementarity = float(
         np.sum(shift[active] * np.maximum(0.0, -hard_signed[active]))
     )
+    solver_surrogate_complementarity = float(
+        np.sum(shift[active] * np.maximum(0.0, -solver_surrogate[active]))
+    )
+    surrogate_complementarity = float(
+        np.sum(shift[active] * np.maximum(0.0, -surrogate_signed[active]))
+    )
     return {
         "objective": float(physics.base_value),
         "smooth_max_violation": float(smooth_max),
@@ -1105,6 +1111,8 @@ def _measure(
         "complementarity_gap": complementarity,
         "solver_hard_complementarity_gap": solver_hard_complementarity,
         "hard_complementarity_gap": hard_complementarity,
+        "solver_surrogate_complementarity_gap": solver_surrogate_complementarity,
+        "surrogate_complementarity_gap": surrogate_complementarity,
         "shift": shift,
         "surrogate_shift": surrogate_shift,
         "smooth_signed": smooth_values,
@@ -1662,20 +1670,26 @@ def minimize_adaptive_alm(
                     )
                 ):
                     return False
+                channel_solver_comp = max(
+                    measure_dict["solver_hard_complementarity_gap"],
+                    measure_dict["solver_surrogate_complementarity_gap"],
+                )
                 hard_comp_eff = (
-                    measure_dict["solver_hard_complementarity_gap"] / fixed_reference
+                    channel_solver_comp / fixed_reference
                     if use_scale_relative_tol
-                    else measure_dict["solver_hard_complementarity_gap"]
+                    else channel_solver_comp
                 )
                 if (
                     hard_comp_eff > settings.feasibility_tol
-                    or measure_dict["solver_hard_complementarity_gap"]
-                    > settings.feasibility_tol
+                    or channel_solver_comp > settings.feasibility_tol
                 ):
                     return False
                 if (
                     not bool(np.any(active_margins > 0.0))
-                    and measure_dict["hard_complementarity_gap"]
+                    and max(
+                        measure_dict["hard_complementarity_gap"],
+                        measure_dict["surrogate_complementarity_gap"],
+                    )
                     > settings.feasibility_tol
                 ):
                     return False

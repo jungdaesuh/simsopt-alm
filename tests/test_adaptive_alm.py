@@ -1356,6 +1356,28 @@ class AdaptiveHardeningTests(unittest.TestCase):
         self.assertFalse(r_hc_surr_eq_hard.success)
         self.assertNotEqual(r_hc_surr_eq_hard.termination_reason, "converged")
 
+        # Surrogate complementarity > tol when |surr - hard| <= tol and smooth == hard.
+        r_hc_surr_comp = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["c"],
+            lambda x: ALMPhysics(
+                1.0 + 100.0 * float(x[0]),
+                np.array([100.0]),
+                np.array([-float(x[0]) - 1e-9]),
+                (np.array([-1.0]),),
+                extras={
+                    "hard_signed_constraint_values": [-float(x[0]) - 1e-9],
+                    "hard_violation_values": [max(-float(x[0]) - 1e-9, 0.0)],
+                    "surrogate_signed_constraint_values": [-float(x[0]) - 1e-7],
+                    "hard_dual_update_values": [-float(x[0]) - 1e-9],
+                },
+            ),
+            AdaptiveALMSettings(max_outer_iterations=1),
+            initial_multipliers=np.array([100.0]),
+        )
+        self.assertFalse(r_hc_surr_comp.success)
+        self.assertNotEqual(r_hc_surr_comp.termination_reason, "converged")
+
         with self.assertRaises(ValueError):
             minimize_adaptive_alm(
                 np.array([0.0]),
