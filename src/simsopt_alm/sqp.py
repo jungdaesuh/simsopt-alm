@@ -878,14 +878,19 @@ def nonnegative_kkt_witness(
 
                 if not _accept_lp(_solve_ent_lp(ent_hi, ent_lo)):
                     n_ent = int(ent_hi.size + ent_lo.size)
-                    if 1 < n_ent <= 16:
-                        queue = [(ent_hi, ent_lo)]
-                        seen_sets = {(tuple(ent_hi.tolist()), tuple(ent_lo.tolist()))}
-                        lp_budget = 32
+                    if 1 < n_ent <= 32:
+                        lp_budget = 96
                         found_ok = False
-                        while queue and lp_budget > 0 and not found_ok:
-                            cur_hi, cur_lo = queue.pop(0)
-                            # Find conflicting coordinates via L1 slack LP.
+                        tested_sets = {(tuple(ent_hi.tolist()), tuple(ent_lo.tolist()))}
+                        drop_cache = {}
+
+                        def _next_drop_candidates(cur_hi, cur_lo):
+                            nonlocal lp_budget
+                            key = (tuple(cur_hi.tolist()), tuple(cur_lo.tolist()))
+                            if key in drop_cache:
+                                return drop_cache[key]
+                            if lp_budget <= 0:
+                                return []
                             s_rows = []
                             s_rhs = []
                             s_map = []
@@ -899,7 +904,8 @@ def nonnegative_kkt_witness(
                                 s_map.extend(("lo", int(k)) for k in range(int(cur_lo.size)))
                             n_slacks = len(s_map)
                             if n_slacks <= 1:
-                                continue
+                                drop_cache[key] = []
+                                return []
                             a_sl = np.hstack([np.vstack(s_rows), -np.eye(n_slacks)])
                             b_sl = np.concatenate(s_rhs)
                             if complementarity_tol is not None and np.any(constraint_slack > 0.0):
@@ -916,7 +922,8 @@ def nonnegative_kkt_witness(
                             )
                             lp_budget -= 1
                             if not (sl_res.success and sl_res.x is not None):
-                                continue
+                                drop_cache[key] = []
+                                return []
                             slacks = sl_res.x[n_active:]
                             drop_order = [
                                 s_map[m]
@@ -925,24 +932,54 @@ def nonnegative_kkt_witness(
                             ]
                             if not drop_order:
                                 drop_order = s_map
-                            for kind, pos in drop_order:
-                                if lp_budget <= 0:
-                                    break
-                                if kind == "hi":
-                                    nxt_hi = np.delete(cur_hi, pos)
-                                    nxt_lo = cur_lo
-                                else:
-                                    nxt_hi = cur_hi
-                                    nxt_lo = np.delete(cur_lo, pos)
-                                key = (tuple(nxt_hi.tolist()), tuple(nxt_lo.tolist()))
-                                if key in seen_sets or (nxt_hi.size + nxt_lo.size == 0):
-                                    continue
-                                seen_sets.add(key)
+                            drop_cache[key] = drop_order
+                            return drop_order
+
+                        def _drop_one(cur_hi, cur_lo, kind, pos):
+                            if kind == "hi":
+                                return np.delete(cur_hi, pos), cur_lo
+                            return cur_hi, np.delete(cur_lo, pos)
+
+                        # Greedy pass handles deep multi-block conflicts in O(depth) LP calls.
+                        g_hi, g_lo = ent_hi, ent_lo
+                        while (g_hi.size + g_lo.size) > 1 and lp_budget > 0 and not found_ok:
+                            order = _next_drop_candidates(g_hi, g_lo)
+                            if not order:
+                                break
+                            nxt_hi, nxt_lo = _drop_one(g_hi, g_lo, order[0][0], order[0][1])
+                            if nxt_hi.size + nxt_lo.size == 0:
+                                break
+                            key = (tuple(nxt_hi.tolist()), tuple(nxt_lo.tolist()))
+                            if key not in tested_sets:
+                                tested_sets.add(key)
                                 lp_budget -= 1
                                 if _accept_lp(_solve_ent_lp(nxt_hi, nxt_lo)):
                                     found_ok = True
                                     break
-                                queue.append((nxt_hi, nxt_lo))
+                            g_hi, g_lo = nxt_hi, nxt_lo
+
+                        # BFS fallback explores alternative drop branches if greedy missed.
+                        if not found_ok and lp_budget > 0:
+                            queue = [(ent_hi, ent_lo)]
+                            queued_sets = {(tuple(ent_hi.tolist()), tuple(ent_lo.tolist()))}
+                            while queue and lp_budget > 0 and not found_ok:
+                                cur_hi, cur_lo = queue.pop(0)
+                                for kind, pos in _next_drop_candidates(cur_hi, cur_lo):
+                                    if lp_budget <= 0:
+                                        break
+                                    nxt_hi, nxt_lo = _drop_one(cur_hi, cur_lo, kind, pos)
+                                    if nxt_hi.size + nxt_lo.size == 0:
+                                        continue
+                                    key = (tuple(nxt_hi.tolist()), tuple(nxt_lo.tolist()))
+                                    if key not in tested_sets:
+                                        tested_sets.add(key)
+                                        lp_budget -= 1
+                                        if _accept_lp(_solve_ent_lp(nxt_hi, nxt_lo)):
+                                            found_ok = True
+                                            break
+                                    if key not in queued_sets:
+                                        queued_sets.add(key)
+                                        queue.append((nxt_hi, nxt_lo))
 
         if stat_proj > stat_target:
             # Fallback ray along summed individual escape steps.
