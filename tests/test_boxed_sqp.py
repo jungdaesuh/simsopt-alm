@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 from typing import List, Tuple
+import warnings
 
 import numpy as np
 from scipy.optimize import Bounds, minimize as scipy_minimize
@@ -2913,6 +2914,220 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
             SQPSettings(max_outer_steps=1),
         )
         self.assertFalse(r_tie.restored_best_feasible)
+
+    def test_exact_clip_pattern_enumeration_and_residual_shifted_milp(self) -> None:
+        # Codex R36 reproducer: 4D 2-constraint 1e8-scale high-cancellation KKT
+        # point near zero lower bounds where big-M MILP integrality leakage fails.
+        x0 = np.array([3e-7, 9e-7, 9e-7, 9e-7])
+        rows = 1e8 * np.array(
+            [[4.0, 12.0, -22.0, 27.0], [-1.0, 29.0, 20.0, 22.0]]
+        )
+        grad = np.array(
+            [-174999997.0, -4525000000.0, -850000000.0, -4775000000.0]
+        )
+        for order in ((0, 1), (1, 0)):
+            r_ord = rows[list(order)]
+            for f_scale in (1e-6, 1.0, 1e6):
+                g_s = grad * f_scale
+
+                def _phys(x, f0=f_scale, gs=g_s, r_mat=r_ord):
+                    d = x - x0
+                    return ALMPhysics(
+                        float(f0 + gs @ d), gs, r_mat @ d, tuple(r_mat)
+                    )
+
+                settings_list = (
+                    (SQPSettings(), SQPSettings(max_physics_evals=1))
+                    if f_scale == 1.0
+                    else (SQPSettings(max_physics_evals=1),)
+                )
+                for cfg in settings_list:
+                    res = minimize_boxed_sqp(
+                        x0,
+                        ("g0", "g1"),
+                        _phys,
+                        cfg,
+                        base_bounds=[(0.0, None)] * 4,
+                    )
+                    self.assertTrue(
+                        res.success,
+                        msg=(
+                            f"order={order} f_scale={f_scale} "
+                            f"reason={res.termination_reason} "
+                            f"stat={res.kkt_witness.stationarity_norm}"
+                        ),
+                    )
+                    self.assertEqual(res.kkt_witness.complementarity_gap, 0.0)
+                    if f_scale <= 1.0:
+                        self.assertLessEqual(
+                            res.kkt_witness.stationarity_norm, 3.01e-7
+                        )
+            # Also without tolerances (global optimum over all <= 64 patterns).
+            w_notol = nonnegative_kkt_witness(
+                grad,
+                np.zeros(2),
+                tuple(r_ord),
+                x=x0,
+                base_bounds=[(0.0, None)] * 4,
+            )
+            self.assertLessEqual(w_notol.stationarity_norm, 3.01e-7)
+            self.assertEqual(w_notol.complementarity_gap, 0.0)
+
+        # Negative controls: must not falsely certify non-stationary, slack-
+        # violating, or negative-multiplier problems.
+        u_true = np.array([0.75, 1.25])
+        w_bad_stat = nonnegative_kkt_witness(
+            np.array([3.0, 2e-6, 0.0, 0.0]) - rows.T @ u_true,
+            np.zeros(2),
+            tuple(rows),
+            x=np.array([3e-7, 0.5, 0.5, 0.5]),
+            base_bounds=[(0.0, None)] * 4,
+            stationarity_tol=1e-6,
+            complementarity_tol=1e-6,
+        )
+        self.assertGreater(w_bad_stat.stationarity_norm, 1.3e-6)
+
+        w_bad_comp = nonnegative_kkt_witness(
+            np.array([3.0, 0.0, 0.0, 0.0]) - rows.T @ u_true,
+            np.array([-1.05e-6 / 0.75, 0.0]),
+            tuple(rows),
+            x=x0,
+            base_bounds=[(0.0, None)] * 4,
+            stationarity_tol=1e-6,
+            complementarity_tol=1e-6,
+        )
+        self.assertTrue(
+            w_bad_comp.stationarity_norm > 1e-6
+            or w_bad_comp.complementarity_gap > 1e-6
+        )
+
+        w_neg_mult = nonnegative_kkt_witness(
+            np.array([3.0, 0.0, 0.0, 0.0]) - rows.T @ np.array([-0.75, 1.25]),
+            np.zeros(2),
+            tuple(rows),
+            x=x0,
+            base_bounds=[(0.0, None)] * 4,
+            stationarity_tol=1e-6,
+            complementarity_tol=1e-6,
+        )
+        self.assertGreater(w_neg_mult.stationarity_norm, 1e-6)
+        self.assertTrue(np.all(w_neg_mult.multipliers >= 0.0))
+
+        # All-clipped pattern (free_rows empty, positive multiplier required).
+        w_all = nonnegative_kkt_witness(
+            np.array([-1e8, -1e8]),
+            np.array([0.0]),
+            (np.array([1e8, 1e8]),),
+            x=np.array([1e-7, 1e-7]),
+            base_bounds=[(0.0, None), (0.0, None)],
+            stationarity_tol=1e-6,
+            complementarity_tol=1e-6,
+        )
+        self.assertLessEqual(w_all.stationarity_norm, 2e-7)
+
+        # Underdetermined free rows with active upper-clip constraints at 1e8.
+        a_ud = 1e8 * np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 1.0]])
+        g_ud = np.array([-1e8 + 5.0, -1e8 + 5.0, -3e8])
+        w_ud = nonnegative_kkt_witness(
+            g_ud,
+            np.zeros(3),
+            tuple(a_ud.T),
+            x=np.array([2e-7, 2e-7, 0.5]),
+            base_bounds=[(0.0, None)] * 3,
+            stationarity_tol=1e-6,
+            complementarity_tol=1e-6,
+        )
+        self.assertLessEqual(w_ud.stationarity_norm, 3e-7)
+
+        # 60D 1e8-scale high-cancellation (> 64 feasible clip patterns): exercises
+        # the residual-shifted MILP + O(1) epigraph path.
+        rng = np.random.default_rng(42)
+        a_60 = 1e8 * rng.integers(-25, 26, size=(60, 4)).astype(float)
+        u_60 = np.array([0.75, 1.25, 0.5, 1.5])
+        r_60 = np.zeros(60)
+        r_60[0] = 3.0
+        r_60[1] = -4.0
+        g_60 = r_60 - a_60 @ u_60
+        x_60 = np.full(60, 0.5)
+        x_60[:10] = 2e-7
+        x_60[1] = 1.0 - 2e-7
+        w_60 = nonnegative_kkt_witness(
+            g_60,
+            np.zeros(4),
+            tuple(a_60.T),
+            x=x_60,
+            base_bounds=[(0.0, 1.0)] * 60,
+            stationarity_tol=1e-6,
+            complementarity_tol=1e-6,
+        )
+        self.assertLessEqual(w_60.stationarity_norm, 3e-7)
+        self.assertEqual(w_60.complementarity_gap, 0.0)
+
+    def test_extreme_scale_lp_overflow_and_mutating_hybrid_callback(self) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+
+            # Parallel-row LP slack elimination across 325 orders of magnitude.
+            for scale in (1e-170, 1e-15, 1.0, 1e155):
+                a_row = np.array([scale, 0.0])
+                w_par = nonnegative_kkt_witness(
+                    -np.array([scale, 0.0]),
+                    np.array([-1e-5, 0.0]),
+                    (a_row, a_row),
+                    stationarity_tol=1e-6,
+                    complementarity_tol=1e-6,
+                )
+                self.assertLessEqual(
+                    w_par.stationarity_norm, 1e-12 * max(1.0, scale)
+                )
+                self.assertEqual(w_par.complementarity_gap, 0.0)
+
+            # Extreme objective_scale_floor with huge gradient must not crash or warn.
+            for max_evals in (1, 5):
+                res_ov = minimize_boxed_sqp(
+                    np.array([1.0]),
+                    (),
+                    lambda x: ALMPhysics(
+                        1e-200, np.array([1e155]), np.zeros(0), ()
+                    ),
+                    SQPSettings(
+                        objective_scale_floor=1e-200,
+                        max_physics_evals=max_evals,
+                    ),
+                )
+                self.assertFalse(res_ov.success)
+                self.assertTrue(np.isfinite(res_ov.kkt_witness.stationarity_norm))
+
+        # Mutating evaluate_physics callback must not defeat hybrid surrogate tracking.
+        def _mutating_hybrid_phys(x: np.ndarray) -> ALMPhysics:
+            x[0] = 12345.0
+            return ALMPhysics(
+                base_value=1.0,
+                base_grad=np.array([0.0]),
+                constraint_values=np.array([0.0]),
+                constraint_grads=(np.array([0.0]),),
+                extras={
+                    "hard_signed_constraint_values": np.array([0.0]),
+                    "surrogate_signed_constraint_values": np.array([5e-4]),
+                },
+            )
+
+        h_mut = minimize_alm_sqp_hybrid(
+            np.array([0.0]),
+            ("c0",),
+            _mutating_hybrid_phys,
+            alm_settings=AdaptiveALMSettings(
+                feasibility_tol=1e-3,
+                max_outer_iterations=1,
+                max_physics_evals=1,
+            ),
+            sqp_settings=SQPSettings(feasibility_tol=1e-6, max_physics_evals=1),
+            alm_eval_fraction=1.0,
+            max_physics_evals=1,
+        )
+        self.assertTrue(h_mut.alm_result.success)
+        self.assertFalse(h_mut.success)
+        self.assertEqual(h_mut.termination_reason, "feasibility_tol_not_met")
 
 
 if __name__ == "__main__":

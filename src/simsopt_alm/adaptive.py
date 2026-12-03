@@ -1132,7 +1132,8 @@ def _safe_l2_norm(vec: np.ndarray) -> float:
     if peak == 0.0:
         return 0.0
     scaled = arr / peak
-    return float(peak * np.sqrt(float(np.dot(scaled, scaled))))
+    with np.errstate(over="ignore"):
+        return float(peak * np.sqrt(float(np.dot(scaled, scaled))))
 
 
 def _safe_col_norms(mat: np.ndarray) -> np.ndarray:
@@ -1147,9 +1148,10 @@ def _safe_col_norms(mat: np.ndarray) -> np.ndarray:
     out = np.zeros(arr.shape[1], dtype=float)
     if np.any(finite_pos):
         sub = arr[:, finite_pos] / peaks[finite_pos][np.newaxis, :]
-        out[finite_pos] = peaks[finite_pos] * np.sqrt(
-            np.sum(sub * sub, axis=0)
-        )
+        with np.errstate(over="ignore"):
+            out[finite_pos] = peaks[finite_pos] * np.sqrt(
+                np.sum(sub * sub, axis=0)
+            )
     nonfinite = ~np.isfinite(peaks)
     if np.any(nonfinite):
         out[nonfinite] = np.linalg.norm(arr[:, nonfinite], axis=0)
@@ -1173,17 +1175,25 @@ def _bad_trial_barrier(
     delta = np.asarray(z_value, dtype=float) - anchor
     dist = _safe_l2_norm(delta)
     grad_anchor = np.asarray(grad_anchor, dtype=float)
+    f_base = float(f_anchor) if np.isfinite(f_anchor) else 0.0
     grad_norm = _safe_l2_norm(grad_anchor)
-    slope = max(
-        1.0e2,
-        10.0 * grad_norm,
-        10.0 * max(1.0, abs(float(f_anchor))),
-    )
+    if not np.isfinite(grad_norm):
+        grad_norm = 0.0
+    with np.errstate(over="ignore"):
+        slope = max(
+            1.0e2,
+            10.0 * grad_norm,
+            10.0 * max(1.0, abs(f_base)),
+        )
+    if not np.isfinite(slope):
+        slope = 1.0e100
     if dist > 1e-15:
-        barrier_val = float(f_anchor) + slope * (dist + 0.1)
-        barrier_grad = (slope / dist) * delta
-        return barrier_val, barrier_grad
-    return float(f_anchor) + slope, np.zeros_like(anchor)
+        with np.errstate(over="ignore"):
+            barrier_val = f_base + slope * (dist + 0.1)
+            barrier_grad = (slope / dist) * delta
+        if np.isfinite(barrier_val) and np.all(np.isfinite(barrier_grad)):
+            return barrier_val, barrier_grad
+    return f_base + slope, np.zeros_like(anchor)
 
 
 def _measure(
@@ -1846,11 +1856,12 @@ def minimize_adaptive_alm(
                     measure_dict["solver_hard_complementarity_gap"],
                     measure_dict["solver_surrogate_complementarity_gap"],
                 )
-                hard_comp_eff = (
-                    channel_solver_comp / fixed_reference
-                    if use_scale_relative_tol
-                    else channel_solver_comp
-                )
+                with np.errstate(over="ignore"):
+                    hard_comp_eff = (
+                        channel_solver_comp / fixed_reference
+                        if use_scale_relative_tol
+                        else channel_solver_comp
+                    )
                 if (
                     hard_comp_eff > settings.feasibility_tol
                     or channel_solver_comp > settings.feasibility_tol
@@ -1873,7 +1884,11 @@ def minimize_adaptive_alm(
         if eff_mult_max is not None and np.any(measure_dict["shift"] > eff_mult_max):
             return False
         if use_scale_relative_tol:
-            norm_grad = measure_dict["augmented_grad"] / fixed_reference
+            with np.errstate(over="ignore"):
+                norm_grad = measure_dict["augmented_grad"] / fixed_reference
+                comp_scaled = (
+                    measure_dict["complementarity_gap"] / fixed_reference
+                )
             if physical_bounds is not None:
                 stat_scaled = _safe_l2_norm(
                     _bound_projected_gradient(
@@ -1882,7 +1897,6 @@ def minimize_adaptive_alm(
                 )
             else:
                 stat_scaled = _safe_l2_norm(norm_grad)
-            comp_scaled = measure_dict["complementarity_gap"] / fixed_reference
             return (
                 stat_scaled <= settings.stationarity_tol
                 and comp_scaled <= settings.feasibility_tol
@@ -2056,41 +2070,42 @@ def minimize_adaptive_alm(
         def _augmented_from_physics(physics: ALMPhysics) -> Tuple[float, np.ndarray]:
             values = np.asarray(physics.constraint_values, dtype=float)
             reference_value = float(reference)
-            penalty_scaled = float(penalty_physical) / reference_value
-            active_values = values[non_topological_indices] + active_margins
-            active_multipliers_scaled = (
-                multipliers[non_topological_indices] / reference_value
-            )
-            shift_scaled = np.maximum(
-                0.0,
-                active_multipliers_scaled
-                + penalty_scaled * active_values,
-            )
-            terms = _augmented_terms(
-                shift_scaled,
-                active_multipliers_scaled,
-                np.full(active_values.size, penalty_scaled, dtype=float),
-                active_values,
-            )
-            total = float(physics.base_value) / reference_value
-            if active_values.size > 0:
-                total += float(np.sum(terms))
-            gradient_x = np.asarray(physics.base_grad, dtype=float).copy()
-            if active_values.size > 0:
-                shift_physical = shift_scaled * reference_value
-                grads = np.stack(
-                    [
-                        np.asarray(
-                            physics.constraint_grads[index], dtype=float
-                        )
-                        for index in non_topological_indices
-                    ],
-                    axis=0,
+            with np.errstate(over="ignore"):
+                penalty_scaled = float(penalty_physical) / reference_value
+                active_values = values[non_topological_indices] + active_margins
+                active_multipliers_scaled = (
+                    multipliers[non_topological_indices] / reference_value
                 )
-                gradient_x += np.tensordot(
-                    shift_physical, grads, axes=(0, 0)
+                shift_scaled = np.maximum(
+                    0.0,
+                    active_multipliers_scaled
+                    + penalty_scaled * active_values,
                 )
-            gradient_z = gradient_x * scale / reference_value
+                terms = _augmented_terms(
+                    shift_scaled,
+                    active_multipliers_scaled,
+                    np.full(active_values.size, penalty_scaled, dtype=float),
+                    active_values,
+                )
+                total = float(physics.base_value) / reference_value
+                if active_values.size > 0:
+                    total += float(np.sum(terms))
+                gradient_x = np.asarray(physics.base_grad, dtype=float).copy()
+                if active_values.size > 0:
+                    shift_physical = shift_scaled * reference_value
+                    grads = np.stack(
+                        [
+                            np.asarray(
+                                physics.constraint_grads[index], dtype=float
+                            )
+                            for index in non_topological_indices
+                        ],
+                        axis=0,
+                    )
+                    gradient_x += np.tensordot(
+                        shift_physical, grads, axes=(0, 0)
+                    )
+                gradient_z = gradient_x * scale / reference_value
             return float(total), gradient_z
 
         # Seed the good-trial anchor directly from the already-evaluated outer
@@ -2098,12 +2113,17 @@ def minimize_adaptive_alm(
         z_anchor = np.array(z, dtype=float, copy=True)
         f_anchor, grad_anchor = _augmented_from_physics(outer_physics)
         if not (np.isfinite(f_anchor) and np.all(np.isfinite(grad_anchor))):
-            f_anchor = float(start_measure["objective"]) / reference
-            grad_anchor = np.array(
-                start_measure["augmented_grad"] * scale / reference,
-                dtype=float,
-                copy=True,
-            )
+            with np.errstate(over="ignore"):
+                f_anchor = float(start_measure["objective"]) / reference
+                grad_anchor = np.array(
+                    start_measure["augmented_grad"] * scale / reference,
+                    dtype=float,
+                    copy=True,
+                )
+        if not np.isfinite(f_anchor):
+            f_anchor = 0.0
+        if not np.all(np.isfinite(grad_anchor)):
+            grad_anchor = np.zeros(n_dof, dtype=float)
         last_valid_key = (z_anchor.shape, z_anchor.tobytes())
         last_valid_eval = (z_anchor, f_anchor, grad_anchor)
 

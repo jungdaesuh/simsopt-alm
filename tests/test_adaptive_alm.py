@@ -2,6 +2,7 @@
 
 import json
 import unittest
+import warnings
 
 import numpy as np
 from scipy.optimize import Bounds
@@ -10,6 +11,8 @@ from simsopt_alm import ALMPhysics
 from simsopt_alm.adaptive import (
     AdaptiveALMCheckpoint,
     AdaptiveALMSettings,
+    _safe_col_norms,
+    _safe_l2_norm,
     fourier_sobolev_scales,
     minimize_adaptive_alm,
 )
@@ -1615,6 +1618,27 @@ class AdaptiveHardeningTests(unittest.TestCase):
             initial_penalty=10.0,
         )
         self.assertTrue(r_gate.history[0].dual_updated)
+
+    def test_extreme_scale_overflow_without_runtime_warnings(self) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            self.assertEqual(_safe_l2_norm(np.full(4, 1e308)), np.inf)
+            self.assertTrue(
+                np.all(_safe_col_norms(np.full((4, 2), 1e308)) == np.inf)
+            )
+            res = minimize_adaptive_alm(
+                np.array([1.0]),
+                (),
+                lambda x: ALMPhysics(
+                    1e-200, np.array([1e155]), np.zeros(0), ()
+                ),
+                AdaptiveALMSettings(
+                    reference_floor=1e-200,
+                    max_outer_iterations=2,
+                    max_physics_evals=4,
+                ),
+            )
+            self.assertFalse(res.success)
 
 
 if __name__ == "__main__":

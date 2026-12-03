@@ -153,6 +153,17 @@ class KKTWitness:
         )
 
 
+@dataclass(frozen=True)
+class _InternalWitness:
+    """Internal KKT witness allowing non-finite scaled stationarity norms."""
+
+    multipliers: np.ndarray
+    stationarity_norm: float
+    complementarity_gap: float
+    max_violation: float
+    active_indices: Tuple[int, ...]
+
+
 @set_module("simsopt_alm.sqp")
 @dataclass(frozen=True)
 class SQPSettings:
@@ -554,6 +565,130 @@ def _iterative_refine_free_rows(
     return best_u
 
 
+def _enumerate_feasible_clip_patterns(
+    lo_diff: np.ndarray,
+    hi_diff: np.ndarray,
+    stationarity_tol: Optional[float],
+    *,
+    lo_cost_diff: Optional[np.ndarray] = None,
+    hi_cost_diff: Optional[np.ndarray] = None,
+    cost_tol: Optional[float] = None,
+    max_patterns: int = 64,
+) -> Optional[List[Tuple[np.ndarray, np.ndarray]]]:
+    """Enumerate every near-bound clipping pattern within the L2 stationarity cap.
+
+    Returns a list of ``(clip_hi, clip_lo)`` boolean masks sorted by ascending
+    clipped-coordinate squared cost when at most ``max_patterns`` feasible
+    patterns exist, or ``None`` if the feasible count exceeds ``max_patterns``.
+    """
+    n = lo_diff.size
+    if n == 0 or np.any(lo_diff > 0.0) or np.any(hi_diff < 0.0):
+        return None
+    has_near_hi = np.isfinite(hi_diff) & (hi_diff > 0.0)
+    has_near_lo = np.isfinite(lo_diff) & (lo_diff < 0.0)
+    if not (np.any(has_near_hi) or np.any(has_near_lo)):
+        return []
+
+    lo_c = lo_diff if lo_cost_diff is None else lo_cost_diff
+    hi_c = hi_diff if hi_cost_diff is None else hi_cost_diff
+    tol_c = stationarity_tol if cost_tol is None else cost_tol
+
+    scaled_coords: List[Tuple[int, List[Tuple[int, float]]]] = []
+    if tol_c is None:
+        total_count = 1
+        raw_coords: List[Tuple[int, List[Tuple[int, float]]]] = []
+        raw_diffs: List[float] = []
+        for i in range(n):
+            opts_raw: List[Tuple[int, float]] = []
+            if has_near_hi[i]:
+                d_hi = float(hi_c[i])
+                opts_raw.append((1, d_hi))
+                raw_diffs.append(d_hi)
+            if has_near_lo[i]:
+                d_lo = float(-lo_c[i])
+                opts_raw.append((-1, d_lo))
+                raw_diffs.append(d_lo)
+            if opts_raw:
+                total_count *= 1 + len(opts_raw)
+                if total_count > max_patterns:
+                    return None
+                raw_coords.append((i, opts_raw))
+        scale_c = max(raw_diffs) if raw_diffs else 1.0
+        if not np.isfinite(scale_c) or scale_c <= 0.0:
+            scale_c = 1.0
+        for i, opts_raw in raw_coords:
+            opts_s = sorted(
+                ((sgn, (d / scale_c) ** 2) for sgn, d in opts_raw),
+                key=lambda item: item[1],
+            )
+            scaled_coords.append((i, opts_s))
+        cap = np.inf
+    elif tol_c == 0.0:
+        return [(np.zeros(n, dtype=bool), np.zeros(n, dtype=bool))]
+    else:
+        tol_f = float(tol_c)
+        single_count = 0
+        for i in range(n):
+            opts_s: List[Tuple[int, float]] = []
+            if has_near_hi[i]:
+                with np.errstate(over="ignore"):
+                    ratio = float(hi_c[i]) / tol_f
+                if np.isfinite(ratio) and ratio <= 1.0 + 1e-12:
+                    opts_s.append((1, ratio * ratio))
+            if has_near_lo[i]:
+                with np.errstate(over="ignore"):
+                    ratio = float(-lo_c[i]) / tol_f
+                if np.isfinite(ratio) and ratio <= 1.0 + 1e-12:
+                    opts_s.append((-1, ratio * ratio))
+            if opts_s:
+                opts_s.sort(key=lambda item: item[1])
+                single_count += len(opts_s)
+                if 1 + single_count > max_patterns:
+                    return None
+                scaled_coords.append((i, opts_s))
+        cap = 1.0 + 1e-9
+
+    scaled_coords.sort(key=lambda item: item[1][0][1])
+    k_coords = len(scaled_coords)
+    min_costs = [item[1][0][1] for item in scaled_coords]
+    if (
+        np.isfinite(cap)
+        and k_coords >= 7
+        and 128 > max_patterns
+        and sum(min_costs[:7]) <= cap
+    ):
+        return None
+
+    found: List[Tuple[float, Tuple[Tuple[int, int], ...]]] = []
+    stack: List[Tuple[int, float, Tuple[Tuple[int, int], ...]]] = [(0, 0.0, ())]
+    while stack:
+        idx, cur_cost, chosen = stack.pop()
+        if idx >= k_coords or cur_cost + min_costs[idx] > cap:
+            found.append((cur_cost, chosen))
+            if len(found) > max_patterns:
+                return None
+            continue
+        coord_i, opts_s = scaled_coords[idx]
+        stack.append((idx + 1, cur_cost, chosen))
+        for sgn, opt_cost in reversed(opts_s):
+            nxt_cost = cur_cost + opt_cost
+            if nxt_cost <= cap:
+                stack.append((idx + 1, nxt_cost, chosen + ((coord_i, sgn),)))
+
+    found.sort(key=lambda item: (item[0], len(item[1])))
+    patterns: List[Tuple[np.ndarray, np.ndarray]] = []
+    for _, chosen in found:
+        c_hi = np.zeros(n, dtype=bool)
+        c_lo = np.zeros(n, dtype=bool)
+        for coord_i, sgn in chosen:
+            if sgn > 0:
+                c_hi[coord_i] = True
+            else:
+                c_lo[coord_i] = True
+        patterns.append((c_hi, c_lo))
+    return patterns
+
+
 def _polish_clip_pattern(
     grad: np.ndarray,
     active_constraint_matrix: np.ndarray,
@@ -569,148 +704,338 @@ def _polish_clip_pattern(
     hi_raw: Optional[np.ndarray] = None,
     residual_scale: float = 1.0,
 ) -> List[np.ndarray]:
-    """Polish multipliers to machine precision for a fixed MILP clipping pattern."""
+    """Polish multipliers to machine precision for a fixed clipping pattern."""
     _n, m = active_constraint_matrix.shape
+    u_seed_clean = np.where(
+        np.isfinite(u_seed), np.maximum(0.0, np.asarray(u_seed, dtype=float)), 0.0
+    )
     exact_hi = np.isfinite(hi_diff) & (hi_diff == 0.0)
     exact_lo = np.isfinite(lo_diff) & (lo_diff == 0.0)
     exact_both = exact_hi & exact_lo
     free_rows = ~(clip_hi | clip_lo | exact_hi | exact_lo)
     hi_con = (clip_hi | exact_hi) & ~exact_both
     lo_con = (clip_lo | exact_lo) & ~exact_both
-    if not np.any(free_rows):
-        return []
-
-    a_f = active_constraint_matrix[free_rows]
-    g_f = grad[free_rows]
-    cands: List[np.ndarray] = []
-
-    # 1) Direct QR/SVD least squares on interior rows (no SLSQP ftol floor).
     col_norms = _safe_col_norms(active_constraint_matrix)
     col_scale = np.where(col_norms > 1e-300, col_norms, 1.0)
     g_norm = _safe_l2_norm(grad)
-    v_scale = max(g_norm, r_scale, 1e-300) / col_scale
-    a_fv = a_f * v_scale[np.newaxis, :]
-    slack_v = constraint_slack * v_scale
-    b_f = -g_f
-    b_norm = _safe_l2_norm(b_f)
-    if b_norm > 1e-300:
-        ub_v = np.full(m, np.inf, dtype=float)
-        if complementarity_tol is not None:
-            pos_s = slack_v > 0.0
-            ub_v[pos_s] = complementarity_tol / slack_v[pos_s]
-        try:
-            ls = lsq_linear(
-                a_fv / b_norm,
-                b_f / b_norm,
-                bounds=(np.zeros(m, dtype=float), ub_v),
-            )
-            if ls.x is not None and np.all(np.isfinite(ls.x)):
-                cands.append(
-                    np.maximum(0.0, np.asarray(ls.x, dtype=float) * v_scale)
-                )
-        except (RuntimeError, ValueError):
-            pass
-    else:
-        cands.append(np.zeros(m, dtype=float))
 
-    # 2) Unit-conditioned residual-shift convex QP around u_seed honoring all
-    # pattern clipping inequalities and the complementarity budget.
-    r0 = _exact_linear_residual(g_f, a_f, u_seed)
-    r0_norm = _safe_l2_norm(r0)
-    f_scale = max(r0_norm, r_scale, 1e-300)
+    def _pattern_feasibility_lp() -> Tuple[Optional[np.ndarray], bool]:
+        if not (np.any(hi_con) or np.any(lo_con)):
+            return np.zeros(m, dtype=float), False
+        with np.errstate(over="ignore", divide="ignore"):
+            v_lp_scale = max(g_norm, r_scale, 1e-300) / col_scale
+        if not (np.all(np.isfinite(v_lp_scale)) and np.all(v_lp_scale > 0.0)):
+            return None, False
+        ub_rows: List[np.ndarray] = []
+        ub_rhs: List[float] = []
+        for idx in np.flatnonzero(hi_con):
+            a_v = -active_constraint_matrix[idx] * v_lp_scale
+            rhs_v = float(grad[idx]) - float(hi_diff[idx])
+            row_sc = max(_safe_l2_norm(a_v), abs(rhs_v), 1e-300)
+            if not np.isfinite(row_sc):
+                return None, False
+            ub_rows.append(a_v / row_sc)
+            ub_rhs.append(rhs_v / row_sc)
+        for idx in np.flatnonzero(lo_con):
+            a_v = active_constraint_matrix[idx] * v_lp_scale
+            rhs_v = float(lo_diff[idx]) - float(grad[idx])
+            row_sc = max(_safe_l2_norm(a_v), abs(rhs_v), 1e-300)
+            if not np.isfinite(row_sc):
+                return None, False
+            ub_rows.append(a_v / row_sc)
+            ub_rhs.append(rhs_v / row_sc)
+        lp_bounds: List[Tuple[float, Optional[float]]] = []
+        s_lp_v = constraint_slack * v_lp_scale
+        if complementarity_tol is not None:
+            for j in range(m):
+                if constraint_slack[j] > 0.0:
+                    with np.errstate(over="ignore", divide="ignore"):
+                        hi_j = (complementarity_tol / constraint_slack[j]) / v_lp_scale[j]
+                    lp_bounds.append((0.0, float(hi_j) if np.isfinite(hi_j) else None))
+                else:
+                    lp_bounds.append((0.0, None))
+            if np.any(constraint_slack > 0.0):
+                row_sc = max(_safe_l2_norm(s_lp_v), float(complementarity_tol), 1e-300)
+                if np.isfinite(row_sc):
+                    ub_rows.append(s_lp_v / row_sc)
+                    ub_rhs.append(float(complementarity_tol) / row_sc)
+        else:
+            lp_bounds = [(0.0, None)] * m
+        s_max = float(np.max(s_lp_v)) if s_lp_v.size else 0.0
+        lp_cost = (
+            s_lp_v / s_max
+            if (s_max > 0.0 and np.isfinite(s_max))
+            else np.zeros(m, dtype=float)
+        )
+        a_ub = np.vstack(ub_rows)
+        b_ub = np.asarray(ub_rhs, dtype=float)
+        if not (np.all(np.isfinite(a_ub)) and np.all(np.isfinite(b_ub))):
+            return None, False
+        try:
+            lp_res = linprog(
+                lp_cost, A_ub=a_ub, b_ub=b_ub, bounds=lp_bounds, method="highs"
+            )
+        except (RuntimeError, ValueError):
+            return None, False
+        if lp_res.success and lp_res.x is not None and np.all(np.isfinite(lp_res.x)):
+            u_lp = np.maximum(0.0, np.asarray(lp_res.x, dtype=float) * v_lp_scale)
+            if np.all(np.isfinite(u_lp)):
+                return u_lp, False
+        if getattr(lp_res, "status", None) == 2:
+            try:
+                lp_rel = linprog(
+                    lp_cost,
+                    A_ub=a_ub,
+                    b_ub=b_ub + 1e-7,
+                    bounds=lp_bounds,
+                    method="highs",
+                )
+            except (RuntimeError, ValueError):
+                return None, False
+            if getattr(lp_rel, "status", None) == 2:
+                return None, True
+            if lp_rel.success and lp_rel.x is not None and np.all(np.isfinite(lp_rel.x)):
+                u_rel = np.maximum(
+                    0.0, np.asarray(lp_rel.x, dtype=float) * v_lp_scale
+                )
+                if np.all(np.isfinite(u_rel)):
+                    return u_rel, False
+        return None, False
+
+    if not np.any(free_rows):
+        if not (np.any(hi_con) or np.any(lo_con)):
+            return [np.zeros(m, dtype=float)]
+        u_feas, _ = _pattern_feasibility_lp()
+        return [] if u_feas is None else [u_feas]
+
+    a_f = active_constraint_matrix[free_rows]
+    g_f = grad[free_rows]
     f_col_norms = _safe_col_norms(a_f)
     f_col_scale = np.where(f_col_norms > 1e-300, f_col_norms, col_scale)
-    with np.errstate(over="ignore", divide="ignore"):
-        du_scale = f_scale / f_col_scale
-    if not (np.all(np.isfinite(du_scale)) and np.all(du_scale > 0.0)):
-        return cands
-    a_d = (a_f * du_scale[np.newaxis, :]) / f_scale
-    r0_d = r0 / f_scale
-    if not (np.all(np.isfinite(a_d)) and np.all(np.isfinite(r0_d))):
-        return cands
+    cands: List[np.ndarray] = []
 
-    def _obj(d_vec: np.ndarray) -> Tuple[float, np.ndarray]:
-        res_v = r0_d + a_d @ d_vec
-        return 0.5 * float(np.dot(res_v, res_v)), a_d.T @ res_v
+    def _pattern_eval(u_vec: np.ndarray) -> Tuple[bool, float, float]:
+        r_full = _exact_linear_residual(grad, active_constraint_matrix, u_vec)
+        f_res = _safe_l2_norm(r_full[free_rows])
+        viol = 0.0
+        if np.any(hi_con):
+            hi_gap = hi_diff[hi_con] - r_full[hi_con]
+            viol = max(viol, float(np.max(np.maximum(0.0, hi_gap))))
+        if np.any(lo_con):
+            lo_gap = r_full[lo_con] - lo_diff[lo_con]
+            viol = max(viol, float(np.max(np.maximum(0.0, lo_gap))))
+        comp_v = _exact_dot(constraint_slack, u_vec, 0.0)
+        comp_ok = complementarity_tol is None or comp_v <= complementarity_tol
+        return (viol == 0.0 and comp_ok), viol, f_res
 
-    cons = []
-    if complementarity_tol is not None and np.any(constraint_slack > 0.0):
-        s_d = constraint_slack * du_scale
-        s_rem = complementarity_tol - _exact_dot(constraint_slack, u_seed, 0.0)
-        c_sc = max(_safe_l2_norm(s_d), abs(s_rem), 1e-300)
-        cons.append(
-            {
-                "type": "ineq",
-                "fun": lambda d_vec, sd=s_d / c_sc, rem=s_rem / c_sc: rem
-                - float(np.dot(sd, d_vec)),
-                "jac": lambda _d, sd=s_d / c_sc: -sd,
-            }
-        )
-    for idx in np.flatnonzero(hi_con):
-        row_i = active_constraint_matrix[idx]
-        a_row_d = row_i * du_scale
-        rem_i = float(
-            _exact_dot(row_i, u_seed, float(grad[idx])) - hi_diff[idx]
-        )
-        sc_i = max(_safe_l2_norm(a_row_d), abs(rem_i), 1e-300)
-        cons.append(
-            {
-                "type": "ineq",
-                "fun": lambda d_vec, ad=a_row_d / sc_i, rm=rem_i / sc_i: rm
-                + float(np.dot(ad, d_vec)),
-                "jac": lambda _d, ad=a_row_d / sc_i: ad,
-            }
-        )
-    for idx in np.flatnonzero(lo_con):
-        row_i = active_constraint_matrix[idx]
-        a_row_d = -row_i * du_scale
-        rem_i = float(
-            lo_diff[idx] - _exact_dot(row_i, u_seed, float(grad[idx]))
-        )
-        sc_i = max(_safe_l2_norm(a_row_d), abs(rem_i), 1e-300)
-        cons.append(
-            {
-                "type": "ineq",
-                "fun": lambda d_vec, ad=a_row_d / sc_i, rm=rem_i / sc_i: rm
-                + float(np.dot(ad, d_vec)),
-                "jac": lambda _d, ad=a_row_d / sc_i: ad,
-            }
-        )
-    bounds_d = []
-    for j in range(m):
-        lo_j = float(-u_seed[j] / du_scale[j])
-        if complementarity_tol is not None and constraint_slack[j] > 0.0:
-            hi_j = float(
-                (complementarity_tol / constraint_slack[j] - u_seed[j])
-                / du_scale[j]
-            )
-            if hi_j < lo_j:
-                hi_j = lo_j
-        else:
-            hi_j = None
-        bounds_d.append((lo_j, hi_j))
-    try:
-        qp_res = minimize(
-            _obj,
-            np.zeros(m, dtype=float),
-            jac=True,
-            bounds=bounds_d,
-            constraints=cons,
-            method="SLSQP",
-            options={"maxiter": 200, "ftol": 1e-15},
-        )
-        if qp_res.x is not None and np.all(np.isfinite(qp_res.x)):
-            u_qp = np.maximum(
-                0.0, u_seed + np.asarray(qp_res.x, dtype=float) * du_scale
-            )
-            cands.append(u_qp)
-    except (RuntimeError, ValueError):
-        pass
+    # 1) Direct QR/SVD least squares on interior rows conditioned on a_f.
+    b_f = -g_f
+    b_norm = _safe_l2_norm(b_f)
+    u_ls: Optional[np.ndarray] = None
+    if b_norm > 1e-300:
+        with np.errstate(over="ignore", divide="ignore"):
+            v_f_scale = b_norm / f_col_scale
+        if np.all(np.isfinite(v_f_scale)) and np.all(v_f_scale > 0.0):
+            a_f_unit = a_f / f_col_scale[np.newaxis, :]
+            b_f_unit = b_f / b_norm
+            ub_v = np.full(m, np.inf, dtype=float)
+            if complementarity_tol is not None:
+                pos_s = constraint_slack > 0.0
+                with np.errstate(over="ignore", divide="ignore"):
+                    ub_v[pos_s] = (
+                        complementarity_tol / constraint_slack[pos_s]
+                    ) / v_f_scale[pos_s]
+            try:
+                ls = lsq_linear(
+                    a_f_unit,
+                    b_f_unit,
+                    bounds=(np.zeros(m, dtype=float), ub_v),
+                )
+                if ls.x is not None and np.all(np.isfinite(ls.x)):
+                    u_try = np.maximum(
+                        0.0, np.asarray(ls.x, dtype=float) * v_f_scale
+                    )
+                    if np.all(np.isfinite(u_try)):
+                        u_ls = u_try
+                        cands.append(u_ls)
+            except (RuntimeError, ValueError):
+                pass
+    else:
+        u_ls = np.zeros(m, dtype=float)
+        cands.append(u_ls)
+
+    skip_qp = False
+    if u_ls is not None:
+        ls_feas, _ls_viol, ls_fres = _pattern_eval(u_ls)
+        if ls_feas and ls_fres <= 1e-6 * max(r_scale, 1e-300):
+            skip_qp = True
+
+    # 2) Unit-conditioned residual-shift convex QP honoring all pattern clipping
+    # inequalities and the complementarity budget.
+    if not skip_qp:
+        seeds_pool: List[np.ndarray] = [u_seed_clean]
+        if u_ls is not None:
+            seeds_pool.append(u_ls)
+        proved_infeasible = False
+        if np.any(hi_con) or np.any(lo_con):
+            any_seed_feas = any(_pattern_eval(s_u)[0] for s_u in seeds_pool)
+            if not any_seed_feas:
+                u_feas, proved_infeasible = _pattern_feasibility_lp()
+                if u_feas is not None:
+                    cands.append(u_feas)
+                    seeds_pool.append(u_feas)
+
+        if not proved_infeasible:
+            best_anchor = seeds_pool[0]
+            best_key = None
+            for s_u in seeds_pool:
+                s_feas, s_viol, s_fres = _pattern_eval(s_u)
+                key = (0 if s_feas else 1, s_viol, s_fres)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_anchor = s_u
+
+            def _run_pattern_qp(u_anchor: np.ndarray) -> Optional[np.ndarray]:
+                r0 = _exact_linear_residual(g_f, a_f, u_anchor)
+                r0_norm = _safe_l2_norm(r0)
+                viol_scale = 0.0
+                hi_rems: List[Tuple[int, float]] = []
+                for idx in np.flatnonzero(hi_con):
+                    rem_i = float(
+                        _exact_dot(
+                            active_constraint_matrix[idx],
+                            u_anchor,
+                            float(grad[idx]),
+                        )
+                        - hi_diff[idx]
+                    )
+                    hi_rems.append((int(idx), rem_i))
+                    if rem_i < 0.0:
+                        viol_scale = max(viol_scale, -rem_i)
+                lo_rems: List[Tuple[int, float]] = []
+                for idx in np.flatnonzero(lo_con):
+                    rem_i = float(
+                        lo_diff[idx]
+                        - _exact_dot(
+                            active_constraint_matrix[idx],
+                            u_anchor,
+                            float(grad[idx]),
+                        )
+                    )
+                    lo_rems.append((int(idx), rem_i))
+                    if rem_i < 0.0:
+                        viol_scale = max(viol_scale, -rem_i)
+                f_scale = max(r0_norm, viol_scale, r_scale, 1e-300)
+                c_base = col_scale if viol_scale > 0.0 else f_col_scale
+                with np.errstate(over="ignore", divide="ignore"):
+                    du_scale = f_scale / c_base
+                if not (np.all(np.isfinite(du_scale)) and np.all(du_scale > 0.0)):
+                    return None
+                a_d = (a_f * du_scale[np.newaxis, :]) / f_scale
+                r0_d = r0 / f_scale
+                if not (np.all(np.isfinite(a_d)) and np.all(np.isfinite(r0_d))):
+                    return None
+
+                def _obj(d_vec: np.ndarray) -> Tuple[float, np.ndarray]:
+                    res_v = r0_d + a_d @ d_vec
+                    return 0.5 * float(np.dot(res_v, res_v)), a_d.T @ res_v
+
+                cons = []
+                if complementarity_tol is not None and np.any(constraint_slack > 0.0):
+                    s_d = constraint_slack * du_scale
+                    s_rem = complementarity_tol - _exact_dot(
+                        constraint_slack, u_anchor, 0.0
+                    )
+                    c_sc = max(_safe_l2_norm(s_d), abs(s_rem), 1e-300)
+                    cons.append(
+                        {
+                            "type": "ineq",
+                            "fun": lambda d_vec, sd=s_d / c_sc, rem=s_rem / c_sc: rem
+                            - float(np.dot(sd, d_vec)),
+                            "jac": lambda _d, sd=s_d / c_sc: -sd,
+                        }
+                    )
+                for idx, rem_i in hi_rems:
+                    row_i = active_constraint_matrix[idx]
+                    a_row_d = row_i * du_scale
+                    sc_i = max(_safe_l2_norm(a_row_d), abs(rem_i), 1e-300)
+                    cons.append(
+                        {
+                            "type": "ineq",
+                            "fun": lambda d_vec, ad=a_row_d / sc_i, rm=rem_i / sc_i: rm
+                            + float(np.dot(ad, d_vec)),
+                            "jac": lambda _d, ad=a_row_d / sc_i: ad,
+                        }
+                    )
+                for idx, rem_i in lo_rems:
+                    row_i = active_constraint_matrix[idx]
+                    a_row_d = -row_i * du_scale
+                    sc_i = max(_safe_l2_norm(a_row_d), abs(rem_i), 1e-300)
+                    cons.append(
+                        {
+                            "type": "ineq",
+                            "fun": lambda d_vec, ad=a_row_d / sc_i, rm=rem_i / sc_i: rm
+                            + float(np.dot(ad, d_vec)),
+                            "jac": lambda _d, ad=a_row_d / sc_i: ad,
+                        }
+                    )
+                bounds_d = []
+                for j in range(m):
+                    lo_j = float(-u_anchor[j] / du_scale[j])
+                    if complementarity_tol is not None and constraint_slack[j] > 0.0:
+                        with np.errstate(over="ignore", divide="ignore"):
+                            hi_j = float(
+                                (complementarity_tol / constraint_slack[j] - u_anchor[j])
+                                / du_scale[j]
+                            )
+                        if not np.isfinite(hi_j):
+                            hi_j = None
+                        elif hi_j < lo_j:
+                            hi_j = lo_j
+                    else:
+                        hi_j = None
+                    bounds_d.append((lo_j, hi_j))
+                try:
+                    qp_res = minimize(
+                        _obj,
+                        np.zeros(m, dtype=float),
+                        jac=True,
+                        bounds=bounds_d,
+                        constraints=cons,
+                        method="SLSQP",
+                        options={"maxiter": 200, "ftol": 1e-15},
+                    )
+                    if qp_res.x is not None and np.all(np.isfinite(qp_res.x)):
+                        u_qp = np.maximum(
+                            0.0,
+                            u_anchor + np.asarray(qp_res.x, dtype=float) * du_scale,
+                        )
+                        if np.all(np.isfinite(u_qp)):
+                            return u_qp
+                except (RuntimeError, ValueError):
+                    pass
+                return None
+
+            cur_anchor = best_anchor
+            prev_fres = _safe_l2_norm(_exact_linear_residual(g_f, a_f, cur_anchor))
+            for _ in range(3):
+                u_qp = _run_pattern_qp(cur_anchor)
+                if u_qp is None:
+                    break
+                cands.append(u_qp)
+                qp_feas, _qp_viol, qp_fres = _pattern_eval(u_qp)
+                if qp_fres <= 1e-6 * max(r_scale, 1e-300):
+                    break
+                if qp_feas and qp_fres < 0.5 * prev_fres:
+                    cur_anchor = u_qp
+                    prev_fres = qp_fres
+                else:
+                    break
 
     refined: List[np.ndarray] = []
     lo_score = lo_diff if lo_raw is None else lo_raw
     hi_score = hi_diff if hi_raw is None else hi_raw
-    for u_item in [u_seed] + cands:
+    for u_item in [u_seed_clean] + cands:
         refined.append(
             _iterative_refine_free_rows(
                 grad,
@@ -740,14 +1065,20 @@ def _milp_bound_projected_candidates(
     hi_raw: Optional[np.ndarray] = None,
     residual_scale: float = 1.0,
     stationarity_tol_scaled: Optional[float] = None,
+    u_anchor: Optional[np.ndarray] = None,
+    certify_fn: Optional[
+        Callable[[np.ndarray, np.ndarray, np.ndarray], bool]
+    ] = None,
 ) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """Solve exact row-scaled HiGHS MILPs for bound-projected KKT multipliers.
 
     Models ``clip(grad + A u, lo_diff, hi_diff)`` with binary clipping indicators
     on every finite near-bound coordinate and a 10-tangent L2-squared epigraph on
     interior residuals, subject to ``u >= 0`` and ``slack @ u <= complementarity_tol``.
-    Returns ``(u, clip_hi_mask, clip_lo_mask)`` tuples for pattern-conditioned
-    machine-precision polishing.
+    When ``u_anchor`` is supplied, shifts variables to ``u = u_anchor + delta_u``
+    around the exact integer-mantissa anchor residual to eliminate high-scale
+    cancellation. Returns ``(u, clip_hi_mask, clip_lo_mask)`` tuples for
+    pattern-conditioned machine-precision polishing.
     """
     n, m = active_constraint_matrix.shape
     if n == 0 or m == 0:
@@ -774,26 +1105,42 @@ def _milp_bound_projected_candidates(
         hi_s = hi_diff / r_scale
     col_norms = _safe_col_norms(active_constraint_matrix)
     col_scale = np.where(col_norms > 1e-300, col_norms, 1.0)
-    g_norm = _safe_l2_norm(grad)
-    u_mag = max(g_norm, r_scale)
-    v_scale = u_mag / col_scale
+
+    shifted = u_anchor is not None
+    if shifted:
+        u_anc = np.maximum(0.0, np.asarray(u_anchor, dtype=float).reshape(-1))
+        r_base = _exact_linear_residual(grad, active_constraint_matrix, u_anc)
+        if not np.all(np.isfinite(r_base)):
+            return []
+        r_clip_norm = _safe_l2_norm(np.clip(r_base, lo_diff, hi_diff))
+        u_mag = max(r_clip_norm, r_scale)
+        comp_anchor = _exact_dot(constraint_slack, u_anc, 0.0)
+    else:
+        u_anc = None
+        r_base = grad
+        g_norm = _safe_l2_norm(grad)
+        u_mag = max(g_norm, r_scale)
+        comp_anchor = 0.0
+
+    with np.errstate(over="ignore", divide="ignore"):
+        v_scale = u_mag / col_scale
+    if not (np.all(np.isfinite(v_scale)) and np.all(v_scale > 0.0)):
+        return []
     a_phys_v = active_constraint_matrix * v_scale[np.newaxis, :]
     row_s = np.maximum(
-        np.maximum(np.abs(grad), np.max(np.abs(a_phys_v), axis=1)),
+        np.maximum(np.abs(r_base), np.max(np.abs(a_phys_v), axis=1)),
         r_scale,
     )
-    # Keep equality rows scaled near r_scale (capped so matrix entries stay <= 1e6,
-    # well inside HiGHS's numerical stability region), with automatic fallback to
-    # O(1) row_s normalization if a tight-scaled solve ever fails or stalls.
     row_s_tight = np.maximum(r_scale, row_s * 1e-6)
     slack_s = constraint_slack * v_scale
     tangent_pts = (0.125, 0.25, 0.5, 0.75, 1.0, 2.0, 4.0, 8.0, 32.0, 128.0)
+    n_u_vars = 2 * m if shifted else m
 
     def _solve_once(
         big_m: float,
         row_s_eq: np.ndarray,
     ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], bool]:
-        idx_cur = m
+        idx_cur = n_u_vars
         z_pos_idx = np.full(n, -1, dtype=int)
         z_neg_idx = np.full(n, -1, dtype=int)
         sq_idx = np.full(n, -1, dtype=int)
@@ -843,7 +1190,25 @@ def _milp_bound_projected_candidates(
         integrality = np.zeros(n_vars, dtype=int)
         c_obj = np.zeros(n_vars, dtype=float)
 
-        if complementarity_tol is not None:
+        if shifted:
+            assert u_anc is not None
+            for j in range(m):
+                with np.errstate(over="ignore", divide="ignore"):
+                    neg_cap = float(u_anc[j] / v_scale[j])
+                ub[m + j] = neg_cap if np.isfinite(neg_cap) else np.inf
+                if complementarity_tol is not None and constraint_slack[j] > 0.0:
+                    with np.errstate(over="ignore", divide="ignore"):
+                        pos_cap = float(
+                            max(
+                                0.0,
+                                complementarity_tol / constraint_slack[j]
+                                - u_anc[j],
+                            )
+                            / v_scale[j]
+                        )
+                    if np.isfinite(pos_cap):
+                        ub[j] = pos_cap
+        elif complementarity_tol is not None:
             for j in range(m):
                 if slack_s[j] > 0.0:
                     ub[j] = complementarity_tol / slack_s[j]
@@ -872,38 +1237,37 @@ def _milp_bound_projected_candidates(
                 continue
             rs_eq = float(row_s_eq[i])
             rs_raw = float(row_s[i])
-            # Keep z coefficients >= 1e-5 so HiGHS's 1e-9 small_matrix_value
-            # cutoff never silently drops residual variables from equality rows.
             z_unit = max(r_scale, rs_eq * 1e-5)
             z_coeff = z_unit / rs_eq
             z_ratio = z_unit / r_scale
             z_tan_scale = min(z_ratio, 1e4)
-            entries = [
-                (j, float(a_phys_v[i, j]) / rs_eq)
-                for j in range(m)
-                if a_phys_v[i, j] != 0.0
-            ]
+            entries: List[Tuple[int, float]] = []
+            for j in range(m):
+                if a_phys_v[i, j] != 0.0:
+                    a_ij = float(a_phys_v[i, j]) / rs_eq
+                    entries.append((j, a_ij))
+                    if shifted:
+                        entries.append((m + j, -a_ij))
             entries.append((int(z_pos_idx[i]), -z_coeff))
             entries.append((int(z_neg_idx[i]), z_coeff))
             c_obj[z_pos_idx[i]] = 1e-4 * z_tan_scale
             c_obj[z_neg_idx[i]] = 1e-4 * z_tan_scale
-            c_obj[sq_idx[i]] = z_tan_scale * z_tan_scale
+            c_obj[sq_idx[i]] = 1.0
             for ck in tangent_pts:
-                ck_eff = ck / z_tan_scale
+                slope = 2.0 * ck * z_tan_scale
+                if slope > 1e6:
+                    continue
                 _add_row(
                     [
-                        (int(z_pos_idx[i]), 2.0 * ck_eff),
-                        (int(z_neg_idx[i]), 2.0 * ck_eff),
+                        (int(z_pos_idx[i]), slope),
+                        (int(z_neg_idx[i]), slope),
                         (int(sq_idx[i]), -1.0),
                     ],
                     -np.inf,
-                    ck_eff * ck_eff,
+                    ck * ck,
                 )
             hi_fin = bool(np.isfinite(hi_s[i]))
             lo_fin = bool(np.isfinite(lo_s[i]))
-            # Scale excess variables p/q in rs_eq units (coefficient +/-1.0 in
-            # the equality row) so a 1e-7 big-M primal tolerance cannot be
-            # amplified by rs_raw/rs_eq into huge phantom residual slack.
             big_m_eq = big_m * (rs_raw / rs_eq)
             if p_idx[i] >= 0:
                 entries.append((int(p_idx[i]), -1.0))
@@ -935,7 +1299,6 @@ def _milp_bound_projected_candidates(
                 else:
                     ub[z_pos_idx[i]] = 0.0
             elif hi_fin:
-                # Clipping forbidden (> stationarity_tol): cap interior residual.
                 ub[z_pos_idx[i]] = max(0.0, float(hi_diff[i]) / z_unit)
             if q_idx[i] >= 0:
                 entries.append((int(q_idx[i]), 1.0))
@@ -996,19 +1359,26 @@ def _milp_bound_projected_candidates(
                         -np.inf,
                         lo_zu / sz_l,
                     )
-            _add_row(entries, -float(grad[i]) / rs_eq, -float(grad[i]) / rs_eq)
+            _add_row(
+                entries, -float(r_base[i]) / rs_eq, -float(r_base[i]) / rs_eq
+            )
 
         if complementarity_tol is not None and np.any(slack_s > 0.0):
-            c_sc = complementarity_tol if complementarity_tol > 1e-300 else 1.0
-            _add_row(
-                [
-                    (j, float(slack_s[j]) / c_sc)
-                    for j in range(m)
-                    if slack_s[j] > 0.0
-                ],
-                -np.inf,
-                complementarity_tol / c_sc,
+            comp_rem = float(complementarity_tol) - float(comp_anchor)
+            c_sc = max(
+                float(complementarity_tol),
+                abs(comp_rem),
+                _safe_l2_norm(slack_s),
+                1e-300,
             )
+            comp_entries: List[Tuple[int, float]] = []
+            for j in range(m):
+                if slack_s[j] > 0.0:
+                    s_j = float(slack_s[j]) / c_sc
+                    comp_entries.append((j, s_j))
+                    if shifted:
+                        comp_entries.append((m + j, -s_j))
+            _add_row(comp_entries, -np.inf, comp_rem / c_sc)
 
         if stationarity_tol is not None:
             cap_entries = []
@@ -1044,7 +1414,15 @@ def _milp_bound_projected_candidates(
             return None, None, None, True
         if not (res.success and res.x is not None):
             return None, None, None, True
-        u_sol = np.maximum(0.0, np.asarray(res.x[:m], dtype=float) * v_scale)
+        if shifted:
+            assert u_anc is not None
+            du_vec = (
+                np.asarray(res.x[:m], dtype=float)
+                - np.asarray(res.x[m : 2 * m], dtype=float)
+            ) * v_scale
+            u_sol = np.maximum(0.0, u_anc + du_vec)
+        else:
+            u_sol = np.maximum(0.0, np.asarray(res.x[:m], dtype=float) * v_scale)
         clip_hi_mask = np.array(
             [bool(y_hi_idx[i] >= 0 and res.x[y_hi_idx[i]] > 0.5) for i in range(n)],
             dtype=bool,
@@ -1058,12 +1436,37 @@ def _milp_bound_projected_candidates(
         )
         return u_sol, clip_hi_mask, clip_lo_mask, hit_big_m
 
+    def _cand_certified(u_cand: np.ndarray) -> bool:
+        stat_limit = (
+            stationarity_tol
+            if stationarity_tol_scaled is None
+            else stationarity_tol_scaled
+        )
+        if stat_limit is None:
+            return False
+        r_cand = _exact_linear_residual(grad, active_constraint_matrix, u_cand)
+        lo_chk = lo_diff if lo_raw is None else lo_raw
+        hi_chk = hi_diff if hi_raw is None else hi_raw
+        if residual_scale == 1.0:
+            r_chk = r_cand
+        else:
+            with np.errstate(over="ignore"):
+                r_chk = r_cand / residual_scale
+        stat_cand = _safe_l2_norm(np.clip(r_chk, lo_chk, hi_chk))
+        comp_cand = _exact_dot(constraint_slack, u_cand, 0.0)
+        return bool(
+            stat_cand <= stat_limit
+            and (
+                complementarity_tol is None
+                or comp_cand <= complementarity_tol
+            )
+        )
+
     candidates: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
     for step_idx, big_m in enumerate((2.0, 50.0, 1e4, 1e7)):
         certified = False
         any_ok = False
         any_hit_m = False
-        # Keep big_m * (rs_raw / rs_eq) <= 1e8 so HiGHS stays well-conditioned.
         row_s_step = np.maximum(row_s_tight, row_s * (big_m * 1e-8))
         has_distinct_row_s = not np.array_equal(row_s_step, row_s)
         scales_to_try = (
@@ -1077,31 +1480,11 @@ def _milp_bound_projected_candidates(
             if u_cand is not None:
                 any_ok = True
                 candidates.append((u_cand, clip_hi_m, clip_lo_m))
-                r_cand = _exact_linear_residual(
-                    grad, active_constraint_matrix, u_cand
-                )
-                lo_chk = lo_diff if lo_raw is None else lo_raw
-                hi_chk = hi_diff if hi_raw is None else hi_raw
-                if residual_scale == 1.0:
-                    r_chk = r_cand
-                else:
-                    with np.errstate(over="ignore"):
-                        r_chk = r_cand / residual_scale
-                stat_cand = _safe_l2_norm(np.clip(r_chk, lo_chk, hi_chk))
-                comp_cand = _exact_dot(constraint_slack, u_cand, 0.0)
-                stat_limit = (
-                    stationarity_tol
-                    if stationarity_tol_scaled is None
-                    else stationarity_tol_scaled
-                )
-                if (
-                    stat_limit is not None
-                    and stat_cand <= stat_limit
-                    and (
-                        complementarity_tol is None
-                        or comp_cand <= complementarity_tol
-                    )
-                ):
+                if certify_fn is not None:
+                    if certify_fn(u_cand, clip_hi_m, clip_lo_m):
+                        certified = True
+                        break
+                elif _cand_certified(u_cand):
                     certified = True
                     break
         if certified:
@@ -1158,7 +1541,8 @@ def _fit_nonnegative_kkt_witness(
     stationarity_tol: Optional[float] = None,
     complementarity_tol: Optional[float] = None,
     residual_scale: float = 1.0,
-) -> KKTWitness:
+    allow_nonfinite: bool = False,
+):
     """Internal witness fitter computing exact physical residuals before scaling."""
     active_tol_f = _optional_nonnegative_tol("active_tol", active_tol)
     stationarity_tol = _optional_nonnegative_tol(
@@ -1182,6 +1566,29 @@ def _fit_nonnegative_kkt_witness(
     multipliers = np.zeros(count, dtype=float)
     max_violation = _max_violation(values)
 
+    def _build_witness(
+        full_mults: np.ndarray,
+        stat_val: float,
+        comp_val: float,
+    ):
+        if allow_nonfinite:
+            arr = np.array(full_mults, dtype=float, copy=True)
+            arr.setflags(write=False)
+            return _InternalWitness(
+                multipliers=arr,
+                stationarity_norm=float(stat_val),
+                complementarity_gap=float(comp_val),
+                max_violation=float(max_violation),
+                active_indices=active_indices,
+            )
+        return KKTWitness(
+            multipliers=full_mults,
+            stationarity_norm=stat_val,
+            complementarity_gap=comp_val,
+            max_violation=max_violation,
+            active_indices=active_indices,
+        )
+
     def _stationarity(residual: np.ndarray) -> float:
         if scale_r == 1.0:
             scaled_r = residual
@@ -1198,12 +1605,8 @@ def _fit_nonnegative_kkt_witness(
     # Fast path: without active rows every multiplier is zero, so there is no
     # reason to build (possibly thousands of) bound columns or call NNLS.
     if not active_indices:
-        return KKTWitness(
-            multipliers=multipliers,
-            stationarity_norm=_stationarity(grad.copy()),
-            complementarity_gap=0.0,
-            max_violation=max_violation,
-            active_indices=active_indices,
+        return _build_witness(
+            multipliers, _stationarity(grad.copy()), 0.0
         )
 
     active_idx_arr = np.asarray(active_indices, dtype=int)
@@ -1250,20 +1653,14 @@ def _fit_nonnegative_kkt_witness(
             _exact_dot(constraint_slack, lam_active, 0.0),
         )
 
-    def _witness(fit_lam: np.ndarray) -> KKTWitness:
+    def _witness(fit_lam: np.ndarray):
         fit_lam = np.maximum(
             0.0, np.asarray(fit_lam, dtype=float).reshape(-1)
         )
         full = np.zeros(count, dtype=float)
         full[active_idx_arr] = fit_lam[:n_active]
         stat, comp = _metrics(fit_lam)
-        return KKTWitness(
-            multipliers=full,
-            stationarity_norm=stat,
-            complementarity_gap=comp,
-            max_violation=max_violation,
-            active_indices=active_indices,
-        )
+        return _build_witness(full, stat, comp)
 
     # Stage 1-3 helper so we can retry with near-bound columns if tight
     # (1e-12) bound columns miss projected stationarity near an active bound.
@@ -1278,97 +1675,124 @@ def _fit_nonnegative_kkt_witness(
         nnls_col_scale = np.where(nnls_col_norms > 1e-300, nnls_col_norms, 1.0)
         nnls_g_norm = _safe_l2_norm(grad)
         nnls_g_scale = nnls_g_norm if nnls_g_norm > 1e-300 else 1.0
+        a_unit = a_mat / nnls_col_scale[np.newaxis, :]
+        g_unit = -grad / nnls_g_scale
+        with np.errstate(over="ignore", divide="ignore"):
+            v_unit_scale = nnls_g_scale / nnls_col_scale
+
+        def _w_to_u(w_vec: np.ndarray) -> Optional[np.ndarray]:
+            w_pos = np.maximum(0.0, np.asarray(w_vec, dtype=float))
+            with np.errstate(over="ignore", invalid="ignore"):
+                u_val = np.where(w_pos > 0.0, w_pos * v_unit_scale, 0.0)
+            if not np.all(np.isfinite(u_val)):
+                return None
+            return u_val
+
+        w_fit = np.zeros(f_count, dtype=float)
         try:
-            fit_scaled, _ = nnls(
-                a_mat / nnls_col_scale[np.newaxis, :], -grad / nnls_g_scale
-            )
-            fit_raw = np.maximum(0.0, np.asarray(fit_scaled, dtype=float)) * (
-                nnls_g_scale / nnls_col_scale
+            fit_scaled, _ = nnls(a_unit, g_unit)
+            w_fit = np.maximum(0.0, np.asarray(fit_scaled, dtype=float))
+            u_cand_nnls = _w_to_u(w_fit)
+            u_sol = (
+                np.zeros(f_count, dtype=float)
+                if u_cand_nnls is None
+                else u_cand_nnls
             )
         except RuntimeError:
-            fit_raw = np.zeros(f_count, dtype=float)
-        u_sol = np.maximum(0.0, np.asarray(fit_raw, dtype=float))
+            u_sol = np.zeros(f_count, dtype=float)
         s_sol, c_sol = _metrics(u_sol)
         qr_local = None
 
-        if float(np.dot(s_ext, u_sol)) > 0.0:
-            q_mat, r_mat = np.linalg.qr(a_mat, mode="reduced")
-            qr_local = (q_mat, r_mat)
-            rhs = r_mat @ np.maximum(0.0, np.asarray(fit_raw, dtype=float))
-            col_norms = _safe_col_norms(r_mat)
-            col_scale = np.where(col_norms > 1e-300, col_norms, 1.0)
-            r_scaled = r_mat / col_scale[np.newaxis, :]
-            lp_slack = s_ext / col_scale
-            slack_max = float(np.max(lp_slack))
-            lp_cost = lp_slack / slack_max if slack_max > 0.0 else lp_slack
+        if c_sol > 0.0 and np.all(np.isfinite(v_unit_scale)):
+            q_mat, r_unit = np.linalg.qr(a_unit, mode="reduced")
+            qr_local = (q_mat, r_unit)
+            rhs_unit = r_unit @ w_fit
+            lp_slack = s_ext / nnls_col_scale
+            slack_max = float(np.max(lp_slack)) if lp_slack.size else 0.0
+            lp_cost = (
+                lp_slack / slack_max
+                if (slack_max > 0.0 and np.isfinite(slack_max))
+                else lp_slack
+            )
             lp_res = linprog(
                 lp_cost,
-                A_eq=r_scaled,
-                b_eq=rhs,
+                A_eq=r_unit,
+                b_eq=rhs_unit,
                 bounds=(0.0, None),
                 method="highs",
             )
             if not (lp_res.success and lp_res.x is not None):
                 tol_eq = 1e-12 * max(
-                    1.0, float(np.max(np.abs(rhs))) if rhs.size else 0.0
+                    1.0,
+                    float(np.max(np.abs(rhs_unit))) if rhs_unit.size else 0.0,
                 )
                 lp_res = linprog(
                     lp_cost,
-                    A_ub=np.vstack([r_scaled, -r_scaled]),
-                    b_ub=np.concatenate([rhs + tol_eq, -rhs + tol_eq]),
+                    A_ub=np.vstack([r_unit, -r_unit]),
+                    b_ub=np.concatenate(
+                        [rhs_unit + tol_eq, -rhs_unit + tol_eq]
+                    ),
                     bounds=(0.0, None),
                     method="highs",
                 )
             if lp_res.success and lp_res.x is not None:
-                u_lp = np.maximum(
-                    0.0, np.asarray(lp_res.x, dtype=float) / col_scale
-                )
-                s_lp, c_lp = _metrics(u_lp)
-                s_scale = max(1.0, s_sol, _safe_l2_norm(grad) / scale_r)
-                s_within = (
-                    stationarity_tol is None
-                    or s_sol > stationarity_tol
-                    or s_lp <= stationarity_tol
-                )
-                if (
-                    s_within
-                    and s_lp <= s_sol + 1e-11 * s_scale
-                    and c_lp < c_sol
-                ):
-                    u_sol = u_lp
-                    s_sol, c_sol = s_lp, c_lp
+                u_lp = _w_to_u(lp_res.x)
+                if u_lp is not None:
+                    s_lp, c_lp = _metrics(u_lp)
+                    with np.errstate(over="ignore"):
+                        g_over_r = nnls_g_norm / scale_r
+                    s_scale = max(
+                        s_sol, g_over_r if np.isfinite(g_over_r) else s_sol
+                    )
+                    s_within = (
+                        stationarity_tol is None
+                        or s_sol > stationarity_tol
+                        or s_lp <= stationarity_tol
+                    )
+                    if (
+                        s_within
+                        and s_lp <= s_sol + 1e-11 * s_scale
+                        and c_lp < c_sol
+                    ):
+                        u_sol = u_lp
+                        s_sol, c_sol = s_lp, c_lp
 
-        if complementarity_tol is not None and c_sol > complementarity_tol:
+        if (
+            complementarity_tol is not None
+            and c_sol > complementarity_tol
+            and np.all(np.isfinite(v_unit_scale))
+            and np.all(v_unit_scale > 0.0)
+        ):
             if qr_local is None:
-                q_mat, r_mat = np.linalg.qr(a_mat, mode="reduced")
+                q_mat, r_unit = np.linalg.qr(a_unit, mode="reduced")
             else:
-                q_mat, r_mat = qr_local
-            g_proj = q_mat.T @ (-grad)
+                q_mat, r_unit = qr_local
+            g_proj_unit = q_mat.T @ g_unit
             upper = np.full(f_count, np.inf, dtype=float)
             pos_slack = s_ext > 0.0
-            upper[pos_slack] = complementarity_tol / s_ext[pos_slack]
+            with np.errstate(over="ignore", divide="ignore"):
+                upper[pos_slack] = complementarity_tol / s_ext[pos_slack]
+                ub_w = upper / v_unit_scale
             free_cols = upper > 0.0
             u_cap = np.zeros(f_count, dtype=float)
-            g_norm_val = _safe_l2_norm(g_proj)
-            g_scale = g_norm_val if g_norm_val > 1e-300 else 1.0
             if np.any(free_cols):
-                r_free = r_mat[:, free_cols]
-                c_norms = _safe_col_norms(r_free)
-                c_scale = np.where(c_norms > 1e-300, c_norms, 1.0)
-                r_norm = r_free / c_scale[np.newaxis, :]
-                g_norm = g_proj / g_scale
-                ub_norm = upper[free_cols] * (c_scale / g_scale)
                 try:
                     ls_res = lsq_linear(
-                        r_norm,
-                        g_norm,
-                        bounds=(0.0, ub_norm),
+                        r_unit[:, free_cols],
+                        g_proj_unit,
+                        bounds=(0.0, ub_w[free_cols]),
                         method="trf",
                         tol=1e-15,
                     )
-                    u_cap[free_cols] = np.maximum(
-                        0.0,
-                        np.asarray(ls_res.x, dtype=float) * (g_scale / c_scale),
+                    w_cap = np.zeros(f_count, dtype=float)
+                    w_cap[free_cols] = np.maximum(
+                        0.0, np.asarray(ls_res.x, dtype=float)
+                    )
+                    u_try_cap = _w_to_u(w_cap)
+                    u_cap = (
+                        np.minimum(u_sol, upper)
+                        if u_try_cap is None
+                        else u_try_cap
                     )
                 except (RuntimeError, ValueError):
                     u_cap = np.minimum(u_sol, upper)
@@ -1377,21 +1801,17 @@ def _fit_nonnegative_kkt_witness(
             if c_ls > complementarity_tol or (
                 stationarity_tol is not None and s_ls > stationarity_tol
             ):
-                all_c_norms = _safe_col_norms(r_mat)
-                all_c_scale = np.where(
-                    all_c_norms > 1e-300, all_c_norms, 1.0
-                )
-                v_scale = g_scale / all_c_scale
-                r_qp = r_mat / all_c_scale[np.newaxis, :]
-                g_qp = g_proj / g_scale
-                ub_qp = upper / v_scale
+                r_qp = r_unit
+                g_qp = g_proj_unit
+                v_scale = v_unit_scale
+                ub_qp = ub_w
                 s_qp = s_ext * v_scale
                 v_start = np.where(v_scale > 0.0, u_cap / v_scale, 0.0)
                 s_dot = float(np.dot(s_qp, v_start))
                 if s_dot > complementarity_tol and s_dot > 0.0:
                     v_start[pos_slack] *= complementarity_tol / s_dot
                 c_scale = (
-                    complementarity_tol if complementarity_tol > 1e-30 else 1.0
+                    complementarity_tol if complementarity_tol > 1e-300 else 1.0
                 )
 
                 def _qp_obj(v_vec):
@@ -1430,11 +1850,13 @@ def _fit_nonnegative_kkt_witness(
                         options={"maxiter": 200, "ftol": 1e-15},
                     )
                     if qp_res.x is not None:
-                        u_cap = np.maximum(
-                            0.0, np.asarray(qp_res.x, dtype=float) * v_scale
-                        )
+                        u_try_qp = _w_to_u(qp_res.x)
+                        if u_try_qp is not None:
+                            u_cap = u_try_qp
                 except (RuntimeError, ValueError):
-                    u_cap = np.maximum(0.0, v_start * v_scale)
+                    u_try_fb = _w_to_u(v_start)
+                    if u_try_fb is not None:
+                        u_cap = u_try_fb
 
                 s_dot = _exact_dot(s_ext, u_cap, 0.0)
                 if s_dot > complementarity_tol and s_dot > 0.0:
@@ -1482,8 +1904,9 @@ def _fit_nonnegative_kkt_witness(
         v_scale = g_scale / row_scale
         a_scaled = active_constraint_matrix / row_scale[np.newaxis, :]
         g_scaled = grad / g_scale
-        lo_scaled = lo_diff / g_scale
-        hi_scaled = hi_diff / g_scale
+        with np.errstate(over="ignore"):
+            lo_scaled = lo_diff / g_scale
+            hi_scaled = hi_diff / g_scale
 
         v_start = np.where(
             v_scale > 0.0, u_best[:n_active] / v_scale, 0.0
@@ -1495,7 +1918,7 @@ def _fit_nonnegative_kkt_witness(
             if s_dot > complementarity_tol and s_dot > 0.0:
                 v_start[pos_c_slack] *= complementarity_tol / s_dot
             c_scale = (
-                complementarity_tol if complementarity_tol > 1e-30 else 1.0
+                complementarity_tol if complementarity_tol > 1e-300 else 1.0
             )
             ub_v = np.full(n_active, np.inf, dtype=float)
             ub_v[pos_c_slack] = complementarity_tol / slack_scaled[pos_c_slack]
@@ -1617,7 +2040,9 @@ def _fit_nonnegative_kkt_witness(
                         if s_w > complementarity_tol and s_w > 0.0:
                             w_init = w_init * (complementarity_tol / s_w)
                         c_pol_scale = (
-                            complementarity_tol if complementarity_tol > 1e-30 else 1.0
+                            complementarity_tol
+                            if complementarity_tol > 1e-300
+                            else 1.0
                         )
                         try:
                             qp_pol = minimize(
@@ -1709,19 +2134,6 @@ def _fit_nonnegative_kkt_witness(
                 )
             if stat_tol_phys is not None and not np.isfinite(stat_tol_phys):
                 stat_tol_phys = None
-            milp_candidates = _milp_bound_projected_candidates(
-                grad,
-                active_constraint_matrix,
-                constraint_slack,
-                lo_diff,
-                hi_diff,
-                stat_tol_phys,
-                complementarity_tol,
-                lo_raw=lo_raw,
-                hi_raw=hi_raw,
-                residual_scale=scale_r,
-                stationarity_tol_scaled=stationarity_tol,
-            )
             has_near_hi_w = np.isfinite(hi_diff) & (hi_diff > 0.0)
             has_near_lo_w = np.isfinite(lo_diff) & (lo_diff < 0.0)
             pol_r_scale = (
@@ -1729,7 +2141,64 @@ def _fit_nonnegative_kkt_witness(
                 if (stat_tol_phys is not None and stat_tol_phys > 0.0)
                 else max(_safe_l2_norm(grad) * 1e-6, 1e-300)
             )
-            for u_milp, clip_hi_y, clip_lo_y in milp_candidates:
+
+            def _is_certified_pair(s_val: float, c_val: float) -> bool:
+                return bool(
+                    stationarity_tol is not None
+                    and s_val <= stationarity_tol
+                    and (
+                        complementarity_tol is None
+                        or c_val <= complementarity_tol
+                    )
+                )
+
+            def _evaluate_raw_candidates(raw_list: List[np.ndarray]) -> bool:
+                nonlocal u_proj, stat_proj, comp_proj
+                for u_raw_c in raw_list:
+                    u_c = u_raw_c.copy()
+                    if complementarity_tol is not None:
+                        pos_c = constraint_slack > 0.0
+                        s_m = _exact_dot(constraint_slack, u_c, 0.0)
+                        if s_m > complementarity_tol and s_m > 0.0:
+                            sc = np.nextafter(complementarity_tol / s_m, 0.0)
+                            u_c[pos_c] *= max(0.0, float(sc))
+                            if _exact_dot(constraint_slack, u_c, 0.0) > complementarity_tol:
+                                u_c[pos_c] *= 1.0 - 1e-14
+                    s_m0, c_m0 = _metrics(u_c)
+                    pairs = [(u_c, s_m0, c_m0)]
+                    if not _is_certified_pair(s_m0, c_m0):
+                        v_seed_m = np.where(v_scale > 0.0, u_c / v_scale, 0.0)
+                        u_mp, s_mp, c_mp = _run_proj_from(v_seed_m)
+                        pairs.append((u_mp, s_mp, c_mp))
+                    for cand_u, cand_s, cand_c in pairs:
+                        cand_ok = (
+                            (stationarity_tol is None or cand_s <= stationarity_tol)
+                            and (
+                                complementarity_tol is None
+                                or cand_c <= complementarity_tol
+                            )
+                        )
+                        cur_ok = (
+                            (stationarity_tol is None or stat_proj <= stationarity_tol)
+                            and (
+                                complementarity_tol is None
+                                or comp_proj <= complementarity_tol
+                            )
+                        )
+                        if (cand_ok and not cur_ok) or (
+                            cand_ok == cur_ok
+                            and (cand_s, cand_c) < (stat_proj, comp_proj)
+                        ):
+                            u_proj, stat_proj, comp_proj = cand_u, cand_s, cand_c
+                    if _is_certified_pair(stat_proj, comp_proj):
+                        return True
+                return False
+
+            def _evaluate_one_milp(
+                u_milp: np.ndarray,
+                clip_hi_y: np.ndarray,
+                clip_lo_y: np.ndarray,
+            ) -> bool:
                 raw_cands: List[np.ndarray] = [u_milp]
                 raw_cands.extend(
                     _polish_clip_pattern(
@@ -1774,42 +2243,85 @@ def _fit_nonnegative_kkt_witness(
                             residual_scale=scale_r,
                         )
                     )
-                for u_raw_c in raw_cands:
-                    u_c = u_raw_c.copy()
-                    if complementarity_tol is not None:
-                        pos_c = constraint_slack > 0.0
-                        s_m = _exact_dot(constraint_slack, u_c, 0.0)
-                        if s_m > complementarity_tol and s_m > 0.0:
-                            sc = np.nextafter(complementarity_tol / s_m, 0.0)
-                            u_c[pos_c] *= max(0.0, float(sc))
-                            if _exact_dot(constraint_slack, u_c, 0.0) > complementarity_tol:
-                                u_c[pos_c] *= 1.0 - 1e-14
-                    s_m0, c_m0 = _metrics(u_c)
-                    v_seed_m = np.where(v_scale > 0.0, u_c / v_scale, 0.0)
-                    u_mp, s_mp, c_mp = _run_proj_from(v_seed_m)
-                    for cand_u, cand_s, cand_c in (
-                        (u_c, s_m0, c_m0),
-                        (u_mp, s_mp, c_mp),
+                return _evaluate_raw_candidates(raw_cands)
+
+            # Layer 1: Exact L2-cap pattern enumeration when <= 64 feasible
+            # clipping patterns exist (zero big-M tolerance leakage).
+            enum_patterns = _enumerate_feasible_clip_patterns(
+                lo_diff,
+                hi_diff,
+                stat_tol_phys,
+                lo_cost_diff=lo_raw,
+                hi_cost_diff=hi_raw,
+                cost_tol=stationarity_tol,
+                max_patterns=64,
+            )
+            if enum_patterns is not None:
+                for clip_hi_p, clip_lo_p in enum_patterns:
+                    pol_cands = _polish_clip_pattern(
+                        grad,
+                        active_constraint_matrix,
+                        constraint_slack,
+                        lo_diff,
+                        hi_diff,
+                        clip_hi_p,
+                        clip_lo_p,
+                        u_proj,
+                        pol_r_scale,
+                        complementarity_tol,
+                        lo_raw=lo_raw,
+                        hi_raw=hi_raw,
+                        residual_scale=scale_r,
+                    )
+                    if _evaluate_raw_candidates(pol_cands):
+                        break
+            else:
+                # Layer 2 (> 64 feasible patterns): residual-shifted MILP around
+                # u_proj first when partial cancellation is already present, then
+                # global unshifted MILP fallback.
+                done_milp = False
+                if np.any(u_proj > 0.0):
+                    r_anc_chk = _exact_linear_residual(
+                        grad, active_constraint_matrix, u_proj
+                    )
+                    r_anc_clip = _safe_l2_norm(
+                        np.clip(r_anc_chk, lo_diff, hi_diff)
+                    )
+                    if (
+                        np.isfinite(r_anc_clip)
+                        and 0.0 < r_anc_clip < 0.1 * grad_norm_val
                     ):
-                        cand_ok = (
-                            (stationarity_tol is None or cand_s <= stationarity_tol)
-                            and (
-                                complementarity_tol is None
-                                or cand_c <= complementarity_tol
-                            )
+                        _milp_bound_projected_candidates(
+                            grad,
+                            active_constraint_matrix,
+                            constraint_slack,
+                            lo_diff,
+                            hi_diff,
+                            stat_tol_phys,
+                            complementarity_tol,
+                            lo_raw=lo_raw,
+                            hi_raw=hi_raw,
+                            residual_scale=scale_r,
+                            stationarity_tol_scaled=stationarity_tol,
+                            u_anchor=u_proj,
+                            certify_fn=_evaluate_one_milp,
                         )
-                        cur_ok = (
-                            (stationarity_tol is None or stat_proj <= stationarity_tol)
-                            and (
-                                complementarity_tol is None
-                                or comp_proj <= complementarity_tol
-                            )
-                        )
-                        if (cand_ok and not cur_ok) or (
-                            cand_ok == cur_ok
-                            and (cand_s, cand_c) < (stat_proj, comp_proj)
-                        ):
-                            u_proj, stat_proj, comp_proj = cand_u, cand_s, cand_c
+                        done_milp = _is_certified_pair(stat_proj, comp_proj)
+                if not done_milp:
+                    _milp_bound_projected_candidates(
+                        grad,
+                        active_constraint_matrix,
+                        constraint_slack,
+                        lo_diff,
+                        hi_diff,
+                        stat_tol_phys,
+                        complementarity_tol,
+                        lo_raw=lo_raw,
+                        hi_raw=hi_raw,
+                        residual_scale=scale_r,
+                        stationarity_tol_scaled=stationarity_tol,
+                        certify_fn=_evaluate_one_milp,
+                    )
         proj_ok = (
             (stationarity_tol is None or stat_proj <= stationarity_tol)
             and (
@@ -2445,7 +2957,8 @@ def minimize_boxed_sqp(
         *,
         apply_margins: bool,
         grad_scale: float,
-    ) -> KKTWitness:
+        allow_nonfinite: bool = False,
+    ):
         smooth_vals = (
             np.asarray(entry_obj["values"], dtype=float)[smooth_idx_arr]
             + (smooth_margins_arr if apply_margins else 0.0)
@@ -2470,6 +2983,7 @@ def minimize_boxed_sqp(
                 shifted_comp_tol if apply_margins else eff_comp_tol
             ),
             residual_scale=grad_scale,
+            allow_nonfinite=allow_nonfinite,
         )
         full_multipliers = np.zeros(count, dtype=float)
         if smooth_idx_arr.size > 0:
@@ -2477,6 +2991,15 @@ def minimize_boxed_sqp(
         mapped_active = tuple(
             smooth_indices[idx] for idx in sub_witness.active_indices
         )
+        if allow_nonfinite:
+            full_multipliers.setflags(write=False)
+            return _InternalWitness(
+                multipliers=full_multipliers,
+                stationarity_norm=sub_witness.stationarity_norm,
+                complementarity_gap=sub_witness.complementarity_gap,
+                max_violation=sub_witness.max_violation,
+                active_indices=mapped_active,
+            )
         return KKTWitness(
             multipliers=full_multipliers,
             stationarity_norm=sub_witness.stationarity_norm,
@@ -2485,13 +3008,16 @@ def minimize_boxed_sqp(
             active_indices=mapped_active,
         )
 
-    def _shifted_witness(physics_obj: ALMPhysics, entry_obj: dict, x_phys: np.ndarray) -> KKTWitness:
+    def _shifted_witness(
+        physics_obj: ALMPhysics, entry_obj: dict, x_phys: np.ndarray
+    ):
         return _fit_witness(
             physics_obj,
             entry_obj,
             x_phys,
             apply_margins=True,
             grad_scale=initial_reference,
+            allow_nonfinite=True,
         )
 
     def _has_signal_mismatch(
@@ -2550,7 +3076,9 @@ def minimize_boxed_sqp(
             return False
         shifted_w = _shifted_witness(physics_obj, entry_obj, x_phys)
         if (
-            shifted_w.stationarity_norm > eff_stationarity_tol
+            not np.isfinite(shifted_w.stationarity_norm)
+            or shifted_w.stationarity_norm > eff_stationarity_tol
+            or not np.isfinite(shifted_w.complementarity_gap)
             or shifted_w.complementarity_gap > shifted_comp_tol
         ):
             return False
@@ -2598,12 +3126,13 @@ def minimize_boxed_sqp(
             )
         else:
             reference = 1.0
-        objective_factor = 1.0 / reference
-        current_solver_viol = max(current_solver_hard, current_solver_smooth)
-        current_merit = (
-            float(current_entry["objective"]) * objective_factor
-            + settings.merit_penalty * current_solver_viol
-        )
+        with np.errstate(over="ignore"):
+            objective_factor = 1.0 / reference
+            current_solver_viol = max(current_solver_hard, current_solver_smooth)
+            current_merit = (
+                float(current_entry["objective"]) * objective_factor
+                + settings.merit_penalty * current_solver_viol
+            )
 
         smooth_margin = (
             np.asarray([margins[index] for index in smooth_indices], dtype=float)
@@ -2613,15 +3142,23 @@ def minimize_boxed_sqp(
 
         def _objective(z_value):
             _, physics = _evaluate_at_z(z_value)
-            return float(physics.base_value) * objective_factor
+            with np.errstate(over="ignore"):
+                val = float(physics.base_value) * objective_factor
+            if not np.isfinite(val):
+                raise _NonFinitePhysics("scaled objective overflowed")
+            return val
 
         def _objective_jac(z_value):
             _, physics = _evaluate_at_z(z_value)
-            return (
-                np.asarray(physics.base_grad, dtype=float).reshape(-1)
-                * scales
-                * objective_factor
-            )
+            with np.errstate(over="ignore"):
+                jac_val = (
+                    np.asarray(physics.base_grad, dtype=float).reshape(-1)
+                    * scales
+                    * objective_factor
+                )
+            if not np.all(np.isfinite(jac_val)):
+                raise _NonFinitePhysics("scaled objective gradient overflowed")
+            return jac_val
 
         if smooth_indices:
             def _constraint_fun(z_value):
@@ -2640,7 +3177,11 @@ def minimize_boxed_sqp(
                     ],
                     dtype=float,
                 )
-                return -(rows * scales[np.newaxis, :])
+                with np.errstate(over="ignore"):
+                    jac_c = -(rows * scales[np.newaxis, :])
+                if not np.all(np.isfinite(jac_c)):
+                    raise _NonFinitePhysics("scaled constraint Jacobian overflowed")
+                return jac_c
 
             constraints = (
                 {
@@ -2698,10 +3239,11 @@ def minimize_boxed_sqp(
                 candidate_solver_viol = max(
                     candidate_solver_hard, candidate_solver_smooth
                 )
-                candidate_merit = (
-                    float(candidate_entry["objective"]) * objective_factor
-                    + settings.merit_penalty * candidate_solver_viol
-                )
+                with np.errstate(over="ignore"):
+                    candidate_merit = (
+                        float(candidate_entry["objective"]) * objective_factor
+                        + settings.merit_penalty * candidate_solver_viol
+                    )
                 merit_tol = 1e-12 * max(
                     1.0, abs(current_merit), abs(candidate_merit)
                 )
@@ -3161,9 +3703,9 @@ def minimize_alm_sqp_hybrid(
         return (np.asarray(x_val, dtype=float).reshape(-1) + 0.0).tobytes()
 
     def _tracked_physics(x_val: np.ndarray) -> ALMPhysics:
+        x_key = _x_cache_key(x_val)
         phys = evaluate_physics(x_val)
         if isinstance(phys, ALMPhysics):
-            x_key = _x_cache_key(x_val)
             if "surrogate_signed_constraint_values" in phys.extras:
                 try:
                     surr_arr = np.asarray(
@@ -3216,17 +3758,27 @@ def minimize_alm_sqp_hybrid(
         alm_surr_vals = alm_surrogate_values[smooth_idx_arr]
         alm_h_vals = alm_hard_values[smooth_idx_arr]
         alm_u_vals = alm_multipliers[smooth_idx_arr]
-        alm_shift_vals = np.maximum(
-            0.0,
-            alm_u_vals
-            + float(alm_res.penalty) * (alm_s_vals + margins[smooth_idx_arr]),
-        )
-        alm_surr_shift_vals = np.maximum(
-            0.0,
-            alm_u_vals
-            + float(alm_res.penalty)
-            * (alm_surr_vals + margins[smooth_idx_arr]),
-        )
+        alm_pen_f = float(alm_res.penalty)
+        alm_margins_s = margins[smooth_idx_arr]
+        alm_shift_vals = np.zeros(smooth_idx_arr.size, dtype=float)
+        alm_surr_shift_vals = np.zeros(smooth_idx_arr.size, dtype=float)
+        for k_idx in range(smooth_idx_arr.size):
+            alm_shift_vals[k_idx] = max(
+                0.0,
+                _exact_dot(
+                    np.array([alm_pen_f]),
+                    np.array([float(alm_s_vals[k_idx] + alm_margins_s[k_idx])]),
+                    float(alm_u_vals[k_idx]),
+                ),
+            )
+            alm_surr_shift_vals[k_idx] = max(
+                0.0,
+                _exact_dot(
+                    np.array([alm_pen_f]),
+                    np.array([float(alm_surr_vals[k_idx] + alm_margins_s[k_idx])]),
+                    float(alm_u_vals[k_idx]),
+                ),
+            )
         alm_eff_u = np.maximum(
             np.maximum(alm_u_vals, alm_shift_vals), alm_surr_shift_vals
         )
