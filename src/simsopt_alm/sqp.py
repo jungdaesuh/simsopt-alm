@@ -705,6 +705,8 @@ def nonnegative_kkt_witness(
                 s_d = float(np.dot(slack_scaled, seed))
                 if s_d > complementarity_tol and s_d > 0.0:
                     seed[pos_c] *= complementarity_tol / s_d
+            seed_obj = _proj_obj(seed)
+            eff_ftol = max(1e-30, min(1e-15, 1e-12 * seed_obj))
             try:
                 res = minimize(
                     _proj_obj,
@@ -713,7 +715,7 @@ def nonnegative_kkt_witness(
                     bounds=proj_bounds,
                     constraints=proj_constraints,
                     method="SLSQP",
-                    options={"maxiter": 200, "ftol": 1e-15},
+                    options={"maxiter": 200, "ftol": eff_ftol},
                 )
                 u_cand = np.maximum(
                     0.0,
