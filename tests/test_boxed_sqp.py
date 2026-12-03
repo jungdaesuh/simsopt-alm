@@ -2182,6 +2182,30 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
             self.assertLessEqual(w_scale.stationarity_norm, 7e-7)
             self.assertLessEqual(w_scale.complementarity_gap, 2.061e-7)
 
+        # Codex R30-F01: row scaling must stay inside HiGHS's conditioning range
+        # and fall back to O(1) row normalization if needed across 1x..1e9x scales.
+        for mult in (1.0, 1e3, 1e6, 1e9):
+            for rev in (False, True):
+                cg = (
+                    mult * np.array([36.0, 29.0, -35.0]),
+                    mult * np.array([8.0, -2.0, 21.0]),
+                )
+                cv = np.array([-6e-8, -2e-8])
+                if rev:
+                    cg = (cg[1], cg[0])
+                    cv = cv[::-1]
+                w_r30 = nonnegative_kkt_witness(
+                    mult * np.array([-106.0, -127.5, 126.0]),
+                    cv,
+                    cg,
+                    x=1e-6 * np.array([0.4, 2.2, 2.1]),
+                    base_bounds=[(0.0, None)] * 3,
+                    stationarity_tol=7e-7,
+                    complementarity_tol=3.03e-7,
+                )
+                self.assertLessEqual(w_r30.stationarity_norm, 7e-7)
+                self.assertLessEqual(w_r30.complementarity_gap, 3.03e-7)
+
     def test_sqp_and_hybrid_enforce_signal_mismatch_and_scalar_bounds(self) -> None:
         # Codex R29-F02: SQP and hybrid must refuse convergence when explicit
         # surrogate/hard channels disagree on a positive-multiplier row.
@@ -2217,6 +2241,59 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
         )
         self.assertFalse(r_hyb.success)
         self.assertNotEqual(r_hyb.termination_reason, "converged")
+
+        # Codex R30-F02: hard-channel complementarity > feasibility_tol must block
+        # success in ALM, SQP, and hybrid (both with and without polish) even when
+        # |surrogate - hard| <= feasibility_tol.
+        def hard_comp_phys(x: np.ndarray) -> ALMPhysics:
+            v = float(x[0])
+            surr = np.array([-v - 1e-9])
+            hard = np.array([-v - 1e-7])
+            return ALMPhysics(
+                base_value=1.0 + 100.0 * v,
+                base_grad=np.array([100.0]),
+                constraint_values=surr,
+                constraint_grads=(np.array([-1.0]),),
+                extras={
+                    "hard_signed_constraint_values": hard,
+                    "hard_violation_values": np.maximum(hard, 0.0),
+                    "surrogate_signed_constraint_values": surr,
+                    "hard_dual_update_values": hard,
+                },
+            )
+
+        for bud in (1, 5, 10, 15, 25):
+            r_hb = minimize_alm_sqp_hybrid(
+                np.array([0.0]), ["c"], hard_comp_phys, max_physics_evals=bud
+            )
+            if r_hb.success:
+                if r_hb.selected == "alm":
+                    hc = float(
+                        np.dot(
+                            r_hb.alm_result.multipliers,
+                            np.maximum(0.0, -r_hb.alm_result.hard_constraint_values),
+                        )
+                    )
+                else:
+                    hc = float(
+                        np.dot(
+                            r_hb.sqp_result.kkt_witness.multipliers,
+                            np.maximum(0.0, -r_hb.sqp_result.hard_constraint_values),
+                        )
+                    )
+                self.assertLessEqual(hc, 1e-6)
+
+        r_hb_loose = minimize_alm_sqp_hybrid(
+            np.array([0.0]),
+            ["c"],
+            hard_comp_phys,
+            alm_settings=AdaptiveALMSettings(feasibility_tol=1e-4, max_outer_iterations=4),
+            sqp_settings=SQPSettings(feasibility_tol=1e-6),
+            alm_eval_fraction=1.0,
+            max_physics_evals=20,
+        )
+        self.assertFalse(r_hb_loose.success)
+        self.assertNotEqual(r_hb_loose.termination_reason, "converged")
 
         # Codex R29-F03: scalar SciPy Bounds(-1, 1) and None endpoints work for multi-DOF.
         def quad2(x: np.ndarray) -> ALMPhysics:

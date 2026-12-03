@@ -1086,6 +1086,12 @@ def _measure(
     complementarity = float(
         np.sum(shift[active] * np.maximum(0.0, -solver_smooth[active]))
     )
+    solver_hard_complementarity = float(
+        np.sum(shift[active] * np.maximum(0.0, -solver_hard[active]))
+    )
+    hard_complementarity = float(
+        np.sum(shift[active] * np.maximum(0.0, -hard_signed[active]))
+    )
     return {
         "objective": float(physics.base_value),
         "smooth_max_violation": float(smooth_max),
@@ -1097,6 +1103,8 @@ def _measure(
         "stationarity_physical": float(np.linalg.norm(projected)),
         "augmented_grad": grad,
         "complementarity_gap": complementarity,
+        "solver_hard_complementarity_gap": solver_hard_complementarity,
+        "hard_complementarity_gap": hard_complementarity,
         "shift": shift,
         "surrogate_shift": surrogate_shift,
         "surrogate_signed": surrogate_signed,
@@ -1645,6 +1653,19 @@ def minimize_adaptive_alm(
             if np.any(
                 (surr_shift_active > 0.0)
                 & (np.abs(surr_active - hard_active) > settings.feasibility_tol)
+            ):
+                return False
+            hard_comp_eff = (
+                measure_dict["solver_hard_complementarity_gap"] / fixed_reference
+                if use_scale_relative_tol
+                else measure_dict["solver_hard_complementarity_gap"]
+            )
+            if hard_comp_eff > settings.feasibility_tol:
+                return False
+            if (
+                not bool(np.any(active_margins > 0.0))
+                and measure_dict["hard_complementarity_gap"]
+                > settings.feasibility_tol
             ):
                 return False
         eff_mult_max = (

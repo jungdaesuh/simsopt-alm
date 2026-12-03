@@ -564,14 +564,16 @@ def _milp_bound_projected_candidates(
         np.maximum(np.abs(grad), np.max(np.abs(a_phys_v), axis=1)),
         r_scale,
     )
-    # Keep equality rows scaled near r_scale (capped so matrix entries stay <= 1e9)
-    # so HiGHS's 1e-7 primal tolerance resolves residuals well below stationarity_tol.
-    row_s_eff = np.maximum(r_scale, row_s * 1e-9)
+    # Keep equality rows scaled near r_scale (capped so matrix entries stay <= 1e6,
+    # well inside HiGHS's numerical stability region), with automatic fallback to
+    # O(1) row_s normalization if a tight-scaled solve ever fails or stalls.
+    row_s_tight = np.maximum(r_scale, row_s * 1e-6)
     slack_s = constraint_slack * v_scale
     tangent_pts = (0.125, 0.25, 0.5, 0.75, 1.0, 2.0, 4.0, 8.0, 32.0, 128.0)
 
     def _solve_once(
         big_m: float,
+        row_s_eq: np.ndarray,
     ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], bool]:
         idx_cur = m
         z_pos_idx = np.full(n, -1, dtype=int)
@@ -637,7 +639,7 @@ def _milp_bound_projected_candidates(
         for i in range(n):
             if z_pos_idx[i] < 0:
                 continue
-            rs_eq = float(row_s_eff[i])
+            rs_eq = float(row_s_eq[i])
             rs_raw = float(row_s[i])
             z_coeff = r_scale / rs_eq
             entries = [
@@ -801,23 +803,40 @@ def _milp_bound_projected_candidates(
         return u_sol, clip_hi_mask, clip_lo_mask, hit_big_m
 
     candidates: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    has_distinct_row_s = not np.array_equal(row_s_tight, row_s)
     for step_idx, big_m in enumerate((2.0, 50.0, 1e4, 1e7)):
-        u_cand, clip_hi_m, clip_lo_m, hit_m = _solve_once(big_m)
-        if u_cand is not None:
-            candidates.append((u_cand, clip_hi_m, clip_lo_m))
-            r_cand = grad + active_constraint_matrix @ u_cand
-            stat_cand = float(np.linalg.norm(np.clip(r_cand, lo_diff, hi_diff)))
-            comp_cand = float(np.dot(constraint_slack, u_cand))
-            if (
-                stationarity_tol is not None
-                and stat_cand <= stationarity_tol
-                and (
-                    complementarity_tol is None
-                    or comp_cand <= complementarity_tol
+        certified = False
+        any_ok = False
+        any_hit_m = False
+        scales_to_try = (
+            (row_s_tight, row_s) if has_distinct_row_s else (row_s_tight,)
+        )
+        for row_scale_vec in scales_to_try:
+            u_cand, clip_hi_m, clip_lo_m, hit_m = _solve_once(
+                big_m, row_scale_vec
+            )
+            any_hit_m = any_hit_m or hit_m
+            if u_cand is not None:
+                any_ok = True
+                candidates.append((u_cand, clip_hi_m, clip_lo_m))
+                r_cand = grad + active_constraint_matrix @ u_cand
+                stat_cand = float(
+                    np.linalg.norm(np.clip(r_cand, lo_diff, hi_diff))
                 )
-            ):
-                break
-        if step_idx >= 1 and not hit_m and u_cand is not None:
+                comp_cand = float(np.dot(constraint_slack, u_cand))
+                if (
+                    stationarity_tol is not None
+                    and stat_cand <= stationarity_tol
+                    and (
+                        complementarity_tol is None
+                        or comp_cand <= complementarity_tol
+                    )
+                ):
+                    certified = True
+                    break
+        if certified:
+            break
+        if step_idx >= 1 and not any_hit_m and any_ok:
             break
     return candidates
 
@@ -2726,6 +2745,39 @@ def minimize_alm_sqp_hybrid(
     alm_hard_values = np.asarray(
         alm_res.hard_constraint_values, dtype=float
     ).reshape(-1)
+    alm_smooth_values = np.asarray(
+        alm_res.constraint_values, dtype=float
+    ).reshape(-1)
+    alm_multipliers = np.asarray(
+        alm_res.multipliers, dtype=float
+    ).reshape(-1)
+    smooth_idx_arr = np.asarray(smooth_indices, dtype=int)
+    has_smooth_margins = bool(
+        smooth_idx_arr.size > 0 and np.any(margins[smooth_idx_arr] > 0.0)
+    )
+    alm_hard_comp_ok = True
+    if smooth_idx_arr.size > 0:
+        alm_s_vals = alm_smooth_values[smooth_idx_arr]
+        alm_h_vals = alm_hard_values[smooth_idx_arr]
+        alm_u_vals = alm_multipliers[smooth_idx_arr]
+        alm_shift_vals = np.maximum(
+            0.0,
+            alm_u_vals
+            + float(alm_res.penalty) * (alm_s_vals + margins[smooth_idx_arr]),
+        )
+        alm_eff_u = np.maximum(alm_u_vals, alm_shift_vals)
+        if np.any(alm_s_vals != alm_h_vals) and np.any(alm_eff_u > 0.0):
+            if np.any(
+                (alm_eff_u > 0.0)
+                & (np.abs(alm_s_vals - alm_h_vals) > sqp_cfg.feasibility_tol)
+            ):
+                alm_hard_comp_ok = False
+            elif not has_smooth_margins:
+                alm_hard_comp = float(
+                    np.dot(alm_eff_u, np.maximum(0.0, -alm_h_vals))
+                )
+                if alm_hard_comp > sqp_cfg.feasibility_tol:
+                    alm_hard_comp_ok = False
     alm_topo_ok = _run_topological_check(topological_check_fn, alm_res.x)[0]
     if topological_indices:
         alm_topo_ok = alm_topo_ok and all(
@@ -2752,7 +2804,9 @@ def minimize_alm_sqp_hybrid(
     if total_budget is not None:
         remaining_budget = total_budget - alm_res.n_physics_evals
         if remaining_budget <= 0:
-            alm_hybrid_success = bool(alm_res.success and alm_margined_ok)
+            alm_hybrid_success = bool(
+                alm_res.success and alm_margined_ok and alm_hard_comp_ok
+            )
             alm_hybrid_reason = (
                 alm_res.termination_reason
                 if (
@@ -2824,7 +2878,7 @@ def minimize_alm_sqp_hybrid(
         sqp_topo_ok=bool(sqp_res.topological_ok),
         alm_objective=float(alm_res.objective),
         sqp_objective=float(sqp_res.objective),
-        alm_success=bool(alm_res.success),
+        alm_success=bool(alm_res.success and alm_hard_comp_ok),
         sqp_success=bool(sqp_res.success),
         alm_hard_max_violation=float(alm_res.hard_max_violation),
         sqp_hard_max_violation=float(sqp_res.hard_max_violation),
@@ -2839,7 +2893,12 @@ def minimize_alm_sqp_hybrid(
             sqp_margined_ok
             and (
                 sqp_res.success
-                or (same_point and alm_margined_ok and alm_res.success)
+                or (
+                    same_point
+                    and alm_margined_ok
+                    and alm_res.success
+                    and alm_hard_comp_ok
+                )
             )
         )
         sqp_hybrid_reason = (
@@ -2863,7 +2922,9 @@ def minimize_alm_sqp_hybrid(
             sqp_result=sqp_res,
         )
 
-    alm_hybrid_success = bool(alm_margined_ok and alm_res.success)
+    alm_hybrid_success = bool(
+        alm_margined_ok and alm_res.success and alm_hard_comp_ok
+    )
     alm_hybrid_reason = (
         alm_res.termination_reason
         if (
