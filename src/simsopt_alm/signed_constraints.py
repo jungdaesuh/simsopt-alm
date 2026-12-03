@@ -145,7 +145,7 @@ def _require_real_float_array(name: str, values) -> np.ndarray:
         except OverflowError as exc:
             raise ValueError(f"{name} must be finite") from exc
     if raw.dtype.kind in ("f", "i", "u"):
-        return np.array(raw, dtype=float, copy=False)
+        return np.asarray(raw, dtype=float)
     raise ValueError(f"{name} must be a real numeric array")
 
 

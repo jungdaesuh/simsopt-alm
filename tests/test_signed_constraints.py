@@ -1160,6 +1160,16 @@ class PairWeightAndSymmetryTests(unittest.TestCase):
                 return lambda _o: np.zeros(1)
 
         pts = [np.zeros((2, 3)), np.ones((2, 3))]
+        # Integer and float32 numeric arrays are accepted without NumPy 2 copy=False errors.
+        for dtype in (np.int64, np.float32):
+            h_dt, s_dt, _ = signed_constraints.soft_min_pair_distance(
+                [np.zeros((1, 3), dtype=dtype), np.ones((1, 3), dtype=dtype)],
+                [(0, 1)],
+                0.1,
+                pair_weights=np.array([2], dtype=dtype),
+            )
+            self.assertAlmostEqual(h_dt, np.sqrt(3.0), places=5)
+            self.assertTrue(np.isfinite(s_dt))
         for fn in (
             lambda: signed_constraints.soft_min_pair_distance(pts, [(0, 1)], 0.01, pair_weights=[0.0]),
             lambda: signed_constraints.soft_min_pair_distance(pts, [(0, 1)], 0.01, pair_weights=[True]),
