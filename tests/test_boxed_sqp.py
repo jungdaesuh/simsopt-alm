@@ -1852,6 +1852,45 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
                 self.assertTrue(res.success, (sign, reverse, res.message))
                 self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
 
+        # R19-F01: large coefficient scaling (2500.0) and stationarity_tol=None
+        # must still drop the smallest-clipping-bound coordinates.
+        rows_r19 = np.kron(
+            np.eye(4),
+            np.array([[-1.5, -1.5, -1.25], [2500.0, 0.5, 0.25]], dtype=float),
+        )
+        for bound_pair, sign in (([(0.0, None)] * 12, 1.0), ([(None, 0.0)] * 12, -1.0)):
+            for reverse in (False, True):
+                r_mat = sign * rows_r19
+                if reverse:
+                    r_mat = r_mat[::-1]
+                x0_arr = sign * x0_r18_base
+                grad_arr = np.full(12, sign * 10.0)
+                r_tuple = tuple(r_mat[i].copy() for i in range(8))
+                res = minimize_boxed_sqp(
+                    x0_arr,
+                    [f"c{i}" for i in range(8)],
+                    lambda x, rt=r_tuple, g0=grad_arr, xr=x0_arr: ALMPhysics(
+                        base_value=float(1.0 + np.dot(g0, x - xr)),
+                        base_grad=g0.copy(),
+                        constraint_values=np.array([float(np.dot(r, x - xr)) for r in rt]),
+                        constraint_grads=rt,
+                    ),
+                    SQPSettings(max_outer_steps=5, max_physics_evals=1, global_step_box=None),
+                    base_bounds=bound_pair,
+                )
+                self.assertTrue(res.success, (sign, reverse, res.message))
+                self.assertLessEqual(res.kkt_witness.stationarity_norm, 1e-6)
+
+        w_default = nonnegative_kkt_witness(
+            np.full(12, 10.0),
+            np.zeros(8),
+            tuple(rows_r18[i].copy() for i in range(8)),
+            x=x0_r18_base,
+            base_bounds=[(0.0, None)] * 12,
+            stationarity_tol=None,
+        )
+        self.assertLessEqual(w_default.stationarity_norm, 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -890,7 +890,7 @@ def nonnegative_kkt_witness(
                             if key in drop_cache:
                                 return drop_cache[key]
                             if lp_budget <= 0:
-                                return ([], [])
+                                return ([], [], [])
                             s_rows = []
                             s_rhs = []
                             s_slack_idx = []
@@ -922,8 +922,8 @@ def nonnegative_kkt_witness(
                                         s_slack_idx.append(m)
                             n_slacks = len(s_map)
                             if n_slacks <= 1:
-                                drop_cache[key] = ([], [])
-                                return ([], [])
+                                drop_cache[key] = ([], [], [])
+                                return ([], [], [])
                             s_mat = np.zeros((len(s_rows), n_slacks), dtype=float)
                             s_mat[np.arange(len(s_rows)), s_slack_idx] = -1.0
                             a_sl = np.hstack([np.vstack(s_rows), s_mat])
@@ -956,8 +956,8 @@ def nonnegative_kkt_witness(
                             )
                             lp_budget -= 1
                             if not (sl_res.success and sl_res.x is not None):
-                                drop_cache[key] = ([], [])
-                                return ([], [])
+                                drop_cache[key] = ([], [], [])
+                                return ([], [], [])
                             slacks = sl_res.x[n_active:]
                             sorted_idx = np.argsort(-slacks)
                             all_order = [s_map[m] for m in sorted_idx]
@@ -968,8 +968,12 @@ def nonnegative_kkt_witness(
                             ]
                             if not pos_order:
                                 pos_order = all_order
-                            drop_cache[key] = (pos_order, all_order)
-                            return (pos_order, all_order)
+                            bound_order = [
+                                s_map[m]
+                                for m in np.lexsort((-slacks, w_arr))
+                            ]
+                            drop_cache[key] = (pos_order, bound_order, all_order)
+                            return (pos_order, bound_order, all_order)
 
                         def _drop_one(cur_hi, cur_lo, kind, pos):
                             if kind == "hi":
@@ -977,8 +981,9 @@ def nonnegative_kkt_witness(
                             return cur_hi, np.delete(cur_lo, pos)
 
                         # Greedy passes handle deep multi-block conflicts in O(depth) LP calls:
-                        # try largest-slack-first and smallest-positive-slack-first.
-                        for pick_idx in (0, -1):
+                        # try smallest-clipping-bound-first, largest-slack-first, and
+                        # smallest-positive-slack-first.
+                        for mode, pick_idx in (("bound", 0), ("pos", 0), ("pos", -1)):
                             if found_ok or lp_budget <= 0:
                                 break
                             g_hi, g_lo = ent_hi, ent_lo
@@ -987,7 +992,10 @@ def nonnegative_kkt_witness(
                                 and lp_budget > 0
                                 and not found_ok
                             ):
-                                order, _ = _next_drop_candidates(g_hi, g_lo)
+                                pos_order, bound_order, _ = _next_drop_candidates(
+                                    g_hi, g_lo
+                                )
+                                order = pos_order if mode == "pos" else bound_order
                                 if not order:
                                     break
                                 kind, pos = order[pick_idx]
@@ -998,7 +1006,11 @@ def nonnegative_kkt_witness(
                                 if key not in tested_sets:
                                     tested_sets.add(key)
                                     lp_budget -= 1
-                                    if _accept_lp(_solve_ent_lp(nxt_hi, nxt_lo)):
+                                    accepted = _accept_lp(_solve_ent_lp(nxt_hi, nxt_lo))
+                                    if accepted and (
+                                        stationarity_tol is not None
+                                        or stat_proj <= stat_target
+                                    ):
                                         found_ok = True
                                         break
                                 g_hi, g_lo = nxt_hi, nxt_lo
@@ -1010,7 +1022,7 @@ def nonnegative_kkt_witness(
                             queued_sets = {(tuple(ent_hi.tolist()), tuple(ent_lo.tolist()))}
                             while queue and lp_budget > 0 and not found_ok:
                                 cur_hi, cur_lo = queue.pop(0)
-                                _, all_order = _next_drop_candidates(cur_hi, cur_lo)
+                                _, _, all_order = _next_drop_candidates(cur_hi, cur_lo)
                                 for kind, pos in all_order:
                                     if lp_budget <= 0:
                                         break
