@@ -788,9 +788,9 @@ def nonnegative_kkt_witness(
                 break
 
         if stat_proj > stat_target:
-            # Coupled multi-constraint escape: solve an LP to pull every
-            # enterable clipped coordinate simultaneously into [lo, hi].
-            r_init = g_scaled + a_scaled @ v_start
+            # Coupled multi-constraint escape from u=0: solve an LP to pull
+            # every enterable clipped coordinate simultaneously into [lo, hi].
+            r_init = g_scaled
             ent_hi = np.flatnonzero(
                 (r_init > hi_scaled) & np.any(a_scaled < -1e-15, axis=1)
             )
@@ -798,46 +798,62 @@ def nonnegative_kkt_witness(
                 (r_init < lo_scaled) & np.any(a_scaled > 1e-15, axis=1)
             )
             if ent_hi.size > 0 or ent_lo.size > 0:
-                lp_rows = []
-                lp_rhs_zero = []
-                lp_rhs_box = []
-                if ent_hi.size > 0:
-                    lp_rows.append(a_scaled[ent_hi])
-                    lp_rhs_zero.append(-g_scaled[ent_hi])
-                    lp_rhs_box.append(hi_scaled[ent_hi] - g_scaled[ent_hi])
-                if ent_lo.size > 0:
-                    lp_rows.append(-a_scaled[ent_lo])
-                    lp_rhs_zero.append(g_scaled[ent_lo])
-                    lp_rhs_box.append(g_scaled[ent_lo] - lo_scaled[ent_lo])
-                if complementarity_tol is not None and np.any(
-                    constraint_slack > 0.0
-                ):
-                    comp_row = (slack_scaled / c_scale)[np.newaxis, :]
-                    comp_rhs = np.array(
-                        [complementarity_tol / c_scale], dtype=float
-                    )
-                    lp_rows.append(comp_row)
-                    lp_rhs_zero.append(comp_rhs)
-                    lp_rhs_box.append(comp_rhs)
-                a_lp = np.vstack(lp_rows)
-                lp_res = linprog(
-                    np.ones(n_active, dtype=float),
-                    A_ub=a_lp,
-                    b_ub=np.concatenate(lp_rhs_zero),
-                    bounds=proj_bounds,
-                    method="highs",
-                )
-                if not (lp_res.success and lp_res.x is not None):
-                    lp_res = linprog(
+                def _solve_ent_lp(hi_idx: np.ndarray, lo_idx: np.ndarray):
+                    lp_rows = []
+                    lp_rhs_zero = []
+                    lp_rhs_box = []
+                    if hi_idx.size > 0:
+                        lp_rows.append(a_scaled[hi_idx])
+                        lp_rhs_zero.append(-g_scaled[hi_idx])
+                        lp_rhs_box.append(hi_scaled[hi_idx] - g_scaled[hi_idx])
+                        unbounded_lo = hi_idx[~np.isfinite(lo_scaled[hi_idx])]
+                        if unbounded_lo.size > 0:
+                            lp_rows.append(-a_scaled[unbounded_lo])
+                            lp_rhs_zero.append(g_scaled[unbounded_lo])
+                            lp_rhs_box.append(g_scaled[unbounded_lo])
+                    if lo_idx.size > 0:
+                        lp_rows.append(-a_scaled[lo_idx])
+                        lp_rhs_zero.append(g_scaled[lo_idx])
+                        lp_rhs_box.append(g_scaled[lo_idx] - lo_scaled[lo_idx])
+                        unbounded_hi = lo_idx[~np.isfinite(hi_scaled[lo_idx])]
+                        if unbounded_hi.size > 0:
+                            lp_rows.append(a_scaled[unbounded_hi])
+                            lp_rhs_zero.append(-g_scaled[unbounded_hi])
+                            lp_rhs_box.append(-g_scaled[unbounded_hi])
+                    if complementarity_tol is not None and np.any(
+                        constraint_slack > 0.0
+                    ):
+                        comp_row = (slack_scaled / c_scale)[np.newaxis, :]
+                        comp_rhs = np.array(
+                            [complementarity_tol / c_scale], dtype=float
+                        )
+                        lp_rows.append(comp_row)
+                        lp_rhs_zero.append(comp_rhs)
+                        lp_rhs_box.append(comp_rhs)
+                    a_lp = np.vstack(lp_rows)
+                    res_lp = linprog(
                         np.ones(n_active, dtype=float),
                         A_ub=a_lp,
-                        b_ub=np.concatenate(lp_rhs_box),
+                        b_ub=np.concatenate(lp_rhs_zero),
                         bounds=proj_bounds,
                         method="highs",
                     )
-                if lp_res.success and lp_res.x is not None:
+                    if not (res_lp.success and res_lp.x is not None):
+                        res_lp = linprog(
+                            np.ones(n_active, dtype=float),
+                            A_ub=a_lp,
+                            b_ub=np.concatenate(lp_rhs_box),
+                            bounds=proj_bounds,
+                            method="highs",
+                        )
+                    return res_lp
+
+                def _accept_lp(res_lp) -> bool:
+                    nonlocal u_proj, stat_proj, comp_proj
+                    if not (res_lp.success and res_lp.x is not None):
+                        return False
                     u_lp, stat_lp, comp_lp = _run_proj_from(
-                        np.asarray(lp_res.x, dtype=float)
+                        np.asarray(res_lp.x, dtype=float)
                     )
                     lp_ok = (
                         (stationarity_tol is None or stat_lp <= stationarity_tol)
@@ -858,6 +874,20 @@ def nonnegative_kkt_witness(
                         and (stat_lp, comp_lp) < (stat_proj, comp_proj)
                     ):
                         u_proj, stat_proj, comp_proj = u_lp, stat_lp, comp_lp
+                    return lp_ok
+
+                if not _accept_lp(_solve_ent_lp(ent_hi, ent_lo)):
+                    n_ent = int(ent_hi.size + ent_lo.size)
+                    if 1 < n_ent <= 16:
+                        for drop_k in range(int(ent_hi.size)):
+                            sub_hi = np.delete(ent_hi, drop_k)
+                            if _accept_lp(_solve_ent_lp(sub_hi, ent_lo)):
+                                break
+                        else:
+                            for drop_k in range(int(ent_lo.size)):
+                                sub_lo = np.delete(ent_lo, drop_k)
+                                if _accept_lp(_solve_ent_lp(ent_hi, sub_lo)):
+                                    break
 
         if stat_proj > stat_target:
             # Fallback ray along summed individual escape steps.

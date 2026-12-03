@@ -297,7 +297,7 @@ def _sparse_pair_distance(point_sets, set_pairs, temperature, pair_weights=None)
     min_ratio = 1.0 if pair_weights is None else min_weight / max(pair_weights)
     if (
         not np.isfinite(weight_sum)
-        or weight_sum <= 0.0
+        or weight_sum <= 1e-290
         or weight_sum < 0.5 * min_ratio
     ):
         return None
