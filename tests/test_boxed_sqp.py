@@ -3418,6 +3418,91 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
             self.assertAlmostEqual(w_face_b.stationarity_norm, 1.0, places=12)
             self.assertLessEqual(w_face_b.complementarity_gap, 1e-6)
 
+            # Exact Codex 6528251 blocker #1: iterators/generators must not be
+            # exhausted across OP-03 passes or hybrid ALM->SQP handoff.
+            w_iter = nonnegative_kkt_witness(
+                [-1.0], [0.0], iter([[1.0]]), complementarity_tol=1e-6
+            )
+            self.assertEqual(w_iter.stationarity_norm, 0.0)
+            self.assertEqual(w_iter.complementarity_gap, 0.0)
+            np.testing.assert_allclose(w_iter.multipliers, [1.0])
+
+            w_gen = nonnegative_kkt_witness(
+                grad_c,
+                vals_c,
+                (r for r in rows_c),
+                x=[1.0, 1.0, 2.0],
+                base_bounds=((0.0, None) for _ in range(3)),
+                complementarity_tol=1e-6,
+            )
+            self.assertAlmostEqual(w_gen.stationarity_norm, 1.0, places=12)
+
+            h_gen = minimize_alm_sqp_hybrid(
+                np.array([0.5, 0.5]),
+                ("g",),
+                lambda x: ALMPhysics(
+                    float(np.sum((x - 1.0) ** 2)),
+                    2.0 * (x - 1.0),
+                    np.array([-0.5]),
+                    (np.zeros(2),),
+                ),
+                alm_settings=AdaptiveALMSettings(
+                    max_outer_iterations=2, max_physics_evals=4
+                ),
+                sqp_settings=SQPSettings(
+                    max_outer_steps=2, max_physics_evals=4
+                ),
+                base_bounds=((0.0, 2.0) for _ in range(2)),
+                variable_scales=(1.0 for _ in range(2)),
+            )
+            self.assertIsNotNone(h_gen.sqp_result)
+
+            # Exact Codex 6528251 blocker #2: large and tiny finite scales
+            # (> 64 patterns in MILP cap row) must not raise OverflowError.
+            x0_cap = np.full(7, 5e-7)
+            for sc in (1e-250, 1e-162, 1e162, 1e305):
+                def _phys_cap(x, s=sc):
+                    d = float(np.sum(x - x0_cap))
+                    return ALMPhysics(
+                        s * (1.0 + d),
+                        np.full(7, s),
+                        [d],
+                        (np.ones(7),),
+                    )
+
+                res_cap = minimize_boxed_sqp(
+                    x0_cap,
+                    ["g"],
+                    _phys_cap,
+                    SQPSettings(
+                        max_physics_evals=1,
+                        objective_scale_floor=1e-300 if sc < 1.0 else 1e-12,
+                    ),
+                    base_bounds=[(0.0, None)] * 7,
+                )
+                self.assertFalse(res_cap.success)
+                self.assertEqual(
+                    res_cap.termination_reason, "physics_budget_exhausted"
+                )
+
+            x0_kkt = np.full(7, 2e-7)
+            g_kkt = np.full(7, -1e162)
+            g_kkt[0] = -0.5e162
+            res_kkt_162 = minimize_boxed_sqp(
+                x0_kkt,
+                ["g"],
+                lambda x: ALMPhysics(
+                    1e162,
+                    g_kkt,
+                    np.array([float(np.sum(x - x0_kkt))]),
+                    (np.ones(7),),
+                ),
+                SQPSettings(max_physics_evals=1),
+                base_bounds=[(0.0, None)] * 7,
+            )
+            self.assertTrue(res_kkt_162.success)
+            self.assertLessEqual(res_kkt_162.kkt_witness.stationarity_norm, 2.01e-7)
+
 
 if __name__ == "__main__":
     unittest.main()

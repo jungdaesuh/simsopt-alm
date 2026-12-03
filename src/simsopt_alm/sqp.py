@@ -1462,17 +1462,21 @@ def _milp_bound_projected_candidates(
         u_mag = max(g_norm, r_scale)
         comp_anchor = 0.0
 
-    with np.errstate(over="ignore", divide="ignore"):
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
         v_scale = u_mag / col_scale
     if not (np.all(np.isfinite(v_scale)) and np.all(v_scale > 0.0)):
         return []
-    a_phys_v = active_constraint_matrix * v_scale[np.newaxis, :]
+    with np.errstate(over="ignore", invalid="ignore"):
+        a_phys_v = active_constraint_matrix * v_scale[np.newaxis, :]
+    if not np.all(np.isfinite(a_phys_v)):
+        return []
     row_s = np.maximum(
         np.maximum(np.abs(r_base), np.max(np.abs(a_phys_v), axis=1)),
         r_scale,
     )
     row_s_tight = np.maximum(r_scale, row_s * 1e-6)
-    slack_s = constraint_slack * v_scale
+    with np.errstate(over="ignore", invalid="ignore"):
+        slack_s = constraint_slack * v_scale
     tangent_pts = (0.125, 0.25, 0.5, 0.75, 1.0, 2.0, 4.0, 8.0, 32.0, 128.0)
     n_u_vars = 2 * m if shifted else m
 
@@ -1550,8 +1554,11 @@ def _milp_bound_projected_candidates(
                         ub[j] = pos_cap
         elif complementarity_tol is not None:
             for j in range(m):
-                if slack_s[j] > 0.0:
-                    ub[j] = complementarity_tol / slack_s[j]
+                if constraint_slack[j] > 0.0:
+                    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                        cap_j = (complementarity_tol / constraint_slack[j]) / v_scale[j]
+                    if np.isfinite(cap_j):
+                        ub[j] = float(cap_j)
 
         rows_i: List[int] = []
         cols_j: List[int] = []
@@ -1703,7 +1710,11 @@ def _milp_bound_projected_candidates(
                 entries, -float(r_base[i]) / rs_eq, -float(r_base[i]) / rs_eq
             )
 
-        if complementarity_tol is not None and np.any(slack_s > 0.0):
+        if (
+            complementarity_tol is not None
+            and np.all(np.isfinite(slack_s))
+            and np.any(slack_s > 0.0)
+        ):
             comp_rem = float(complementarity_tol) - float(comp_anchor)
             c_sc = max(
                 float(complementarity_tol),
@@ -1720,22 +1731,22 @@ def _milp_bound_projected_candidates(
                         comp_entries.append((m + j, -s_j))
             _add_row(comp_entries, -np.inf, comp_rem / c_sc)
 
-        if stationarity_tol is not None:
+        if stationarity_tol is not None and stationarity_tol > 0.0:
             cap_entries = []
-            cap_scale = (
-                stationarity_tol * stationarity_tol
-                if stationarity_tol > 1e-150
-                else 1.0
-            )
+            tol_f = float(stationarity_tol)
             for i in range(n):
                 if y_hi_idx[i] >= 0:
-                    cap_entries.append(
-                        (int(y_hi_idx[i]), (float(hi_diff[i]) ** 2) / cap_scale)
-                    )
+                    ratio_hi = float(hi_diff[i]) / tol_f
+                    if np.isfinite(ratio_hi):
+                        cap_entries.append(
+                            (int(y_hi_idx[i]), ratio_hi * ratio_hi)
+                        )
                 if y_lo_idx[i] >= 0:
-                    cap_entries.append(
-                        (int(y_lo_idx[i]), (float(lo_diff[i]) ** 2) / cap_scale)
-                    )
+                    ratio_lo = float(-lo_diff[i]) / tol_f
+                    if np.isfinite(ratio_lo):
+                        cap_entries.append(
+                            (int(y_lo_idx[i]), ratio_lo * ratio_lo)
+                        )
             if cap_entries:
                 _add_row(cap_entries, -np.inf, 1.0 + 1e-9)
 
@@ -1954,12 +1965,14 @@ def _fit_nonnegative_kkt_witness(
     # Solve the unconstrained minimum-stationarity witness first, then try to
     # reduce complementarity without worsening stationarity_norm.
     if stationarity_tol is None and complementarity_tol is not None:
+        x_mat = None if checked_bounds is None else checked_bounds[0]
+        bounds_mat = None if checked_bounds is None else checked_bounds[1]
         w_min = _fit_nonnegative_kkt_witness(
-            base_grad,
-            constraint_values,
-            constraint_grads,
-            x=x,
-            base_bounds=base_bounds,
+            grad,
+            values,
+            rows,
+            x=x_mat,
+            base_bounds=bounds_mat,
             active_tol=active_tol_f,
             stationarity_tol=None,
             complementarity_tol=None,
@@ -1972,11 +1985,11 @@ def _fit_nonnegative_kkt_witness(
         ):
             return w_min
         w_joint = _fit_nonnegative_kkt_witness(
-            base_grad,
-            constraint_values,
-            constraint_grads,
-            x=x,
-            base_bounds=base_bounds,
+            grad,
+            values,
+            rows,
+            x=x_mat,
+            base_bounds=bounds_mat,
             active_tol=active_tol_f,
             stationarity_tol=w_min.stationarity_norm,
             complementarity_tol=complementarity_tol,
@@ -4167,6 +4180,23 @@ def minimize_alm_sqp_hybrid(
             else:
                 surrogate_by_x[x_key] = None
         return phys
+
+    if (
+        base_bounds is not None
+        and not isinstance(base_bounds, (Bounds, list, tuple, str, bytes))
+        and not (hasattr(base_bounds, "lb") and hasattr(base_bounds, "ub"))
+    ):
+        try:
+            base_bounds = list(base_bounds)
+        except TypeError:
+            pass
+    if variable_scales is not None and not isinstance(
+        variable_scales, (np.ndarray, list, tuple, str, bytes)
+    ):
+        try:
+            variable_scales = list(variable_scales)
+        except TypeError:
+            pass
 
     alm_res = minimize_adaptive_alm(
         x0,
