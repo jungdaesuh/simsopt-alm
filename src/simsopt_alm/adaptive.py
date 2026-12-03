@@ -1107,6 +1107,7 @@ def _measure(
         "hard_complementarity_gap": hard_complementarity,
         "shift": shift,
         "surrogate_shift": surrogate_shift,
+        "smooth_signed": smooth_values,
         "surrogate_signed": surrogate_signed,
         "has_explicit_surrogate": bool(has_explicit_surrogate),
         "hard_signed": hard_signed,
@@ -1641,33 +1642,43 @@ def minimize_adaptive_alm(
             > settings.feasibility_tol
         ):
             return False
-        if (
-            measure_dict.get("has_explicit_surrogate", False)
-            and non_topological_indices.size > 0
-        ):
+        if non_topological_indices.size > 0:
+            smooth_active = measure_dict["smooth_signed"][non_topological_indices]
             surr_active = measure_dict["surrogate_signed"][non_topological_indices]
             hard_active = measure_dict["hard_signed"][non_topological_indices]
-            surr_shift_active = measure_dict["surrogate_shift"][
-                non_topological_indices
-            ]
-            if np.any(
-                (surr_shift_active > 0.0)
-                & (np.abs(surr_active - hard_active) > settings.feasibility_tol)
-            ):
-                return False
-            hard_comp_eff = (
-                measure_dict["solver_hard_complementarity_gap"] / fixed_reference
-                if use_scale_relative_tol
-                else measure_dict["solver_hard_complementarity_gap"]
-            )
-            if hard_comp_eff > settings.feasibility_tol:
-                return False
-            if (
-                not bool(np.any(active_margins > 0.0))
-                and measure_dict["hard_complementarity_gap"]
-                > settings.feasibility_tol
-            ):
-                return False
+            if np.any((smooth_active != hard_active) | (surr_active != hard_active)):
+                active_shift = np.maximum(
+                    measure_dict["shift"][non_topological_indices],
+                    measure_dict["surrogate_shift"][non_topological_indices],
+                )
+                if np.any(
+                    (active_shift > 0.0)
+                    & (
+                        np.maximum(
+                            np.abs(smooth_active - hard_active),
+                            np.abs(surr_active - hard_active),
+                        )
+                        > settings.feasibility_tol
+                    )
+                ):
+                    return False
+                hard_comp_eff = (
+                    measure_dict["solver_hard_complementarity_gap"] / fixed_reference
+                    if use_scale_relative_tol
+                    else measure_dict["solver_hard_complementarity_gap"]
+                )
+                if (
+                    hard_comp_eff > settings.feasibility_tol
+                    or measure_dict["solver_hard_complementarity_gap"]
+                    > settings.feasibility_tol
+                ):
+                    return False
+                if (
+                    not bool(np.any(active_margins > 0.0))
+                    and measure_dict["hard_complementarity_gap"]
+                    > settings.feasibility_tol
+                ):
+                    return False
         eff_mult_max = (
             None
             if settings.multiplier_max is None

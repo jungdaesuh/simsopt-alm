@@ -982,13 +982,15 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
     def test_hybrid_selects_margined_sqp_over_smooth_infeasible_alm(
         self,
     ) -> None:
-        # P2: ALM ignores its smooth violation while SQP drives it negative.
+        # P2: ALM stops at x=0.84 where hard+0.1<=0 but smooth+0.1>0; SQP
+        # drives smooth+0.1<=0 to x=0.75 where both channels agree.
         def physics(x):
-            hard = float(x[0] - 0.95)
+            smooth = float(x[0] - 0.85)
+            hard = smooth - 2.0 * max(0.0, float(x[0]) - 0.79)
             return ALMPhysics(
                 base_value=float((x[0] - 0.94) ** 2),
                 base_grad=np.array([2.0 * (x[0] - 0.94)]),
-                constraint_values=np.array([float(x[0] - 0.85)]),
+                constraint_values=np.array([smooth]),
                 constraint_grads=(np.array([1.0]),),
                 extras={
                     "hard_signed_constraint_values": np.array([hard]),
@@ -2206,6 +2208,54 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
                 self.assertLessEqual(w_r30.stationarity_norm, 7e-7)
                 self.assertLessEqual(w_r30.complementarity_gap, 3.03e-7)
 
+        # Codex R31-F03: 1e9-scale SVD iterative refinement eliminates last-ULP
+        # row-order dependence in both near-bound MILP and exact-bound paths.
+        g_r31 = 1e9 * np.array([-22.5, 17.25, 138.25])
+        cg_r31 = (
+            1e9 * np.array([14.0, -11.0, -24.0]),
+            1e9 * np.array([-26.0, 21.0, -27.0]),
+        )
+        cv_r31 = np.array([-8e-8, -8e-8])
+        for x_case, bounds_case in (
+            (np.array([4.1e-6, 2.8e-6, 5e-7]), [(0.0, None)] * 3),
+            (np.array([4.1e-6, 2.8e-6, 0.0]), [(None, None), (None, None), (0.0, None)]),
+        ):
+            for rev in (False, True):
+                cg = (cg_r31[1], cg_r31[0]) if rev else cg_r31
+                cv = cv_r31[::-1] if rev else cv_r31
+                w_r31 = nonnegative_kkt_witness(
+                    g_r31,
+                    cv,
+                    cg,
+                    x=x_case,
+                    base_bounds=bounds_case,
+                    stationarity_tol=7e-7,
+                    complementarity_tol=3.03e-7,
+                )
+                self.assertLessEqual(w_r31.stationarity_norm, 7e-7)
+                self.assertLessEqual(w_r31.complementarity_gap, 3.03e-7)
+                r_s31 = minimize_boxed_sqp(
+                    x_case,
+                    ["c0", "c1"],
+                    lambda x, cg=cg, cv=cv, xc=x_case: ALMPhysics(
+                        base_value=float(1.0 + np.dot(g_r31, x - xc)),
+                        base_grad=g_r31.copy(),
+                        constraint_values=cv
+                        + np.array([float(np.dot(row, x - xc)) for row in cg]),
+                        constraint_grads=cg,
+                    ),
+                    SQPSettings(
+                        max_outer_steps=1,
+                        max_physics_evals=1,
+                        feasibility_tol=3.03e-7,
+                        stationarity_tol=7e-7,
+                        dynamic_objective_scale=False,
+                        global_step_box=None,
+                    ),
+                    base_bounds=bounds_case,
+                )
+                self.assertTrue(r_s31.success, (rev, r_s31.message))
+
     def test_sqp_and_hybrid_enforce_signal_mismatch_and_scalar_bounds(self) -> None:
         # Codex R29-F02: SQP and hybrid must refuse convergence when explicit
         # surrogate/hard channels disagree on a positive-multiplier row.
@@ -2294,6 +2344,87 @@ class KKTWitnessAndHybridRegressionTests(unittest.TestCase):
         )
         self.assertFalse(r_hb_loose.success)
         self.assertNotEqual(r_hb_loose.termination_reason, "converged")
+
+        # Codex R31-F01: hybrid must enforce shifted hard complementarity with
+        # positive margins both with and without polish.
+        for bud in (10, 20):
+            r_hm = minimize_alm_sqp_hybrid(
+                np.array([0.0]),
+                ["c"],
+                hard_comp_phys,
+                alm_settings=AdaptiveALMSettings(
+                    feasibility_tol=1e-4, max_outer_iterations=4
+                ),
+                sqp_settings=SQPSettings(feasibility_tol=1e-6),
+                alm_eval_fraction=1.0,
+                max_physics_evals=bud,
+                constraint_margins=[1e-8],
+            )
+            self.assertFalse(r_hm.success)
+            self.assertNotEqual(r_hm.termination_reason, "converged")
+
+        # Codex R31-F02: direct SQP must enforce hard complementarity even when
+        # the redundant surrogate_signed_constraint_values extra is omitted.
+        def hard_only_phys(x: np.ndarray) -> ALMPhysics:
+            v = float(x[0])
+            surr = np.array([-v - 1e-9])
+            hard = np.array([-v - 1e-7])
+            return ALMPhysics(
+                base_value=1.0 + 100.0 * v,
+                base_grad=np.array([100.0]),
+                constraint_values=surr,
+                constraint_grads=(np.array([-1.0]),),
+                extras={
+                    "hard_signed_constraint_values": hard,
+                    "hard_violation_values": np.maximum(hard, 0.0),
+                    "hard_dual_update_values": hard,
+                },
+            )
+
+        r_sqp_no_surr = minimize_boxed_sqp(
+            np.array([0.0]), ["c"], hard_only_phys, SQPSettings(max_outer_steps=2)
+        )
+        self.assertFalse(r_sqp_no_surr.success)
+        self.assertNotEqual(r_sqp_no_surr.termination_reason, "converged")
+
+        # Self-audit: surrogate == hard while smooth != hard must also be gated.
+        def surr_eq_hard_phys(x: np.ndarray) -> ALMPhysics:
+            v = float(x[0])
+            smooth = np.array([-v - 1e-9])
+            hard = np.array([-v - 1e-7])
+            return ALMPhysics(
+                base_value=1.0 + 100.0 * v,
+                base_grad=np.array([100.0]),
+                constraint_values=smooth,
+                constraint_grads=(np.array([-1.0]),),
+                extras={
+                    "hard_signed_constraint_values": hard,
+                    "hard_violation_values": np.maximum(hard, 0.0),
+                    "surrogate_signed_constraint_values": hard,
+                    "hard_dual_update_values": hard,
+                },
+            )
+
+        r_sqp_sh = minimize_boxed_sqp(
+            np.array([0.0]), ["c"], surr_eq_hard_phys, SQPSettings(max_outer_steps=2)
+        )
+        self.assertFalse(r_sqp_sh.success)
+        self.assertNotEqual(r_sqp_sh.termination_reason, "converged")
+        for bud in (10, 20):
+            r_hyb_sh = minimize_alm_sqp_hybrid(
+                np.array([0.0]),
+                ["c"],
+                surr_eq_hard_phys,
+                alm_settings=AdaptiveALMSettings(
+                    feasibility_tol=1e-4, max_outer_iterations=4
+                ),
+                sqp_settings=SQPSettings(feasibility_tol=1e-6),
+                alm_eval_fraction=1.0,
+                max_physics_evals=bud,
+                constraint_margins=[1e-8],
+            )
+            self.assertFalse(r_hyb_sh.success)
+            self.assertNotEqual(r_hyb_sh.termination_reason, "converged")
 
         # Codex R29-F03: scalar SciPy Bounds(-1, 1) and None endpoints work for multi-DOF.
         def quad2(x: np.ndarray) -> ALMPhysics:

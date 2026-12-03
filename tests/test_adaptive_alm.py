@@ -1312,6 +1312,50 @@ class AdaptiveHardeningTests(unittest.TestCase):
         self.assertFalse(r_hc.success)
         self.assertNotEqual(r_hc.termination_reason, "converged")
 
+        # Codex R31-F02: omitting redundant surrogate_signed_constraint_values
+        # must still enforce hard-channel complementarity.
+        r_hc_no_surr = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["c"],
+            lambda x: ALMPhysics(
+                1.0 + 100.0 * float(x[0]),
+                np.array([100.0]),
+                np.array([-float(x[0]) - 1e-9]),
+                (np.array([-1.0]),),
+                extras={
+                    "hard_signed_constraint_values": [-float(x[0]) - 1e-7],
+                    "hard_violation_values": [max(-float(x[0]) - 1e-7, 0.0)],
+                    "hard_dual_update_values": [-float(x[0]) - 1e-7],
+                },
+            ),
+            AdaptiveALMSettings(max_outer_iterations=1),
+            initial_multipliers=np.array([100.0]),
+        )
+        self.assertFalse(r_hc_no_surr.success)
+        self.assertNotEqual(r_hc_no_surr.termination_reason, "converged")
+
+        # Self-audit: surrogate == hard while smooth != hard must also be gated.
+        r_hc_surr_eq_hard = minimize_adaptive_alm(
+            np.array([0.0]),
+            ["c"],
+            lambda x: ALMPhysics(
+                1.0 + 100.0 * float(x[0]),
+                np.array([100.0]),
+                np.array([-float(x[0]) - 1e-9]),
+                (np.array([-1.0]),),
+                extras={
+                    "hard_signed_constraint_values": [-float(x[0]) - 1e-7],
+                    "hard_violation_values": [max(-float(x[0]) - 1e-7, 0.0)],
+                    "surrogate_signed_constraint_values": [-float(x[0]) - 1e-7],
+                    "hard_dual_update_values": [-float(x[0]) - 1e-7],
+                },
+            ),
+            AdaptiveALMSettings(max_outer_iterations=1),
+            initial_multipliers=np.array([100.0]),
+        )
+        self.assertFalse(r_hc_surr_eq_hard.success)
+        self.assertNotEqual(r_hc_surr_eq_hard.termination_reason, "converged")
+
         with self.assertRaises(ValueError):
             minimize_adaptive_alm(
                 np.array([0.0]),
