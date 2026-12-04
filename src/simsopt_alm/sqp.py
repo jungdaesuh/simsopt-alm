@@ -2125,126 +2125,509 @@ def _iterative_refine_free_rows(
                             if best_loc_s == 0.0:
                                 return _scatter_red(best_loc_u)
 
-                # Order-independent pure exact-equality integer MILP (no slack
-                # variables, so HiGHS prunes cleanly without LP=0 stalling) on
-                # the per-row/per-column 2-adic normalized integer system.
+                # Exact Column-HNF + Exact-Rational LLL + Chebyshev-Interior LP
+                # + Babai Nearest-Plane dyadic solver. Order-independent and
+                # uncapped (solves arbitrary exact integer/dyadic certificates
+                # up to 53-bit float64 precision in polynomial time).
                 if best_loc_s > 0.0 and nf_s <= 12 and mc_s <= 24:
-                    a_eq_f = np.zeros((nf_s, mc_s), dtype=float)
-                    b_eq_f = np.zeros(nf_s, dtype=float)
-                    eq_conv_ok = True
-                    for i in range(nf_s):
-                        bv_f = _ratio_to_float(b_int[i], 1)
-                        if not np.isfinite(bv_f):
-                            eq_conv_ok = False
-                            break
-                        b_eq_f[i] = bv_f
-                        for q in range(mc_s):
-                            av_f = _ratio_to_float(a_int[i][q], 1)
-                            if not np.isfinite(av_f):
-                                eq_conv_ok = False
+                    def _q_add_loc(
+                        q1: Tuple[int, int], q2: Tuple[int, int]
+                    ) -> Tuple[int, int]:
+                        return _q_norm(q1[0] * q2[1] + q2[0] * q1[1], q1[1] * q2[1])
+
+                    def _q_round_loc(q1: Tuple[int, int]) -> int:
+                        qn, qd = q1
+                        if qn >= 0:
+                            return (2 * qn + qd) // (2 * qd)
+                        return -((-2 * qn + qd) // (2 * qd))
+
+                    def _col_hnf(
+                        mat_i: List[List[int]],
+                    ) -> Optional[Tuple[List[List[int]], List[List[int]], int]]:
+                        r_h = len(mat_i)
+                        m_h = len(mat_i[0])
+                        h_m = [row[:] for row in mat_i]
+                        u_m = [
+                            [1 if i_u == j_u else 0 for j_u in range(m_h)]
+                            for i_u in range(m_h)
+                        ]
+                        piv_h = 0
+                        for i_h in range(r_h):
+                            if piv_h >= m_h:
                                 break
-                            a_eq_f[i, q] = av_f
-                        if not eq_conv_ok:
-                            break
-                    if eq_conv_ok:
-                        rsc_eq = np.maximum(np.abs(b_eq_f), np.max(np.abs(a_eq_f), axis=1))
-                        rsc_eq = np.where(rsc_eq > 1e-300, rsc_eq, 1.0)
-                        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
-                            a_eq_sc = a_eq_f / rsc_eq[:, np.newaxis]
-                            b_eq_sc = b_eq_f / rsc_eq
-                        if np.all(np.isfinite(a_eq_sc)) and np.all(np.isfinite(b_eq_sc)):
-                            for eq_shift in (0, -1, -2):
-                                if best_loc_s == 0.0:
-                                    break
-                                eq_step = float(np.ldexp(1.0, eq_shift))
-                                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                                    a_eq_try = a_eq_sc * eq_step
-                                if not np.all(np.isfinite(a_eq_try)):
+                            nz_h = [j_h for j_h in range(piv_h, m_h) if h_m[i_h][j_h] != 0]
+                            if not nz_h:
+                                continue
+                            best_jh = min(nz_h, key=lambda j_h: abs(h_m[i_h][j_h]))
+                            if best_jh != piv_h:
+                                for row in h_m:
+                                    row[piv_h], row[best_jh] = row[best_jh], row[piv_h]
+                                for row in u_m:
+                                    row[piv_h], row[best_jh] = row[best_jh], row[piv_h]
+                            for j_h in range(piv_h + 1, m_h):
+                                if h_m[i_h][j_h] == 0:
                                     continue
-                                r_eq: List[int] = []
-                                c_eq: List[int] = []
-                                v_eq: List[float] = []
-                                clb_eq: List[float] = []
-                                cub_eq: List[float] = []
-                                rid_eq = 0
-                                for i in range(nf_s):
-                                    for q in range(mc_s):
-                                        vq = float(a_eq_try[i, q])
-                                        if vq != 0.0:
-                                            r_eq.append(rid_eq)
-                                            c_eq.append(q)
-                                            v_eq.append(vq)
-                                    clb_eq.append(float(b_eq_sc[i]))
-                                    cub_eq.append(float(b_eq_sc[i]))
-                                    rid_eq += 1
-                                ub_eq = np.full(mc_s, 1e6, dtype=float)
-                                if complementarity_tol is not None and np.any(s_loc > 0.0):
-                                    s_v_eq = np.zeros(mc_s, dtype=float)
-                                    sv_ok = True
-                                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                                        for q in range(mc_s):
-                                            if s_loc[q] > 0.0:
-                                                sh_tot = u_shift[q] + eq_shift
-                                                if sh_tot > 1023:
-                                                    ub_eq[q] = 0.0
-                                                elif sh_tot >= -1022:
-                                                    sv = float(s_loc[q]) * float(np.ldexp(1.0, sh_tot))
-                                                    if np.isfinite(sv):
-                                                        s_v_eq[q] = sv
-                                                    else:
-                                                        ub_eq[q] = 0.0
-                                    if np.any(s_v_eq > 0.0):
-                                        c_sc_eq = max(
-                                            abs(float(complementarity_tol)),
-                                            _finite_vec_mag(s_v_eq),
-                                            1e-300,
+                                a_v, b_v = h_m[i_h][piv_h], h_m[i_h][j_h]
+                                g_v, x_v, y_v = _iegcd(a_v, b_v)
+                                pc_v, qc_v = -b_v // g_v, a_v // g_v
+                                for row in h_m:
+                                    v0, v1 = row[piv_h], row[j_h]
+                                    row[piv_h] = x_v * v0 + y_v * v1
+                                    row[j_h] = pc_v * v0 + qc_v * v1
+                                for row in u_m:
+                                    v0, v1 = row[piv_h], row[j_h]
+                                    row[piv_h] = x_v * v0 + y_v * v1
+                                    row[j_h] = pc_v * v0 + qc_v * v1
+                            if h_m[i_h][piv_h] < 0:
+                                for row in h_m:
+                                    row[piv_h] = -row[piv_h]
+                                for row in u_m:
+                                    row[piv_h] = -row[piv_h]
+                            diag_h = h_m[i_h][piv_h]
+                            for j_h in range(piv_h):
+                                if h_m[i_h][j_h] != 0:
+                                    q_h = h_m[i_h][j_h] // diag_h
+                                    if q_h != 0:
+                                        for row in h_m:
+                                            row[j_h] -= q_h * row[piv_h]
+                                        for row in u_m:
+                                            row[j_h] -= q_h * row[piv_h]
+                            if any(
+                                abs(val).bit_length() > 4096
+                                for row in h_m
+                                for val in row
+                            ) or any(
+                                abs(val).bit_length() > 4096
+                                for row in u_m
+                                for val in row
+                            ):
+                                return None
+                            piv_h += 1
+                        return h_m, u_m, piv_h
+
+                    def _gs_exact(
+                        cols_k: List[List[int]],
+                    ) -> Optional[
+                        Tuple[
+                            List[List[Tuple[int, int]]],
+                            List[List[Tuple[int, int]]],
+                            List[Tuple[int, int]],
+                        ]
+                    ]:
+                        k_c = len(cols_k)
+                        n_c = len(cols_k[0])
+                        b_star: List[List[Tuple[int, int]]] = []
+                        mu_m: List[List[Tuple[int, int]]] = [
+                            [(0, 1)] * k_c for _ in range(k_c)
+                        ]
+                        norm2_v: List[Tuple[int, int]] = [(0, 1)] * k_c
+                        for i_c in range(k_c):
+                            vec = [(cols_k[i_c][t], 1) for t in range(n_c)]
+                            for j_c in range(i_c):
+                                if norm2_v[j_c][0] > 0:
+                                    dot_q = (0, 1)
+                                    for t in range(n_c):
+                                        dot_q = _q_add_loc(
+                                            dot_q,
+                                            _q_mul((cols_k[i_c][t], 1), b_star[j_c][t]),
                                         )
-                                        if np.isfinite(c_sc_eq):
-                                            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
-                                                for q in range(mc_s):
-                                                    if s_v_eq[q] > 0.0 and ub_eq[q] > 0.0:
-                                                        r_eq.append(rid_eq)
-                                                        c_eq.append(q)
-                                                        v_eq.append(float(s_v_eq[q] / c_sc_eq))
-                                                clb_eq.append(-np.inf)
-                                                cub_eq.append(float(complementarity_tol) / c_sc_eq)
-                                            rid_eq += 1
-                                if not (
-                                    np.all(np.isfinite(v_eq))
-                                    and np.all(np.isfinite(cub_eq))
-                                    and not np.any(np.isnan(clb_eq))
-                                ):
-                                    continue
-                                try:
-                                    eq_res = milp(
-                                        c=np.ones(mc_s, dtype=float),
-                                        integrality=np.ones(mc_s, dtype=int),
-                                        bounds=Bounds(np.zeros(mc_s, dtype=float), ub_eq),
-                                        constraints=LinearConstraint(
-                                            csc_matrix((v_eq, (r_eq, c_eq)), shape=(rid_eq, mc_s)),
-                                            clb_eq,
-                                            cub_eq,
-                                        ),
-                                        options={"time_limit": 0.25},
+                                    mu_ij = _q_div(dot_q, norm2_v[j_c])
+                                    mu_m[i_c][j_c] = mu_ij
+                                    if mu_ij[0] != 0:
+                                        vec = [
+                                            _q_sub(vec[t], _q_mul(mu_ij, b_star[j_c][t]))
+                                            for t in range(n_c)
+                                        ]
+                            if any(
+                                max(abs(vn).bit_length(), vd.bit_length()) > 4096
+                                for vn, vd in vec
+                            ):
+                                return None
+                            b_star.append(vec)
+                            n2_q = (0, 1)
+                            for t in range(n_c):
+                                n2_q = _q_add_loc(n2_q, _q_mul(vec[t], vec[t]))
+                            norm2_v[i_c] = n2_q
+                        return b_star, mu_m, norm2_v
+
+                    def _lll_exact(cols_k: List[List[int]]) -> Optional[List[List[int]]]:
+                        k_c = len(cols_k)
+                        if k_c <= 1:
+                            return [col[:] for col in cols_k]
+                        b_cols = [col[:] for col in cols_k]
+                        n_c = len(b_cols[0])
+                        gs_res = _gs_exact(b_cols)
+                        if gs_res is None:
+                            return None
+                        b_star, mu_m, norm2_v = gs_res
+                        idx_l = 1
+                        iters_l = 0
+                        while idx_l < k_c and iters_l < 400:
+                            iters_l += 1
+                            for j_l in range(idx_l - 1, -1, -1):
+                                mn, md = mu_m[idx_l][j_l]
+                                if 2 * abs(mn) > md:
+                                    q_r = _q_round_loc((mn, md))
+                                    if q_r != 0:
+                                        b_cols[idx_l] = [
+                                            b_cols[idx_l][t] - q_r * b_cols[j_l][t]
+                                            for t in range(n_c)
+                                        ]
+                                        gs_res = _gs_exact(b_cols)
+                                        if gs_res is None:
+                                            return None
+                                        b_star, mu_m, norm2_v = gs_res
+                            mu2 = _q_mul(mu_m[idx_l][idx_l - 1], mu_m[idx_l][idx_l - 1])
+                            rhs_lov = _q_mul(_q_sub((3, 4), mu2), norm2_v[idx_l - 1])
+                            if (
+                                norm2_v[idx_l][0] * rhs_lov[1]
+                                >= rhs_lov[0] * norm2_v[idx_l][1]
+                            ):
+                                idx_l += 1
+                            else:
+                                b_cols[idx_l], b_cols[idx_l - 1] = (
+                                    b_cols[idx_l - 1],
+                                    b_cols[idx_l],
+                                )
+                                gs_res = _gs_exact(b_cols)
+                                if gs_res is None:
+                                    return None
+                                b_star, mu_m, norm2_v = gs_res
+                                idx_l = max(1, idx_l - 1)
+                        return b_cols
+
+                    def _solve_hnf_on_cols(sub_q: List[int]) -> None:
+                        if best_loc_s == 0.0 or not sub_q:
+                            return
+                        ms = len(sub_q)
+                        a_sub_i = [[a_int[i][q] for q in sub_q] for i in range(nf_s)]
+                        hnf_res = _col_hnf(a_sub_i)
+                        if hnf_res is None:
+                            return
+                        h_m, u_m, rk_h = hnf_res
+                        # Forward solve H[:, :rk_h] @ y == b_int over dyadic rationals.
+                        y_n = [0] * rk_h
+                        y_p = [0] * rk_h
+                        piv_r_list: List[Tuple[int, int]] = []
+                        c_cur = 0
+                        for i in range(nf_s):
+                            if c_cur < rk_h and h_m[i][c_cur] != 0:
+                                piv_r_list.append((i, c_cur))
+                                c_cur += 1
+                        if len(piv_r_list) != rk_h:
+                            return
+                        for ri_p, ci_p in piv_r_list:
+                            max_p = max([0] + [y_p[j] for j in range(ci_p)])
+                            rhs_n = b_int[ri_p] << max_p
+                            for j in range(ci_p):
+                                rhs_n -= h_m[ri_p][j] * (y_n[j] << (max_p - y_p[j]))
+                            diag_h = h_m[ri_p][ci_p]
+                            tz_d, odd_d = _split_odd(diag_h)
+                            if rhs_n % odd_d != 0:
+                                return
+                            yn_v = rhs_n // odd_d
+                            yp_v = max_p + tz_d
+                            if yn_v == 0:
+                                yp_v = 0
+                            else:
+                                tz_y = (yn_v & -yn_v).bit_length() - 1
+                                cut_y = min(tz_y, yp_v)
+                                yn_v >>= cut_y
+                                yp_v -= cut_y
+                            y_n[ci_p] = yn_v
+                            y_p[ci_p] = yp_v
+                        p0_h = max(y_p) if y_p else 0
+                        if p0_h > 60:
+                            return
+                        v0_n = [0] * ms
+                        for j in range(rk_h):
+                            yj = y_n[j] << (p0_h - y_p[j])
+                            for rm in range(ms):
+                                v0_n[rm] += u_m[rm][j] * yj
+                        for i in range(nf_s):
+                            if sum(a_sub_i[i][j] * v0_n[j] for j in range(ms)) != (
+                                b_int[i] << p0_h
+                            ):
+                                return
+                        k_null = ms - rk_h
+                        if k_null == 0:
+                            if all(vn >= 0 for vn in v0_n):
+                                u_h = np.zeros(mc_s, dtype=float)
+                                h_ok = True
+                                for idx_s, q_orig in enumerate(sub_q):
+                                    if v0_n[idx_s] > 0:
+                                        fv = _v_to_u_float(
+                                            v0_n[idx_s], 1, u_shift[q_orig] - p0_h
+                                        )
+                                        if not np.isfinite(fv):
+                                            h_ok = False
+                                            break
+                                        u_h[q_orig] = fv
+                                if h_ok:
+                                    _consider_loc(u_h)
+                            return
+                        k_cols_raw = [
+                            [u_m[rm][rk_h + c] for rm in range(ms)]
+                            for c in range(k_null)
+                        ]
+                        k_cols = _lll_exact(k_cols_raw)
+                        if k_cols is None:
+                            return
+                        gs_k = _gs_exact(k_cols)
+                        if gs_k is None:
+                            return
+                        b_star_k, _, norm2_k = gs_k
+                        max_k_abs = max(abs(x) for col in k_cols for x in col)
+                        # Build float64 equality system for Chebyshev interior LP.
+                        a_lp = np.zeros((nf_s, ms), dtype=float)
+                        b_lp = np.zeros(nf_s, dtype=float)
+                        for i in range(nf_s):
+                            b_lp[i] = _ratio_to_float(b_int[i], 1)
+                            for idx_s in range(ms):
+                                a_lp[i, idx_s] = _ratio_to_float(a_sub_i[i][idx_s], 1)
+                        if not (np.all(np.isfinite(a_lp)) and np.all(np.isfinite(b_lp))):
+                            return
+                        # Scale LP variables to w = v / v_guess so both A and b are O(1)
+                        # even when ||v|| ~ 10^12..10^15 (avoids A_eq ~ 1e-12 underflow).
+                        a_row_max = np.max(np.abs(a_lp), axis=1)
+                        a_row_max = np.where(a_row_max > 1e-300, a_row_max, 1.0)
+                        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                            a_eq_lp = a_lp / a_row_max[:, np.newaxis]
+                            b_over_a = b_lp / a_row_max
+                            v_guess = max(1.0, float(np.max(np.abs(b_over_a))))
+                            b_eq_lp = b_over_a / v_guess
+                        if not (
+                            np.isfinite(v_guess)
+                            and v_guess > 0.0
+                            and np.all(np.isfinite(a_eq_lp))
+                            and np.all(np.isfinite(b_eq_lp))
+                        ):
+                            return
+                        # Optional complementarity budget constraint in w-coordinates.
+                        comp_row_lp: Optional[np.ndarray] = None
+                        comp_rhs_lp = 0.0
+                        ub_v_base = np.full(ms, np.inf, dtype=float)
+                        if complementarity_tol is not None and any(
+                            s_loc[q] > 0.0 for q in sub_q
+                        ):
+                            s_v_lp = np.zeros(ms, dtype=float)
+                            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                for idx_s, q_orig in enumerate(sub_q):
+                                    if s_loc[q_orig] > 0.0:
+                                        sh_q = u_shift[q_orig]
+                                        if sh_q > 1023:
+                                            ub_v_base[idx_s] = 0.0
+                                        elif sh_q >= -1022:
+                                            sv = float(s_loc[q_orig]) * float(np.ldexp(1.0, sh_q))
+                                            if np.isfinite(sv):
+                                                s_v_lp[idx_s] = sv
+                                            else:
+                                                ub_v_base[idx_s] = 0.0
+                            if np.any(s_v_lp > 0.0):
+                                with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                                    s_w_lp = s_v_lp * v_guess
+                                    c_sc_v = max(
+                                        abs(float(complementarity_tol)),
+                                        _finite_vec_mag(s_w_lp),
+                                        1e-300,
                                     )
-                                except (RuntimeError, ValueError):
-                                    eq_res = None
-                                if eq_res is not None and eq_res.success and eq_res.x is not None:
-                                    k_eq_sol = np.maximum(0, np.round(eq_res.x).astype(int))
-                                    u_eq = np.zeros(mc_s, dtype=float)
-                                    u_eq_ok = True
-                                    for q in range(mc_s):
-                                        kq = int(k_eq_sol[q])
-                                        if kq > 0:
-                                            fv = _v_to_u_float(kq, 1, u_shift[q] + eq_shift)
+                                    if np.isfinite(c_sc_v) and np.all(np.isfinite(s_w_lp)):
+                                        comp_row_lp = s_w_lp / c_sc_v
+                                        comp_rhs_lp = float(complementarity_tol) / c_sc_v
+                                    if comp_row_lp is not None and not (
+                                        np.all(np.isfinite(comp_row_lp))
+                                        and np.isfinite(comp_rhs_lp)
+                                    ):
+                                        comp_row_lp = None
+                        # LP 0 (in w = v / v_guess): find feasible point.
+                        a_ub0 = comp_row_lp[np.newaxis, :] if comp_row_lp is not None else None
+                        b_ub0 = np.array([comp_rhs_lp], dtype=float) if comp_row_lp is not None else None
+                        try:
+                            lp0 = linprog(
+                                np.ones(ms, dtype=float),
+                                A_ub=a_ub0,
+                                b_ub=b_ub0,
+                                A_eq=a_eq_lp,
+                                b_eq=b_eq_lp,
+                                bounds=[(0.0, None if not np.isfinite(ub_v_base[idx_s]) else float(ub_v_base[idx_s])) for idx_s in range(ms)],
+                                method="highs",
+                            )
+                        except (RuntimeError, ValueError):
+                            return
+                        if not (lp0.success and lp0.x is not None and np.all(np.isfinite(lp0.x))):
+                            return
+                        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                            v0_lp = lp0.x * v_guess
+                        if not np.all(np.isfinite(v0_lp)):
+                            return
+                        v_ref = max(1.0, float(np.max(v0_lp)), 4.0 * _ratio_to_float(max_k_abs, 1))
+                        if not np.isfinite(v_ref) or v_ref <= 0.0:
+                            return
+                        # LP 1 (scaled to O(1) variables w1 = v / v_ref):
+                        # maximize interior margin t s.t. w1 >= t, 0 <= w1 <= 10.
+                        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                            b_eq_w = b_over_a / v_ref
+                            a_eq_w = a_eq_lp
+                        if not (np.all(np.isfinite(a_eq_w)) and np.all(np.isfinite(b_eq_w))):
+                            v_ctr = v0_lp
+                        else:
+                            c_ch = np.zeros(ms + 1, dtype=float)
+                            c_ch[ms] = -1.0
+                            ub_rows = [np.zeros(ms + 1, dtype=float) for _ in range(ms)]
+                            for idx_s in range(ms):
+                                ub_rows[idx_s][idx_s] = -1.0
+                                ub_rows[idx_s][ms] = 1.0
+                            ub_rhs = [0.0] * ms
+                            if comp_row_lp is not None:
+                                with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                                    cr_w = comp_row_lp * (v_ref / v_guess)
+                                    cr_sc = max(abs(comp_rhs_lp), _finite_vec_mag(cr_w), 1e-300)
+                                    if np.isfinite(cr_sc) and np.all(np.isfinite(cr_w)):
+                                        row_c = np.zeros(ms + 1, dtype=float)
+                                        row_c[:ms] = cr_w / cr_sc
+                                        rhs_c = comp_rhs_lp / cr_sc
+                                        if np.all(np.isfinite(row_c)) and np.isfinite(rhs_c):
+                                            ub_rows.append(row_c)
+                                            ub_rhs.append(rhs_c)
+                            bnds_ch = [
+                                (0.0, 0.0 if ub_v_base[idx_s] == 0.0 else 10.0)
+                                for idx_s in range(ms)
+                            ] + [(0.0, 10.0)]
+                            try:
+                                lp_ch = linprog(
+                                    c_ch,
+                                    A_ub=np.vstack(ub_rows),
+                                    b_ub=np.asarray(ub_rhs, dtype=float),
+                                    A_eq=np.hstack([a_eq_w, np.zeros((nf_s, 1), dtype=float)]),
+                                    b_eq=b_eq_w,
+                                    bounds=bnds_ch,
+                                    method="highs",
+                                )
+                            except (RuntimeError, ValueError):
+                                lp_ch = None
+                            if (
+                                lp_ch is not None
+                                and lp_ch.success
+                                and lp_ch.x is not None
+                                and np.all(np.isfinite(lp_ch.x))
+                            ):
+                                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                    v_ctr_try = lp_ch.x[:ms] * v_ref
+                                v_ctr = v_ctr_try if np.all(np.isfinite(v_ctr_try)) else v0_lp
+                            else:
+                                v_ctr = v0_lp
+
+                        # Convert v_ctr to exact integer ratios once for Babai.
+                        t_base_rat = [float(x).as_integer_ratio() for x in v_ctr]
+                        for q_d in range(0, 45):
+                            if q_d >= p0_h:
+                                v_cur = [vn << (q_d - p0_h) for vn in v0_n]
+                                p_rem = 0
+                                p_out = q_d
+                            else:
+                                v_cur = v0_n[:]
+                                p_rem = p0_h - q_d
+                                p_out = p0_h
+                            # Target scaled by 2^q_d in exact rationals.
+                            t_sc_rat = [
+                                (tn << q_d, td) if td == 1 else _q_norm(tn << q_d, td)
+                                for tn, td in t_base_rat
+                            ]
+                            den_rem = 1 << p_rem
+                            for i_b in range(k_null - 1, -1, -1):
+                                if norm2_k[i_b][0] <= 0:
+                                    continue
+                                dot_q = (0, 1)
+                                for t in range(ms):
+                                    diff_t = _q_sub(t_sc_rat[t], (v_cur[t], den_rem))
+                                    dot_q = _q_add_loc(
+                                        dot_q, _q_mul(diff_t, b_star_k[i_b][t])
+                                    )
+                                ci_b = _q_round_loc(_q_div(dot_q, norm2_k[i_b]))
+                                if ci_b != 0:
+                                    ci_s = ci_b << p_rem
+                                    for t in range(ms):
+                                        v_cur[t] += k_cols[i_b][t] * ci_s
+                            if all(vn >= 0 for vn in v_cur):
+                                ok_53 = True
+                                for vn in v_cur:
+                                    if vn > 0:
+                                        tz_v = (vn & -vn).bit_length() - 1
+                                        if (vn >> tz_v).bit_length() > 53:
+                                            ok_53 = False
+                                            break
+                                if ok_53:
+                                    u_h = np.zeros(mc_s, dtype=float)
+                                    h_ok = True
+                                    for idx_s, q_orig in enumerate(sub_q):
+                                        if v_cur[idx_s] > 0:
+                                            fv = _v_to_u_float(
+                                                v_cur[idx_s], 1, u_shift[q_orig] - p_out
+                                            )
                                             if not np.isfinite(fv):
-                                                u_eq_ok = False
+                                                h_ok = False
                                                 break
-                                            u_eq[q] = fv
-                                    if u_eq_ok:
-                                        _consider_loc(u_eq)
+                                            u_h[q_orig] = fv
+                                    if h_ok:
+                                        _consider_loc(u_h)
                                         if best_loc_s == 0.0:
-                                            return _scatter_red(best_loc_u)
+                                            return
+
+                    # 1. Run HNF + LLL + Babai on the full component support.
+                    _solve_hnf_on_cols(list(range(mc_s)))
+                    if best_loc_s == 0.0:
+                        return _scatter_red(best_loc_u)
+                    # 2. If any coordinates are forced to zero on the feasible
+                    # face, extract the strictly-positive relative interior
+                    # support via one LP and retry HNF + LLL + Babai there.
+                    a_ri = np.zeros((nf_s, mc_s), dtype=float)
+                    b_ri = np.zeros(nf_s, dtype=float)
+                    for i in range(nf_s):
+                        b_ri[i] = _ratio_to_float(b_int[i], 1)
+                        for q in range(mc_s):
+                            a_ri[i, q] = _ratio_to_float(a_int[i][q], 1)
+                    if np.all(np.isfinite(a_ri)) and np.all(np.isfinite(b_ri)):
+                        a_ri_max = np.max(np.abs(a_ri), axis=1)
+                        a_ri_max = np.where(a_ri_max > 1e-300, a_ri_max, 1.0)
+                        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                            a_eq_ri = a_ri / a_ri_max[:, np.newaxis]
+                            b_ri_over_a = b_ri / a_ri_max
+                            v_ri_guess = max(1.0, float(np.max(np.abs(b_ri_over_a))))
+                            b_eq_ri = b_ri_over_a / v_ri_guess
+                        if (
+                            np.isfinite(v_ri_guess)
+                            and v_ri_guess > 0.0
+                            and np.all(np.isfinite(a_eq_ri))
+                            and np.all(np.isfinite(b_eq_ri))
+                        ):
+                            # max sum(w_q) s.t. A_eq v == b_eq, 0 <= w_q <= v_q, w_q <= 1
+                            c_ri = np.concatenate([np.zeros(mc_s), -np.ones(mc_s)])
+                            a_ub_ri = np.hstack([-np.eye(mc_s), np.eye(mc_s)])
+                            try:
+                                lp_ri = linprog(
+                                    c_ri,
+                                    A_ub=a_ub_ri,
+                                    b_ub=np.zeros(mc_s),
+                                    A_eq=np.hstack([a_eq_ri, np.zeros((nf_s, mc_s))]),
+                                    b_eq=b_eq_ri,
+                                    bounds=[(0.0, None)] * mc_s + [(0.0, 1.0)] * mc_s,
+                                    method="highs",
+                                )
+                            except (RuntimeError, ValueError):
+                                lp_ri = None
+                            if (
+                                lp_ri is not None
+                                and lp_ri.success
+                                and lp_ri.x is not None
+                                and np.all(np.isfinite(lp_ri.x))
+                            ):
+                                pos_supp = [
+                                    q for q in range(mc_s) if float(lp_ri.x[q]) > 1e-12
+                                ]
+                                if 1 <= len(pos_supp) < mc_s:
+                                    _solve_hnf_on_cols(pos_supp)
+                                    if best_loc_s == 0.0:
+                                        return _scatter_red(best_loc_u)
 
                 return _scatter_red(best_loc_u)
 

@@ -417,6 +417,25 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
                 stationarity_tol=1e-6, complementarity_tol=1e-6,
             )
             self.assertLessEqual(w_b.stationarity_norm, 1e-6)
+            # Large-integer (10^7) and binary-fraction (1/8) coupled cones.
+            for g_cd in (
+                np.array([187873889938.0, 14845769594.0, -109821746108.0]),
+                np.array([1579087.75, -1253717.5, -1543891.625]),
+            ):
+                w_cd = nonnegative_kkt_witness(
+                    s100 * g_cd, np.zeros(6), s100 * rows_b,
+                    stationarity_tol=1e-6, complementarity_tol=1e-6,
+                )
+                self.assertLessEqual(w_cd.stationarity_norm, 1e-6)
+            g_d = s100 * np.array([1579087.75, -1253717.5, -1543891.625])
+            r_d = minimize_boxed_sqp(
+                np.zeros(3),
+                tuple(str(i) for i in range(6)),
+                lambda x: ALMPhysics(float(g_d @ x), g_d, (s100 * rows_b) @ x, s100 * rows_b),
+                SQPSettings(stationarity_tol=1e-6, feasibility_tol=1e-6),
+            )
+            self.assertEqual(r_d.termination_reason, "converged")
+            self.assertTrue(r_d.success)
 
     def test_settings_inputs_and_result_dataclass_validation(self) -> None:
         for kwargs in (
