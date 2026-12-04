@@ -398,6 +398,25 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
             w_sl_ov = nonnegative_kkt_witness([-1e308], [-1e5], [[300.0]], active_tol=1e6)
             self.assertTrue(np.isfinite(w_sl_ov.stationarity_norm))
             self.assertTrue(np.isfinite(w_sl_ov.complementarity_gap))
+            # Independently scaled normals and order-independent coupled 3x6 cone.
+            for col0_m in (s100, 1.0 / s100):
+                w_ind = nonnegative_kkt_witness(
+                    [-s100], np.zeros(3),
+                    [[1022117.0 * col0_m * s100], [1028171.0 * s100], [-1032247.0 * s100]],
+                    stationarity_tol=1e-6, complementarity_tol=1e-6,
+                )
+                self.assertLessEqual(w_ind.stationarity_norm, 1e-6)
+            rows_b = np.array(
+                [[1369, -9907, -7344], [-8433, -6723, 2121],
+                 [-6987, -4950, -7420], [-8232, 9636, 9548],
+                 [-800, 1760, 7142], [-3710, 8246, 5878]], dtype=float,
+            )
+            g_b = np.array([237819.0, -55698.0, -205395.0])
+            w_b = nonnegative_kkt_witness(
+                s100 * g_b, np.zeros(6), s100 * rows_b,
+                stationarity_tol=1e-6, complementarity_tol=1e-6,
+            )
+            self.assertLessEqual(w_b.stationarity_norm, 1e-6)
 
     def test_settings_inputs_and_result_dataclass_validation(self) -> None:
         for kwargs in (

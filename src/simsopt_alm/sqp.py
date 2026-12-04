@@ -1758,19 +1758,21 @@ def _iterative_refine_free_rows(
                         best_loc_s = sc_val
                         best_loc_c = cc_val
 
-                # Strip common power-of-2 exponent across A_loc and -g_loc.
-                e_min: Optional[int] = None
-                e_max: Optional[int] = None
-                ratios_a: List[List[Tuple[int, int]]] = []
-                ratios_b: List[Tuple[int, int]] = []
+                # Per-row then per-column exact power-of-2 normalization strips
+                # independent row and column 2-adic scaling without changing the
+                # representability of IEEE-754 float64 multipliers:
+                #   A_int @ v == b_int  <=>  A_loc @ (v * 2**u_shift) == -g_loc
+                a_int: List[List[int]] = []
+                b_int: List[int] = []
                 for i in range(nf_s):
+                    r_e_min: Optional[int] = None
+                    r_e_max: Optional[int] = None
                     bn, bd = float(-g_loc[i]).as_integer_ratio()
-                    ratios_b.append((bn, bd))
                     if bn != 0:
                         tz = (bn & -bn).bit_length() - 1
                         e2 = tz - (bd.bit_length() - 1)
-                        e_min = e2 if e_min is None else min(e_min, e2)
-                        e_max = e2 if e_max is None else max(e_max, e2)
+                        r_e_min = e2
+                        r_e_max = e2
                     row_r: List[Tuple[int, int]] = []
                     for q in range(mc_s):
                         an, ad = float(a_loc[i, q]).as_integer_ratio()
@@ -1778,23 +1780,62 @@ def _iterative_refine_free_rows(
                         if an != 0:
                             tz = (an & -an).bit_length() - 1
                             e2 = tz - (ad.bit_length() - 1)
-                            e_min = e2 if e_min is None else min(e_min, e2)
-                            e_max = e2 if e_max is None else max(e_max, e2)
-                    ratios_a.append(row_r)
-                if e_min is None or e_max is None or (e_max - e_min) > 2200:
-                    return None
+                            r_e_min = e2 if r_e_min is None else min(r_e_min, e2)
+                            r_e_max = e2 if r_e_max is None else max(r_e_max, e2)
+                    if r_e_min is None or r_e_max is None or (r_e_max - r_e_min) > 2200:
+                        return None
+                    row_i_ints: List[int] = []
+                    for an, ad in row_r:
+                        if an == 0:
+                            row_i_ints.append(0)
+                        else:
+                            sh = -(ad.bit_length() - 1) - r_e_min
+                            row_i_ints.append(an << sh if sh >= 0 else an >> (-sh))
+                    if bn == 0:
+                        b_i_int = 0
+                    else:
+                        sh_b = -(bd.bit_length() - 1) - r_e_min
+                        b_i_int = bn << sh_b if sh_b >= 0 else bn >> (-sh_b)
+                    a_int.append(row_i_ints)
+                    b_int.append(b_i_int)
 
-                def _to_int(num: int, den: int) -> int:
+                col_e_min: List[int] = [0] * mc_s
+                for q in range(mc_s):
+                    c_tz: Optional[int] = None
+                    for i in range(nf_s):
+                        av = a_int[i][q]
+                        if av != 0:
+                            tz = (av & -av).bit_length() - 1
+                            c_tz = tz if c_tz is None else min(c_tz, tz)
+                    if c_tz is not None and c_tz > 0:
+                        col_e_min[q] = c_tz
+                        for i in range(nf_s):
+                            if a_int[i][q] != 0:
+                                a_int[i][q] >>= c_tz
+
+                b_e_min: Optional[int] = None
+                for bv in b_int:
+                    if bv != 0:
+                        tz = (bv & -bv).bit_length() - 1
+                        b_e_min = tz if b_e_min is None else min(b_e_min, tz)
+                b_shift = b_e_min if (b_e_min is not None and b_e_min > 0) else 0
+                if b_shift > 0:
+                    b_int = [bv >> b_shift if bv != 0 else 0 for bv in b_int]
+                u_shift = [b_shift - col_e_min[q] for q in range(mc_s)]
+
+                def _v_to_u_float(num: int, den: int, shift_e: int) -> float:
                     if num == 0:
-                        return 0
-                    shift = -(den.bit_length() - 1) - e_min
-                    return num << shift if shift >= 0 else num >> (-shift)
-
-                a_int = [
-                    [_to_int(an, ad) for an, ad in ratios_a[i]]
-                    for i in range(nf_s)
-                ]
-                b_int = [_to_int(bn, bd) for bn, bd in ratios_b]
+                        return 0.0
+                    if den <= 0:
+                        return np.inf
+                    approx_exp = num.bit_length() - den.bit_length() + shift_e
+                    if approx_exp > 1025:
+                        return np.inf
+                    if approx_exp < -1076:
+                        return 0.0
+                    if shift_e >= 0:
+                        return _ratio_to_float(num << shift_e, den)
+                    return _ratio_to_float(num, den << (-shift_e))
 
                 # 1D exact multi-column Extended-Euclid (handles coprime tuples).
                 if nf_s == 1:
@@ -1803,10 +1844,9 @@ def _iterative_refine_free_rows(
                         x_sol, k_pow = sol_1d
                         u_mc = np.zeros(mc_s, dtype=float)
                         mc_ok = True
-                        den_k = 1 << k_pow
                         for q in range(mc_s):
                             if x_sol[q] > 0:
-                                fv = _ratio_to_float(x_sol[q], den_k)
+                                fv = _v_to_u_float(x_sol[q], 1, u_shift[q] - k_pow)
                                 if not np.isfinite(fv):
                                     mc_ok = False
                                     break
@@ -1865,12 +1905,12 @@ def _iterative_refine_free_rows(
                 free_cols = [q for q in range(mc_s) if q not in piv_set]
                 rank_r = len(piv_cols)
 
-                # Candidate 0: exact rational basic vertex (u_free = 0).
+                # Candidate 0: exact rational basic vertex (v_free = 0).
                 if all(mat_q[i][mc_s][0] >= 0 for i in range(rank_r)):
                     u_bas = np.zeros(mc_s, dtype=float)
                     bas_ok = True
                     for i, pq in enumerate(piv_cols):
-                        fv = _ratio_to_float(mat_q[i][mc_s][0], mat_q[i][mc_s][1])
+                        fv = _v_to_u_float(mat_q[i][mc_s][0], mat_q[i][mc_s][1], u_shift[pq])
                         if not np.isfinite(fv):
                             bas_ok = False
                             break
@@ -1911,7 +1951,7 @@ def _iterative_refine_free_rows(
 
                     def _eval_ray_t(t_num: int, t_den: int) -> None:
                         u_ry = np.zeros(mc_s, dtype=float)
-                        ft = _ratio_to_float(t_num, t_den)
+                        ft = _v_to_u_float(t_num, t_den, u_shift[fq])
                         if not (np.isfinite(ft) and ft >= 0.0):
                             return
                         u_ry[fq] = ft
@@ -1922,7 +1962,7 @@ def _iterative_refine_free_rows(
                             pd = cd * dd * t_den
                             if pn < 0:
                                 return
-                            fp = _ratio_to_float(pn, pd)
+                            fp = _v_to_u_float(pn, pd, u_shift[pq])
                             if not np.isfinite(fp):
                                 return
                             u_ry[pq] = fp
@@ -2061,7 +2101,7 @@ def _iterative_refine_free_rows(
                     if seq_ok:
                         u_seq = np.zeros(mc_s, dtype=float)
                         for fq_k, (fn_q, fd_q) in known_f.items():
-                            fv = _ratio_to_float(fn_q, fd_q)
+                            fv = _v_to_u_float(fn_q, fd_q, u_shift[fq_k])
                             if not (np.isfinite(fv) and fv >= 0.0):
                                 seq_ok = False
                                 break
@@ -2075,13 +2115,136 @@ def _iterative_refine_free_rows(
                                 if val_q[0] < 0:
                                     seq_ok = False
                                     break
-                                fv = _ratio_to_float(val_q[0], val_q[1])
+                                fv = _v_to_u_float(val_q[0], val_q[1], u_shift[pq])
                                 if not np.isfinite(fv):
                                     seq_ok = False
                                     break
                                 u_seq[pq] = fv
                         if seq_ok:
                             _consider_loc(u_seq)
+                            if best_loc_s == 0.0:
+                                return _scatter_red(best_loc_u)
+
+                # Order-independent pure exact-equality integer MILP (no slack
+                # variables, so HiGHS prunes cleanly without LP=0 stalling) on
+                # the per-row/per-column 2-adic normalized integer system.
+                if best_loc_s > 0.0 and nf_s <= 12 and mc_s <= 24:
+                    a_eq_f = np.zeros((nf_s, mc_s), dtype=float)
+                    b_eq_f = np.zeros(nf_s, dtype=float)
+                    eq_conv_ok = True
+                    for i in range(nf_s):
+                        bv_f = _ratio_to_float(b_int[i], 1)
+                        if not np.isfinite(bv_f):
+                            eq_conv_ok = False
+                            break
+                        b_eq_f[i] = bv_f
+                        for q in range(mc_s):
+                            av_f = _ratio_to_float(a_int[i][q], 1)
+                            if not np.isfinite(av_f):
+                                eq_conv_ok = False
+                                break
+                            a_eq_f[i, q] = av_f
+                        if not eq_conv_ok:
+                            break
+                    if eq_conv_ok:
+                        rsc_eq = np.maximum(np.abs(b_eq_f), np.max(np.abs(a_eq_f), axis=1))
+                        rsc_eq = np.where(rsc_eq > 1e-300, rsc_eq, 1.0)
+                        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                            a_eq_sc = a_eq_f / rsc_eq[:, np.newaxis]
+                            b_eq_sc = b_eq_f / rsc_eq
+                        if np.all(np.isfinite(a_eq_sc)) and np.all(np.isfinite(b_eq_sc)):
+                            for eq_shift in (0, -1, -2):
+                                if best_loc_s == 0.0:
+                                    break
+                                eq_step = float(np.ldexp(1.0, eq_shift))
+                                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                    a_eq_try = a_eq_sc * eq_step
+                                if not np.all(np.isfinite(a_eq_try)):
+                                    continue
+                                r_eq: List[int] = []
+                                c_eq: List[int] = []
+                                v_eq: List[float] = []
+                                clb_eq: List[float] = []
+                                cub_eq: List[float] = []
+                                rid_eq = 0
+                                for i in range(nf_s):
+                                    for q in range(mc_s):
+                                        vq = float(a_eq_try[i, q])
+                                        if vq != 0.0:
+                                            r_eq.append(rid_eq)
+                                            c_eq.append(q)
+                                            v_eq.append(vq)
+                                    clb_eq.append(float(b_eq_sc[i]))
+                                    cub_eq.append(float(b_eq_sc[i]))
+                                    rid_eq += 1
+                                ub_eq = np.full(mc_s, 1e6, dtype=float)
+                                if complementarity_tol is not None and np.any(s_loc > 0.0):
+                                    s_v_eq = np.zeros(mc_s, dtype=float)
+                                    sv_ok = True
+                                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                        for q in range(mc_s):
+                                            if s_loc[q] > 0.0:
+                                                sh_tot = u_shift[q] + eq_shift
+                                                if sh_tot > 1023:
+                                                    ub_eq[q] = 0.0
+                                                elif sh_tot >= -1022:
+                                                    sv = float(s_loc[q]) * float(np.ldexp(1.0, sh_tot))
+                                                    if np.isfinite(sv):
+                                                        s_v_eq[q] = sv
+                                                    else:
+                                                        ub_eq[q] = 0.0
+                                    if np.any(s_v_eq > 0.0):
+                                        c_sc_eq = max(
+                                            abs(float(complementarity_tol)),
+                                            _finite_vec_mag(s_v_eq),
+                                            1e-300,
+                                        )
+                                        if np.isfinite(c_sc_eq):
+                                            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                                                for q in range(mc_s):
+                                                    if s_v_eq[q] > 0.0 and ub_eq[q] > 0.0:
+                                                        r_eq.append(rid_eq)
+                                                        c_eq.append(q)
+                                                        v_eq.append(float(s_v_eq[q] / c_sc_eq))
+                                                clb_eq.append(-np.inf)
+                                                cub_eq.append(float(complementarity_tol) / c_sc_eq)
+                                            rid_eq += 1
+                                if not (
+                                    np.all(np.isfinite(v_eq))
+                                    and np.all(np.isfinite(cub_eq))
+                                    and not np.any(np.isnan(clb_eq))
+                                ):
+                                    continue
+                                try:
+                                    eq_res = milp(
+                                        c=np.ones(mc_s, dtype=float),
+                                        integrality=np.ones(mc_s, dtype=int),
+                                        bounds=Bounds(np.zeros(mc_s, dtype=float), ub_eq),
+                                        constraints=LinearConstraint(
+                                            csc_matrix((v_eq, (r_eq, c_eq)), shape=(rid_eq, mc_s)),
+                                            clb_eq,
+                                            cub_eq,
+                                        ),
+                                        options={"time_limit": 0.25},
+                                    )
+                                except (RuntimeError, ValueError):
+                                    eq_res = None
+                                if eq_res is not None and eq_res.success and eq_res.x is not None:
+                                    k_eq_sol = np.maximum(0, np.round(eq_res.x).astype(int))
+                                    u_eq = np.zeros(mc_s, dtype=float)
+                                    u_eq_ok = True
+                                    for q in range(mc_s):
+                                        kq = int(k_eq_sol[q])
+                                        if kq > 0:
+                                            fv = _v_to_u_float(kq, 1, u_shift[q] + eq_shift)
+                                            if not np.isfinite(fv):
+                                                u_eq_ok = False
+                                                break
+                                            u_eq[q] = fv
+                                    if u_eq_ok:
+                                        _consider_loc(u_eq)
+                                        if best_loc_s == 0.0:
+                                            return _scatter_red(best_loc_u)
 
                 return _scatter_red(best_loc_u)
 
