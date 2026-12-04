@@ -1716,7 +1716,7 @@ def _iterative_refine_free_rows(
                 mc_s = len(red_cols)
                 if nf_s == 0 or mc_s == 0:
                     return None
-                if nf_s > 128 or mc_s > 512:
+                if nf_s > 128 or mc_s > 2048:
                     return None
                 col_pos_map = {j: idx for idx, j in enumerate(comp_cols)}
                 red_to_comp = [col_pos_map[j] for j in red_cols]
@@ -2152,7 +2152,7 @@ def _iterative_refine_free_rows(
                 # Exact Column-HNF + Incremental Exact-Rational LLL + Chebyshev LP
                 # + Babai Nearest-Plane dyadic solver, with early relative-interior
                 # face extraction so forced-zero columns are pruned BEFORE size gates.
-                if best_loc_s > 0.0 and nf_s <= 128 and mc_s <= 512:
+                if best_loc_s > 0.0 and nf_s <= 128 and mc_s <= 2048:
                     def _q_add_loc(
                         q1: Tuple[int, int], q2: Tuple[int, int]
                     ) -> Tuple[int, int]:
@@ -2346,7 +2346,10 @@ def _iterative_refine_free_rows(
                                 idx_l = max(1, k_i - 1)
                         return b_cols
 
-                    def _solve_hnf_on_cols(sub_q: List[int]) -> None:
+                    def _solve_hnf_on_cols(
+                        sub_q: List[int],
+                        v_hint_all: Optional[np.ndarray] = None,
+                    ) -> None:
                         if best_loc_s == 0.0 or not sub_q:
                             return
                         # Drop rows that are identically zero on sub_q (verifying
@@ -2359,7 +2362,7 @@ def _iterative_refine_free_rows(
                                 return
                         nr_s = len(sub_rows)
                         ms = len(sub_q)
-                        if nr_s == 0 or ms == 0 or nr_s > 24 or ms > 48:
+                        if nr_s == 0 or ms == 0 or nr_s > 48 or ms > 64:
                             return
                         a_sub_i = [[a_int[i][q] for q in sub_q] for i in sub_rows]
                         b_sub_i = [b_int[i] for i in sub_rows]
@@ -2440,13 +2443,20 @@ def _iterative_refine_free_rows(
                             return
                         b_star_k, _, norm2_k = gs_k
                         max_k_abs = max(abs(x) for col in k_cols for x in col)
-                        # Build float64 equality system for Chebyshev interior LP.
+                        # Build float64 equality system for Chebyshev interior LP,
+                        # bit-shifting any ultra-wide row so _ratio_to_float never overflows.
                         a_lp = np.zeros((nr_s, ms), dtype=float)
                         b_lp = np.zeros(nr_s, dtype=float)
                         for i in range(nr_s):
-                            b_lp[i] = _ratio_to_float(b_sub_i[i], 1)
+                            max_bl_i = max(
+                                [abs(b_sub_i[i]).bit_length()]
+                                + [abs(a_sub_i[i][idx_s]).bit_length() for idx_s in range(ms)]
+                            )
+                            sh_row_i = max(0, max_bl_i - 200)
+                            den_row_i = 1 << sh_row_i
+                            b_lp[i] = _ratio_to_float(b_sub_i[i], den_row_i)
                             for idx_s in range(ms):
-                                a_lp[i, idx_s] = _ratio_to_float(a_sub_i[i][idx_s], 1)
+                                a_lp[i, idx_s] = _ratio_to_float(a_sub_i[i][idx_s], den_row_i)
                         if not (np.all(np.isfinite(a_lp)) and np.all(np.isfinite(b_lp))):
                             return
                         # Scale LP variables to w = v / v_guess so both A and b are O(1)
@@ -2525,11 +2535,29 @@ def _iterative_refine_free_rows(
                         v_ref = max(1.0, float(np.max(v0_lp)), 4.0 * _ratio_to_float(max_k_abs, 1))
                         if not np.isfinite(v_ref) or v_ref <= 0.0:
                             return
-                        # LP 1 (scaled to O(1) variables w1 = v / v_ref):
+                        # Per-column scaling col_sc so mixed-scale coordinates (e.g., O(100)
+                        # alongside O(2**40)) are simultaneously O(1) in Chebyshev LP.
+                        col_sc = np.full(ms, v_ref, dtype=float)
+                        if v_hint_all is not None:
+                            for idx_s, q_orig in enumerate(sub_q):
+                                vh = float(v_hint_all[q_orig])
+                                if np.isfinite(vh) and vh > 1e-12:
+                                    col_sc[idx_s] = max(vh, 1e-12)
+                        elif np.any(v0_lp > 0.0):
+                            for idx_s in range(ms):
+                                if v0_lp[idx_s] > 1e-12:
+                                    col_sc[idx_s] = max(float(v0_lp[idx_s]), 1.0)
+                        # LP 1 (column-scaled w1 = v / col_sc):
                         # maximize interior margin t s.t. w1 >= t, 0 <= w1 <= 10.
                         with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
-                            b_eq_w = b_over_a / v_ref
-                            a_eq_w = a_eq_lp
+                            a_col_sc = a_lp * col_sc[np.newaxis, :]
+                            r_sc_w = np.maximum(
+                                np.max(np.abs(a_col_sc), axis=1),
+                                np.abs(b_lp),
+                            )
+                            r_sc_w = np.where(r_sc_w > 1e-300, r_sc_w, 1.0)
+                            a_eq_w = a_col_sc / r_sc_w[:, np.newaxis]
+                            b_eq_w = b_lp / r_sc_w
                         if not (np.all(np.isfinite(a_eq_w)) and np.all(np.isfinite(b_eq_w))):
                             v_ctr = v0_lp
                         else:
@@ -2542,7 +2570,7 @@ def _iterative_refine_free_rows(
                             ub_rhs = [0.0] * ms
                             if comp_row_lp is not None:
                                 with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
-                                    cr_w = comp_row_lp * (v_ref / v_guess)
+                                    cr_w = comp_row_lp * (col_sc / v_guess)
                                     cr_sc = max(abs(comp_rhs_lp), _finite_vec_mag(cr_w), 1e-300)
                                     if np.isfinite(cr_sc) and np.all(np.isfinite(cr_w)):
                                         row_c = np.zeros(ms + 1, dtype=float)
@@ -2574,7 +2602,7 @@ def _iterative_refine_free_rows(
                                 and np.all(np.isfinite(lp_ch.x))
                             ):
                                 with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                                    v_ctr_try = lp_ch.x[:ms] * v_ref
+                                    v_ctr_try = lp_ch.x[:ms] * col_sc
                                 v_ctr = v_ctr_try if np.all(np.isfinite(v_ctr_try)) else v0_lp
                             else:
                                 v_ctr = v0_lp
@@ -2634,63 +2662,309 @@ def _iterative_refine_free_rows(
                                         if best_loc_s == 0.0:
                                             return
 
-                    # 1. Extract strictly-positive relative-interior support via
-                    # one continuous LP BEFORE HNF size limits, dropping any
-                    # forced-zero coordinates (and resulting all-zero rows).
+                    # 1. Extract the exact relative-interior support via iterated
+                    # scale-free homogeneous LPs:
+                    #   max sum_{q in rem} w_q  s.t.  A v - b * tau = 0,
+                    #   v >= 0, 0 <= w_q <= min(v_q, 1), 1 <= tau <= 1e12.
+                    # Because tau >= 1 scales v freely, neither constant-sum faces
+                    # nor mixed-scale rows can saturate w_q below 1 on any positive
+                    # coordinate, and averaging v / tau yields an interior scale hint.
                     ri_supp: Optional[List[int]] = None
+                    v_ri_hint: Optional[np.ndarray] = None
                     a_ri = np.zeros((nf_s, mc_s), dtype=float)
                     b_ri = np.zeros(nf_s, dtype=float)
                     for i in range(nf_s):
-                        b_ri[i] = _ratio_to_float(b_int[i], 1)
+                        max_bl_ri = max(
+                            [abs(b_int[i]).bit_length()]
+                            + [abs(a_int[i][q]).bit_length() for q in range(mc_s)]
+                        )
+                        sh_ri = max(0, max_bl_ri - 200)
+                        den_ri = 1 << sh_ri
+                        b_ri[i] = _ratio_to_float(b_int[i], den_ri)
                         for q in range(mc_s):
-                            a_ri[i, q] = _ratio_to_float(a_int[i][q], 1)
+                            a_ri[i, q] = _ratio_to_float(a_int[i][q], den_ri)
+                    a_eq_ri: Optional[np.ndarray] = None
+                    b_eq_ri: Optional[np.ndarray] = None
+                    comp_row_ri: Optional[np.ndarray] = None
+                    comp_rhs_ri = 0.0
+                    ub_ri_v = np.full(mc_s, np.inf, dtype=float)
                     if np.all(np.isfinite(a_ri)) and np.all(np.isfinite(b_ri)):
                         a_ri_max = np.max(np.abs(a_ri), axis=1)
                         a_ri_max = np.where(a_ri_max > 1e-300, a_ri_max, 1.0)
                         with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
-                            a_eq_ri = a_ri / a_ri_max[:, np.newaxis]
+                            a_eq_try = a_ri / a_ri_max[:, np.newaxis]
                             b_ri_over_a = b_ri / a_ri_max
                             v_ri_guess = max(1.0, float(np.max(np.abs(b_ri_over_a))))
-                            b_eq_ri = b_ri_over_a / v_ri_guess
+                            b_eq_try = b_ri_over_a / v_ri_guess
                         if (
                             np.isfinite(v_ri_guess)
                             and v_ri_guess > 0.0
-                            and np.all(np.isfinite(a_eq_ri))
-                            and np.all(np.isfinite(b_eq_ri))
+                            and np.all(np.isfinite(a_eq_try))
+                            and np.all(np.isfinite(b_eq_try))
                         ):
-                            c_ri = np.concatenate([np.zeros(mc_s), -np.ones(mc_s)])
-                            a_ub_ri = np.hstack([-np.eye(mc_s), np.eye(mc_s)])
-                            try:
-                                lp_ri = linprog(
-                                    c_ri,
-                                    A_ub=a_ub_ri,
-                                    b_ub=np.zeros(mc_s),
-                                    A_eq=np.hstack([a_eq_ri, np.zeros((nf_s, mc_s))]),
-                                    b_eq=b_eq_ri,
-                                    bounds=[(0.0, None)] * mc_s + [(0.0, 1.0)] * mc_s,
-                                    method="highs",
-                                )
-                            except (RuntimeError, ValueError):
-                                lp_ri = None
-                            if (
-                                lp_ri is not None
-                                and lp_ri.success
-                                and lp_ri.x is not None
-                                and np.all(np.isfinite(lp_ri.x))
+                            a_eq_ri = a_eq_try
+                            b_eq_ri = b_eq_try
+                            if complementarity_tol is not None and any(
+                                s_loc[q] > 0.0 for q in range(mc_s)
                             ):
-                                pos_supp = [
-                                    q for q in range(mc_s) if float(lp_ri.x[q]) > 1e-12
+                                s_v_ri = np.zeros(mc_s, dtype=float)
+                                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                    for q in range(mc_s):
+                                        if s_loc[q] > 0.0:
+                                            sh_q = u_shift[q]
+                                            if sh_q > 1023:
+                                                ub_ri_v[q] = 0.0
+                                            elif sh_q >= -1022:
+                                                sv = float(s_loc[q]) * float(np.ldexp(1.0, sh_q))
+                                                if np.isfinite(sv):
+                                                    s_v_ri[q] = sv
+                                                else:
+                                                    ub_ri_v[q] = 0.0
+                                if np.any(s_v_ri > 0.0):
+                                    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                                        s_w_ri = s_v_ri * v_ri_guess
+                                        c_sc_ri = max(
+                                            abs(float(complementarity_tol)),
+                                            _finite_vec_mag(s_w_ri),
+                                            1e-300,
+                                        )
+                                        if np.isfinite(c_sc_ri) and np.all(np.isfinite(s_w_ri)):
+                                            cr_try = s_w_ri / c_sc_ri
+                                            cr_rhs_try = float(complementarity_tol) / c_sc_ri
+                                            if np.all(np.isfinite(cr_try)) and np.isfinite(cr_rhs_try):
+                                                comp_row_ri = cr_try
+                                                comp_rhs_ri = cr_rhs_try
+                            pos_set: set = set()
+                            v_hint_acc = np.zeros(mc_s, dtype=float)
+                            n_hint_acc = 0
+                            nz_r, nz_c = np.nonzero(a_eq_ri)
+                            eq_rows = np.concatenate([nz_r, np.arange(nf_s, dtype=int)])
+                            eq_cols = np.concatenate([nz_c, np.full(nf_s, 2 * mc_s, dtype=int)])
+                            eq_data = np.concatenate([a_eq_ri[nz_r, nz_c], -b_eq_ri])
+                            a_eq_hom = csc_matrix(
+                                (eq_data, (eq_rows, eq_cols)),
+                                shape=(nf_s, 2 * mc_s + 1),
+                            )
+                            b_eq_hom = np.zeros(nf_s, dtype=float)
+                            ub_r_parts = [np.arange(mc_s, dtype=int), np.arange(mc_s, dtype=int)]
+                            ub_c_parts = [
+                                np.arange(mc_s, dtype=int),
+                                np.arange(mc_s, 2 * mc_s, dtype=int),
+                            ]
+                            ub_d_parts = [
+                                -np.ones(mc_s, dtype=float),
+                                np.ones(mc_s, dtype=float),
+                            ]
+                            n_ub_hom = mc_s
+                            if comp_row_ri is not None:
+                                nz_cr = np.nonzero(comp_row_ri)[0]
+                                ub_r_parts.append(np.full(len(nz_cr) + 1, mc_s, dtype=int))
+                                ub_c_parts.append(
+                                    np.concatenate([nz_cr, np.array([2 * mc_s], dtype=int)])
+                                )
+                                ub_d_parts.append(
+                                    np.concatenate([comp_row_ri[nz_cr], np.array([-comp_rhs_ri], dtype=float)])
+                                )
+                                n_ub_hom = mc_s + 1
+                            a_ub_hom = csc_matrix(
+                                (
+                                    np.concatenate(ub_d_parts),
+                                    (np.concatenate(ub_r_parts), np.concatenate(ub_c_parts)),
+                                ),
+                                shape=(n_ub_hom, 2 * mc_s + 1),
+                            )
+                            b_ub_hom = np.zeros(n_ub_hom, dtype=float)
+                            bnds_hom = (
+                                [
+                                    (0.0, 0.0 if ub_ri_v[q] == 0.0 else None)
+                                    for q in range(mc_s)
                                 ]
-                                if 1 <= len(pos_supp) < mc_s:
-                                    ri_supp = pos_supp
+                                + [(0.0, 1.0)] * mc_s
+                                + [(1.0, 1e12)]
+                            )
+                            for _ in range(min(mc_s, 64)):
+                                rem_idx = [q for q in range(mc_s) if q not in pos_set]
+                                if not rem_idx:
+                                    break
+                                c_ri = np.zeros(2 * mc_s + 1, dtype=float)
+                                for q in rem_idx:
+                                    c_ri[mc_s + q] = -1.0
+                                try:
+                                    lp_ri = linprog(
+                                        c_ri,
+                                        A_ub=a_ub_hom,
+                                        b_ub=b_ub_hom,
+                                        A_eq=a_eq_hom,
+                                        b_eq=b_eq_hom,
+                                        bounds=bnds_hom,
+                                        method="highs",
+                                    )
+                                except (RuntimeError, ValueError):
+                                    break
+                                if not (
+                                    lp_ri is not None
+                                    and lp_ri.success
+                                    and lp_ri.x is not None
+                                    and np.all(np.isfinite(lp_ri.x))
+                                ):
+                                    break
+                                tau_ri = float(lp_ri.x[2 * mc_s])
+                                if not (np.isfinite(tau_ri) and tau_ri >= 0.5):
+                                    break
+                                newly_pos = [
+                                    q
+                                    for q in rem_idx
+                                    if float(lp_ri.x[mc_s + q]) > 1e-4
+                                    or (float(lp_ri.x[q]) / tau_ri) > 1e-12
+                                ]
+                                if not newly_pos:
+                                    break
+                                pos_set.update(newly_pos)
+                                with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                                    v_step = (lp_ri.x[:mc_s] / tau_ri) * v_ri_guess
+                                if np.all(np.isfinite(v_step)):
+                                    v_hint_acc += np.maximum(v_step, 0.0)
+                                    n_hint_acc += 1
+                            if n_hint_acc > 0:
+                                v_ri_hint = v_hint_acc / float(n_hint_acc)
+                            if 1 <= len(pos_set) < mc_s:
+                                ri_supp = sorted(pos_set)
+
+                    def _solve_support_caratheodory(cand_cols: List[int]) -> None:
+                        if best_loc_s == 0.0 or not cand_cols:
+                            return
+                        active_r_c = [
+                            i for i in range(nf_s)
+                            if any(a_int[i][q] != 0 for q in cand_cols)
+                        ]
+                        nr_c = len(active_r_c)
+                        if nr_c == 0 or nr_c > 48:
+                            return
+                        n_cand = len(cand_cols)
+                        if n_cand <= min(64, max(24, nr_c + 12)):
+                            _solve_hnf_on_cols(cand_cols, v_ri_hint)
+                            return
+                        # Caratheodory sub-support reduction: find a basic
+                        # feasible solution (<= nr_c positive cols), add columns
+                        # that preserve row GCDs plus compact lattice batches,
+                        # and solve those compact sub-cones with exact HNF+LLL+Babai.
+                        if a_eq_ri is None or b_eq_ri is None:
+                            if n_cand <= 64:
+                                _solve_hnf_on_cols(cand_cols, v_ri_hint)
+                            return
+                        a_ub_bfs = (
+                            comp_row_ri[cand_cols][np.newaxis, :]
+                            if comp_row_ri is not None
+                            else None
+                        )
+                        b_ub_bfs = (
+                            np.array([comp_rhs_ri], dtype=float)
+                            if comp_row_ri is not None
+                            else None
+                        )
+                        bnds_bfs = [
+                            (0.0, 0.0 if ub_ri_v[q] == 0.0 else None)
+                            for q in cand_cols
+                        ]
+                        try:
+                            lp_bfs = linprog(
+                                np.ones(n_cand, dtype=float),
+                                A_ub=a_ub_bfs,
+                                b_ub=b_ub_bfs,
+                                A_eq=a_eq_ri[:, cand_cols],
+                                b_eq=b_eq_ri,
+                                bounds=bnds_bfs,
+                                method="highs",
+                            )
+                        except (RuntimeError, ValueError):
+                            if n_cand <= 64:
+                                _solve_hnf_on_cols(cand_cols, v_ri_hint)
+                            return
+                        if not (
+                            lp_bfs.success
+                            and lp_bfs.x is not None
+                            and np.all(np.isfinite(lp_bfs.x))
+                        ):
+                            if n_cand <= 64:
+                                _solve_hnf_on_cols(cand_cols, v_ri_hint)
+                            return
+                        bfs_cols = [
+                            cand_cols[idx_c]
+                            for idx_c in range(n_cand)
+                            if float(lp_bfs.x[idx_c]) > 1e-12
+                        ]
+                        if not bfs_cols:
+                            if n_cand <= 64:
+                                _solve_hnf_on_cols(cand_cols, v_ri_hint)
+                            return
+                        bfs_set = set(bfs_cols)
+                        rest_cols = [q for q in cand_cols if q not in bfs_set]
+                        work_cols = list(bfs_cols)
+                        work_set = set(work_cols)
+                        # Greedily add columns that reduce per-row GCDs so the
+                        # sub-cone shares the full matrix's integer lattice.
+                        row_gcds = []
+                        for i in active_r_c:
+                            g_r = 0
+                            for q in work_cols:
+                                if a_int[i][q] != 0:
+                                    g_r = _igcd(g_r, a_int[i][q])
+                            row_gcds.append(g_r)
+                        for q in rest_cols:
+                            if len(work_cols) >= 64:
+                                break
+                            improves_g = False
+                            for idx_r, i in enumerate(active_r_c):
+                                av = a_int[i][q]
+                                if av != 0:
+                                    g_new = _igcd(row_gcds[idx_r], av)
+                                    if g_new < row_gcds[idx_r] or row_gcds[idx_r] == 0:
+                                        improves_g = True
+                                        break
+                            if improves_g:
+                                work_cols.append(q)
+                                work_set.add(q)
+                                for idx_r, i in enumerate(active_r_c):
+                                    if a_int[i][q] != 0:
+                                        row_gcds[idx_r] = _igcd(row_gcds[idx_r], a_int[i][q])
+                        target_1 = min(n_cand, 64, max(len(work_cols), nr_c + 8, 2 * nr_c))
+                        for q in rest_cols:
+                            if len(work_cols) >= target_1:
+                                break
+                            if q not in work_set:
+                                work_cols.append(q)
+                                work_set.add(q)
+                        _solve_hnf_on_cols(work_cols, v_ri_hint)
+                        if best_loc_s == 0.0:
+                            return
+                        # Expand with remaining uncovered columns in up to 3 windows
+                        # of size <= 64 anchored on bfs_cols so sub-lattice prime
+                        # congruences broken by late columns are still covered.
+                        uncovered = [q for q in rest_cols if q not in work_set]
+                        if len(work_cols) < min(n_cand, 64) and uncovered:
+                            take_n = min(n_cand, 64) - len(work_cols)
+                            work_cols.extend(uncovered[:take_n])
+                            uncovered = uncovered[take_n:]
+                            _solve_hnf_on_cols(work_cols, v_ri_hint)
+                            if best_loc_s == 0.0:
+                                return
+                        cap_extra = max(0, 64 - len(bfs_cols))
+                        if cap_extra > 0 and uncovered:
+                            for batch_i in range(3):
+                                chunk = uncovered[batch_i * cap_extra : (batch_i + 1) * cap_extra]
+                                if not chunk:
+                                    break
+                                _solve_hnf_on_cols(list(bfs_cols) + chunk, v_ri_hint)
+                                if best_loc_s == 0.0:
+                                    return
+
                     if ri_supp is not None:
-                        _solve_hnf_on_cols(ri_supp)
+                        _solve_support_caratheodory(ri_supp)
                         if best_loc_s == 0.0:
                             return _scatter_red(best_loc_u)
-                    if nf_s <= 24 and mc_s <= 48:
-                        _solve_hnf_on_cols(list(range(mc_s)))
-                        if best_loc_s == 0.0:
-                            return _scatter_red(best_loc_u)
+                    _solve_support_caratheodory(list(range(mc_s)))
+                    if best_loc_s == 0.0:
+                        return _scatter_red(best_loc_u)
 
                 return _scatter_red(best_loc_u)
 

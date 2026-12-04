@@ -458,6 +458,41 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
             )
             self.assertEqual(r_fz.termination_reason, "converged")
             self.assertTrue(r_fz.success)
+            # Caratheodory >48-column cone (4x49) and constant-sum relative-interior face (5x49).
+            rng_ca = np.random.default_rng(20261204)
+            b_ca = rng_ca.integers(-10000, 10000, size=(49, 4))
+            u_ca = rng_ca.integers(200, 400, size=49)
+            a_ca, g_ca = s100 * b_ca, s100 * (-(b_ca.T @ u_ca))
+            r_ca = minimize_boxed_sqp(
+                np.zeros(4), tuple(str(i) for i in range(49)),
+                lambda x: ALMPhysics(float(g_ca @ x), g_ca, a_ca @ x, a_ca),
+            )
+            self.assertEqual(r_ca.termination_reason, "converged")
+            self.assertTrue(r_ca.success)
+            m_cs = np.vstack([
+                np.column_stack([rows_b, np.ones(6), np.zeros(6)]),
+                [(k, 0.0, 0.0, 0.0, 1.0) for k in range(1, 44)],
+            ])
+            u_cs = np.array([63.375, 22.875, 16.5, 103.875, 50.25, 124.625] + [0.0] * 43)
+            s200 = 2.0**200
+            a_cs, g_cs = s200 * m_cs, s200 * (-(m_cs.T @ u_cs))
+            r_cs = minimize_boxed_sqp(
+                np.zeros(5), tuple(str(i) for i in range(49)),
+                lambda x: ALMPhysics(float(g_cs @ x), g_cs, a_cs @ x, a_cs),
+            )
+            self.assertEqual(r_cs.termination_reason, "converged")
+            self.assertTrue(r_cs.success)
+            m_mix = np.vstack([
+                np.column_stack([rows_b, np.ones(6), np.zeros(6)]),
+                [[1.0, 0.0, 0.0, 0.0, 0.0]],
+                [(k, 0.0, 0.0, 0.0, 1.0) for k in range(1, 44)],
+            ])
+            u_mix = np.array([63.375, 22.875, 16.5, 103.875, 50.25, 124.625, 2.0**40] + [0.0] * 43)
+            w_mix = nonnegative_kkt_witness(
+                s200 * (-(m_mix.T @ u_mix)), np.zeros(50), s200 * m_mix,
+                stationarity_tol=1e-6, complementarity_tol=1e-6,
+            )
+            self.assertEqual(w_mix.stationarity_norm, 0.0)
 
     def test_settings_inputs_and_result_dataclass_validation(self) -> None:
         for kwargs in (
