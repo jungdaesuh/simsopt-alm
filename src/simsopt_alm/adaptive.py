@@ -1406,13 +1406,17 @@ def _bad_trial_barrier(
         )
     if not np.isfinite(slope):
         slope = 1.0e100
-    if dist > 1e-15:
-        with np.errstate(over="ignore", under="ignore"):
+    if np.isfinite(dist) and dist > 1e-15:
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
             barrier_val = f_base + slope * (dist + 0.1)
             barrier_grad = (slope / dist) * delta
         if np.isfinite(barrier_val) and np.all(np.isfinite(barrier_grad)):
             return barrier_val, barrier_grad
-    return f_base + slope, np.zeros_like(anchor)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        fallback_val = f_base + slope
+    if not np.isfinite(fallback_val):
+        fallback_val = f_base
+    return fallback_val, np.zeros_like(anchor)
 
 
 def _measure(

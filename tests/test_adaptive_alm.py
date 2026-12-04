@@ -13,6 +13,7 @@ from simsopt_alm.adaptive import (
     AdaptiveALMCheckpoint,
     AdaptiveALMOuterRecord,
     AdaptiveALMSettings,
+    _bad_trial_barrier,
     _safe_col_norms,
     _safe_l2_norm,
     fourier_sobolev_scales,
@@ -255,6 +256,8 @@ class AdaptiveALMTests(unittest.TestCase):
             warnings.simplefilter("error", RuntimeWarning)
             self.assertEqual(_safe_l2_norm(np.array([np.inf, 1e305])), np.inf)
             self.assertTrue(np.isnan(_safe_l2_norm(np.array([np.nan, 1e305]))))
+            bv, bg = _bad_trial_barrier(np.array([1e308]), np.array([-1e308]), 1.0, np.zeros(1))
+            self.assertTrue(np.isfinite(bv) and np.all(np.isfinite(bg)))
             col_n = _safe_col_norms(np.array([[np.inf, 1.5e308], [1e305, 1.5e308]]))
             self.assertEqual(col_n[0], np.inf)
             self.assertEqual(col_n[1], np.inf)
