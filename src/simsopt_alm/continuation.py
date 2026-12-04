@@ -84,13 +84,27 @@ def _require_count(value, name, minimum=0):
     """An integer at least ``minimum``, with booleans excluded."""
     if not isinstance(value, Integral) or isinstance(value, bool) or value < minimum:
         raise ValueError(f"{name} must be an integer >= {minimum}; got {value!r}")
-    return int(value)
+    out = int(value)
+    try:
+        if not np.isfinite(float(out)):
+            raise ValueError(f"{name} must be finite; got {value!r}")
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be finite; got {value!r}") from exc
+    return out
 
 
 def _is_real_scalar(value) -> bool:
     if isinstance(value, (bool, np.bool_, np.timedelta64, np.datetime64)):
         return False
-    return isinstance(value, (Real, np.floating, np.integer))
+    if isinstance(value, (Real, np.floating, np.integer)):
+        return True
+    if hasattr(value, "ndim") and hasattr(value, "dtype"):
+        try:
+            if value.ndim == 0:
+                return np.dtype(value.dtype).kind in ("f", "i", "u")
+        except (TypeError, ValueError):
+            return False
+    return False
 
 
 def _require_temperature(value):

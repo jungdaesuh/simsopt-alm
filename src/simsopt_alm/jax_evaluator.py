@@ -65,7 +65,15 @@ _FLUX_DEFINITIONS = {
 def _is_real_scalar(item) -> bool:
     if isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
         return False
-    return isinstance(item, (Real, np.floating, np.integer))
+    if isinstance(item, (Real, np.floating, np.integer)):
+        return True
+    if hasattr(item, "ndim") and hasattr(item, "dtype"):
+        try:
+            if item.ndim == 0:
+                return np.dtype(item.dtype).kind in ("f", "i", "u")
+        except (TypeError, ValueError):
+            return False
+    return False
 
 
 def _ordered_iterable(name: str, value) -> list:
@@ -168,6 +176,8 @@ def _require_count(
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
         raise ValueError(f"{name} must be an integer; got {value!r}")
     count = int(value)
+    if upper is None:
+        _require_real_float(name, count)
     if count < lower or (upper is not None and count > upper):
         bound_desc = (
             f"[{lower}, {upper}]" if upper is not None else f">= {lower}"
@@ -423,7 +433,7 @@ def _current_value(current) -> float:
         if getter is None:
             raise ValueError("current must expose .current or .get_value()")
         value = getter()
-    return float(value)
+    return _require_real_float("current value", value)
 
 
 def _current_is_free(current) -> bool:

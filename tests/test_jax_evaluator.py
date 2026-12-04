@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 
 import jax.numpy as jnp
@@ -27,6 +28,7 @@ from simsopt_alm.jax_evaluator import (
     Stage2JAXSpec,
     stage2_spec_from_simsopt,
 )
+from simsopt_alm.sqp import nonnegative_kkt_witness
 
 QA_INPUT = Path(simsopt_alm.__file__).parent / "data" / "input.LandremanPaul2021_QA"
 
@@ -251,6 +253,11 @@ class Stage2JAXEvaluatorTests(unittest.TestCase):
         np.testing.assert_allclose(spec_hi.surface_unitnormal, [[[1.0, 0.0, 0.0]]])
         with self.assertRaisesRegex(ValueError, "unit length"):
             replace(spec_hi, surface_unitnormal=np.array([[[1e200, 0.0, 0.0]]]))
+        # JAX array bounds and scalars are accepted cleanly; JAX bools are rejected.
+        w_jax = nonnegative_kkt_witness(
+            jnp.array([1.0]), jnp.array([]), (), x=jnp.array([0.0]), base_bounds=jnp.array([[-1.0, 1.0]])
+        )
+        self.assertAlmostEqual(w_jax.stationarity_norm, 1.0, places=12)
 
         # Invalid specs, controls, curves, currents, and collections fail cleanly.
         jit_before = ev.jit_compile_count
@@ -267,6 +274,9 @@ class Stage2JAXEvaluatorTests(unittest.TestCase):
             lambda: stage2_spec_from_simsopt([RotatedCurve(curve, 0.1, False)], [current], surface),
             lambda: stage2_spec_from_simsopt([CurvePlanarFourier(8, 1)], [current], surface),
             lambda: stage2_spec_from_simsopt([curve], [current + current], surface),
+            lambda: stage2_spec_from_simsopt(
+                [curve], [SimpleNamespace(current=10**400, x=[10**400])], surface
+            ),
             lambda: stage2_spec_from_simsopt({curve}, [current], surface),
         ):
             with self.assertRaises(ValueError):

@@ -67,7 +67,15 @@ _MAX_FINITE_SCALE = 1.0e300
 def _is_real_scalar(item) -> bool:
     if isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
         return False
-    return isinstance(item, (Real, np.floating, np.integer))
+    if isinstance(item, (Real, np.floating, np.integer)):
+        return True
+    if hasattr(item, "ndim") and hasattr(item, "dtype"):
+        try:
+            if item.ndim == 0:
+                return np.dtype(item.dtype).kind in ("f", "i", "u")
+        except (TypeError, ValueError):
+            return False
+    return False
 
 
 def _is_strict_int(item) -> bool:
@@ -189,22 +197,27 @@ def fourier_sobolev_scales(
             scales[index] = non_fourier_value
             continue
         digits = match.group(2).lstrip("0")
-        if not digits or power_value == 0.0:
+        if not digits:
             scales[index] = 1.0
-        elif len(digits) > 309:
-            scales[index] = min_scale_value
+        elif power_value == 0.0:
+            scales[index] = max(min_scale_value, 1.0)
+        elif len(digits) <= 18:
+            with np.errstate(over="ignore", under="ignore"):
+                raw_scale = float(int(digits)) ** (-power_value)
+            scales[index] = max(
+                min_scale_value,
+                raw_scale if np.isfinite(raw_scale) else 0.0,
+            )
         else:
-            try:
-                mode_f = float(int(digits))
-            except OverflowError:
-                scales[index] = min_scale_value
+            log_mode = float(np.log(float(digits[:18]))) + (
+                len(digits) - 18
+            ) * float(np.log(10.0))
+            neg_log = -power_value * log_mode
+            if not np.isfinite(neg_log) or neg_log < -750.0:
+                raw_scale = 0.0
             else:
-                with np.errstate(over="ignore", under="ignore"):
-                    raw_scale = mode_f ** (-power_value)
-                scales[index] = max(
-                    min_scale_value,
-                    raw_scale if np.isfinite(raw_scale) else 0.0,
-                )
+                raw_scale = float(np.exp(neg_log))
+            scales[index] = max(min_scale_value, raw_scale)
     return scales
 
 

@@ -314,6 +314,9 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
             lambda: minimize_boxed_sqp([0.0], ["c"], _quadratic_physics, constraint_margins=-1.0),
             lambda: minimize_boxed_sqp([np.nan], [], _quadratic_physics),
             lambda: minimize_boxed_sqp([0.0], [], _quadratic_physics, topological_constraint_indices=(0,)),
+            lambda: minimize_alm_sqp_hybrid(
+                [0.0], [], lambda x: ALMPhysics(0.0, [0.0], [], []), max_physics_evals=10**400
+            ),
             lambda: nonnegative_kkt_witness([1.0], [0.0], ([1.0],), x=[np.nan]),
             lambda: nonnegative_kkt_witness([1.0], [0.0], {0: [1.0]}),
             lambda: nonnegative_kkt_witness([1.0], [0.0], ([1.0],), stationarity_tol=True),

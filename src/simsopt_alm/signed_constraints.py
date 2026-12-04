@@ -86,7 +86,7 @@ COORDINATE_BOUND = 1.0e100
 
 def _require_finite_scalar(name: str, value) -> float:
     """``value`` as a finite real float; ``ValueError`` for bools, complex, or nonfinite."""
-    if isinstance(value, (bool, np.bool_)) or np.iscomplexobj(value):
+    if not _is_real_scalar(value):
         raise ValueError(f"{name} must be a real finite number; got {value!r}")
     try:
         scalar = float(value)
@@ -111,7 +111,15 @@ def require_smoothing_temperature(temperature) -> float:
 def _is_real_scalar(item) -> bool:
     if isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
         return False
-    return isinstance(item, (Real, np.floating, np.integer))
+    if isinstance(item, (Real, np.floating, np.integer)):
+        return True
+    if hasattr(item, "ndim") and hasattr(item, "dtype"):
+        try:
+            if item.ndim == 0:
+                return np.dtype(item.dtype).kind in ("f", "i", "u")
+        except (TypeError, ValueError):
+            return False
+    return False
 
 
 def _ordered_iterable(name: str, value) -> list:

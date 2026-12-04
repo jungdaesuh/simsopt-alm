@@ -88,6 +88,7 @@ def _finite_int(name: str, value, minimum: Optional[int] = None) -> int:
     if not _is_strict_int(value):
         raise ValueError(f"{name} must be an integer")
     value_i = int(value)
+    _finite_float(name, value_i)
     if minimum is not None and value_i < minimum:
         raise ValueError(f"{name} must be >= {minimum}")
     return value_i
@@ -110,15 +111,9 @@ def _nonnegative_float(name: str, value) -> float:
 def _optional_nonnegative_tol(name: str, value) -> Optional[float]:
     if value is None:
         return None
-    if isinstance(value, (bool, np.bool_)):
+    if not _is_real_scalar(value):
         raise ValueError(f"{name} must be a nonnegative finite float")
-    if isinstance(value, Real):
-        return _nonnegative_float(name, value)
-    if np.ndim(value) == 0:
-        scalar = np.asarray(value)
-        if scalar.dtype.kind in ("i", "u", "f"):
-            return _nonnegative_float(name, float(scalar))
-    raise ValueError(f"{name} must be a nonnegative finite float")
+    return _nonnegative_float(name, value)
 
 
 def _max_violation(values: np.ndarray) -> float:
@@ -4636,7 +4631,11 @@ def minimize_alm_sqp_hybrid(
         raise TypeError("sqp_settings must be an SQPSettings instance")
 
     if total_budget is not None:
-        alm_budget = max(1, int(round(total_budget * fraction)))
+        with np.errstate(over="ignore", under="ignore"):
+            raw_alm_budget = total_budget * fraction
+        if not np.isfinite(raw_alm_budget):
+            raise ValueError("max_physics_evals * alm_eval_fraction overflowed")
+        alm_budget = max(1, int(round(raw_alm_budget)))
         if alm_cfg.max_physics_evals is not None:
             alm_budget = min(alm_budget, int(alm_cfg.max_physics_evals))
         alm_cfg = replace(alm_cfg, max_physics_evals=alm_budget)
