@@ -1384,10 +1384,11 @@ def _iterative_refine_free_rows(
                 break
 
         # Exact arbitrary-precision rational RREF + Extended-Euclid / CRT ray
-        # solver for small free-row cones. Finds exact float64 witnesses without
-        # any integer step cap (e.g. prime pairs like 10007*u0 - 10009*u1 = 1
-        # or multi-column coprime tuples like 6*u0 + 10*u1 - 15*u2 = 1 at 2**100).
-        if best_s > 1e-15 and 1 <= a_f.shape[0] <= 8 and 1 <= m <= 16:
+        # solver over bipartite connected components of nonzero rows & columns.
+        # Handles arbitrary zero-padding, disjoint blocks (e.g. kron(I_k, A)),
+        # prime pairs, multi-column coprime tuples, and coupled back-substitution
+        # without any integer step cap.
+        if best_s > 1e-15 and a_f.shape[0] > 0 and m > 0:
             def _igcd(a_val: int, b_val: int) -> int:
                 a_cur = abs(a_val)
                 b_cur = abs(b_val)
@@ -1407,6 +1408,9 @@ def _iterative_refine_free_rows(
                     x0, x1 = x1, x0 - q_div * x1
                     y0, y1 = y1, y0 - q_div * y1
                 return r0, sa * x0, sb * y0
+
+            def _ceil_div(num: int, den: int) -> int:
+                return -((-num) // den)
 
             def _split_odd(n_val: int) -> Tuple[int, int]:
                 tz = (n_val & -n_val).bit_length() - 1
@@ -1453,20 +1457,174 @@ def _iterative_refine_free_rows(
                 lcm = (m1 // g_m) * m2
                 return (r1 + m1 * step) % lcm, lcm
 
-            def _try_exact_subset(cols_sub: List[int]) -> None:
-                if best_s == 0.0 or not cols_sub:
-                    return
-                nf_s = int(a_f.shape[0])
-                mc_s = len(cols_sub)
-                # Convert finite float64 entries of A[:, cols_sub] and -g_f to
-                # exact integers stripped of their common power-of-2 exponent.
+            def _solve_1d_int_nonneg(
+                row_int: List[int], rhs_int: int
+            ) -> Optional[Tuple[List[int], int]]:
+                """Solve sum_q row_int[q] * (x[q] / 2^k) == rhs_int with x[q] >= 0."""
+                mc_1 = len(row_int)
+                if rhs_int == 0:
+                    return [0] * mc_1, 0
+                nz_c = [q for q, av in enumerate(row_int) if av != 0]
+                if not nz_c:
+                    return None
+                pos_c = [q for q in nz_c if row_int[q] > 0]
+                neg_c = [q for q in nz_c if row_int[q] < 0]
+                if not pos_c or not neg_c:
+                    # Single-sign equation: only solvable if one column divides rhs cleanly.
+                    for q in nz_c:
+                        av = row_int[q]
+                        if (av > 0 and rhs_int > 0) or (av < 0 and rhs_int < 0):
+                            g_1 = _igcd(av, rhs_int)
+                            den_1 = abs(av) // g_1
+                            v2_d, odd_d = _split_odd(den_1)
+                            if odd_d == 1:
+                                x_out = [0] * mc_1
+                                x_out[q] = abs(rhs_int) // g_1
+                                return x_out, v2_d
+                    return None
+                g_acc = abs(row_int[nz_c[0]])
+                coeffs_acc = [0] * mc_1
+                coeffs_acc[nz_c[0]] = 1 if row_int[nz_c[0]] > 0 else -1
+                for q in nz_c[1:]:
+                    g_new, x_g, y_g = _iegcd(g_acc, row_int[q])
+                    coeffs_acc = [c_v * x_g for c_v in coeffs_acc]
+                    coeffs_acc[q] += y_g
+                    g_acc = g_new
+                v2_g, odd_g = _split_odd(g_acc)
+                if rhs_int % odd_g != 0:
+                    return None
+                v2_rhs = (rhs_int & -rhs_int).bit_length() - 1
+                k_pow = max(0, v2_g - v2_rhs)
+                mult0 = (rhs_int << k_pow) // g_acc
+                x_sol = [c_v * mult0 for c_v in coeffs_acc]
+                p0 = pos_c[0]
+                n0 = neg_c[0]
+                ap0 = row_int[p0]
+                an0 = -row_int[n0]
+                for q in nz_c:
+                    if x_sol[q] < 0:
+                        if row_int[q] > 0:
+                            step_l = _ceil_div(-x_sol[q], an0)
+                            x_sol[q] += step_l * an0
+                            x_sol[n0] += step_l * row_int[q]
+                        else:
+                            step_l = _ceil_div(-x_sol[q], ap0)
+                            x_sol[q] += step_l * ap0
+                            x_sol[p0] += step_l * (-row_int[q])
+                if not all(xv >= 0 for xv in x_sol):
+                    return None
+                # Pairwise nonnegative reduction shrinks coordinates well below 53 bits.
+                for _ in range(3):
+                    reduced = False
+                    for pq in pos_c:
+                        ap = row_int[pq]
+                        for nq in neg_c:
+                            an = -row_int[nq]
+                            g_pn = _igcd(ap, an)
+                            dp = an // g_pn
+                            dn = ap // g_pn
+                            t_red = min(x_sol[pq] // dp, x_sol[nq] // dn)
+                            if t_red > 0:
+                                x_sol[pq] -= t_red * dp
+                                x_sol[nq] -= t_red * dn
+                                reduced = True
+                    if not reduced:
+                        break
+                return x_sol, k_pow
+
+            def _find_components(
+                cols_elig: List[int],
+            ) -> List[Tuple[List[int], List[int]]]:
+                """Decompose nonzero rows and cols_elig into bipartite connected components."""
+                if not cols_elig:
+                    return []
+                a_sub_c = a_f[:, cols_elig]
+                nz_r = [int(i) for i in np.flatnonzero(np.any(a_sub_c != 0.0, axis=1))]
+                if not nz_r:
+                    return []
+                r_to_cols: Dict[int, List[int]] = {}
+                c_to_rows: Dict[int, List[int]] = {j: [] for j in cols_elig}
+                for ri in nz_r:
+                    row_nz = [j for j in cols_elig if a_f[ri, j] != 0.0]
+                    r_to_cols[ri] = row_nz
+                    for j in row_nz:
+                        c_to_rows[j].append(ri)
+                vis_r: set = set()
+                vis_c: set = set()
+                comps: List[Tuple[List[int], List[int]]] = []
+                for ri in nz_r:
+                    if ri in vis_r:
+                        continue
+                    q_r = [ri]
+                    vis_r.add(ri)
+                    comp_r: List[int] = []
+                    comp_c: List[int] = []
+                    while q_r:
+                        cur_r = q_r.pop()
+                        comp_r.append(cur_r)
+                        for cj in r_to_cols[cur_r]:
+                            if cj not in vis_c:
+                                vis_c.add(cj)
+                                comp_c.append(cj)
+                                for nr in c_to_rows[cj]:
+                                    if nr not in vis_r:
+                                        vis_r.add(nr)
+                                        q_r.append(nr)
+                    comp_r.sort()
+                    # Keep active-positive columns before zero columns as pivots.
+                    comp_c.sort(key=lambda j: (0 if best_u[j] > 0.0 else 1, j))
+                    comps.append((comp_r, comp_c))
+                return comps
+
+            def _solve_exact_component(
+                comp_rows: List[int], comp_cols: List[int]
+            ) -> Optional[np.ndarray]:
+                """Return best exact-candidate local vector u_loc (len comp_cols) for one component."""
+                nf_s = len(comp_rows)
+                mc_s = len(comp_cols)
+                if nf_s == 0 or mc_s == 0 or nf_s > 12 or mc_s > 24:
+                    return None
+                a_loc = a_f[np.ix_(comp_rows, comp_cols)]
+                g_loc = g_f[comp_rows]
+                s_loc = constraint_slack[comp_cols]
+                u_init_loc = best_u[comp_cols].copy()
+                r_init_loc = _exact_linear_residual(g_loc, a_loc, u_init_loc)
+                best_loc_s = (
+                    float(np.max(np.abs(r_init_loc)))
+                    if np.all(np.isfinite(r_init_loc))
+                    else np.inf
+                )
+                if best_loc_s == 0.0:
+                    return u_init_loc
+                best_loc_u: Optional[np.ndarray] = None
+                best_loc_c = float(np.sum(s_loc * u_init_loc))
+
+                def _consider_loc(u_cand: np.ndarray) -> None:
+                    nonlocal best_loc_u, best_loc_s, best_loc_c
+                    if not (np.all(np.isfinite(u_cand)) and np.all(u_cand >= 0.0)):
+                        return
+                    r_c = _exact_linear_residual(g_loc, a_loc, u_cand)
+                    if not np.all(np.isfinite(r_c)):
+                        return
+                    sc_val = float(np.max(np.abs(r_c)))
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        cc_val = float(np.sum(s_loc * u_cand))
+                    if not np.isfinite(cc_val):
+                        return
+                    if complementarity_tol is not None and cc_val > complementarity_tol:
+                        return
+                    if best_loc_u is None or (sc_val, cc_val) < (best_loc_s, best_loc_c):
+                        best_loc_u = u_cand.copy()
+                        best_loc_s = sc_val
+                        best_loc_c = cc_val
+
+                # Strip common power-of-2 exponent across A_loc and -g_loc.
                 e_min: Optional[int] = None
                 e_max: Optional[int] = None
                 ratios_a: List[List[Tuple[int, int]]] = []
                 ratios_b: List[Tuple[int, int]] = []
                 for i in range(nf_s):
-                    b_val = float(-g_f[i])
-                    bn, bd = b_val.as_integer_ratio()
+                    bn, bd = float(-g_loc[i]).as_integer_ratio()
                     ratios_b.append((bn, bd))
                     if bn != 0:
                         tz = (bn & -bn).bit_length() - 1
@@ -1474,8 +1632,8 @@ def _iterative_refine_free_rows(
                         e_min = e2 if e_min is None else min(e_min, e2)
                         e_max = e2 if e_max is None else max(e_max, e2)
                     row_r: List[Tuple[int, int]] = []
-                    for j in cols_sub:
-                        an, ad = float(a_f[i, j]).as_integer_ratio()
+                    for q in range(mc_s):
+                        an, ad = float(a_loc[i, q]).as_integer_ratio()
                         row_r.append((an, ad))
                         if an != 0:
                             tz = (an & -an).bit_length() - 1
@@ -1484,7 +1642,7 @@ def _iterative_refine_free_rows(
                             e_max = e2 if e_max is None else max(e_max, e2)
                     ratios_a.append(row_r)
                 if e_min is None or e_max is None or (e_max - e_min) > 2200:
-                    return
+                    return None
 
                 def _to_int(num: int, den: int) -> int:
                     if num == 0:
@@ -1498,58 +1656,25 @@ def _iterative_refine_free_rows(
                 ]
                 b_int = [_to_int(bn, bd) for bn, bd in ratios_b]
 
-                # 1D exact multi-column Extended-Euclid handles coprime tuples
-                # (e.g. 6*u0 + 10*u1 - 15*u2 = 1) where no 2-column pair works.
-                if nf_s == 1 and b_int[0] != 0:
-                    row0 = a_int[0]
-                    rhs0 = b_int[0]
-                    pos_c = [q for q, av in enumerate(row0) if av > 0]
-                    neg_c = [q for q, av in enumerate(row0) if av < 0]
-                    if pos_c and neg_c:
-                        nz_c = [q for q, av in enumerate(row0) if av != 0]
-                        g_acc = abs(row0[nz_c[0]])
-                        coeffs_acc = [0] * mc_s
-                        coeffs_acc[nz_c[0]] = 1 if row0[nz_c[0]] > 0 else -1
-                        for q in nz_c[1:]:
-                            g_new, x_g, y_g = _iegcd(g_acc, row0[q])
-                            coeffs_acc = [c_v * x_g for c_v in coeffs_acc]
-                            coeffs_acc[q] += y_g
-                            g_acc = g_new
-                        v2_g, odd_g = _split_odd(g_acc)
-                        if rhs0 % odd_g == 0:
-                            v2_rhs = (rhs0 & -rhs0).bit_length() - 1
-                            k_pow = max(0, v2_g - v2_rhs)
-                            mult0 = (rhs0 << k_pow) // g_acc
-                            x_sol = [c_v * mult0 for c_v in coeffs_acc]
-                            p0 = pos_c[0]
-                            n0 = neg_c[0]
-                            ap0 = row0[p0]
-                            an0 = -row0[n0]
-                            for q in nz_c:
-                                if x_sol[q] < 0:
-                                    if row0[q] > 0:
-                                        step_l = -((-x_sol[q]) // an0)
-                                        x_sol[q] += step_l * an0
-                                        x_sol[n0] += step_l * row0[q]
-                                    else:
-                                        step_l = -((-x_sol[q]) // ap0)
-                                        x_sol[q] += step_l * ap0
-                                        x_sol[p0] += step_l * (-row0[q])
-                            if all(xv >= 0 for xv in x_sol):
-                                u_mc = np.zeros(m, dtype=float)
-                                mc_ok = True
-                                den_k = 1 << k_pow
-                                for q, j in enumerate(cols_sub):
-                                    if x_sol[q] > 0:
-                                        fv = _ratio_to_float(x_sol[q], den_k)
-                                        if not np.isfinite(fv):
-                                            mc_ok = False
-                                            break
-                                        u_mc[j] = fv
-                                if mc_ok:
-                                    _consider(u_mc)
-                                    if best_s == 0.0:
-                                        return
+                # 1D exact multi-column Extended-Euclid (handles coprime tuples).
+                if nf_s == 1:
+                    sol_1d = _solve_1d_int_nonneg(a_int[0], b_int[0])
+                    if sol_1d is not None:
+                        x_sol, k_pow = sol_1d
+                        u_mc = np.zeros(mc_s, dtype=float)
+                        mc_ok = True
+                        den_k = 1 << k_pow
+                        for q in range(mc_s):
+                            if x_sol[q] > 0:
+                                fv = _ratio_to_float(x_sol[q], den_k)
+                                if not np.isfinite(fv):
+                                    mc_ok = False
+                                    break
+                                u_mc[q] = fv
+                        if mc_ok:
+                            _consider_loc(u_mc)
+                            if best_loc_s == 0.0:
+                                return best_loc_u
 
                 # Exact rational Gauss-Jordan RREF on [A_int | b_int].
                 mat_q: List[List[Tuple[int, int]]] = [
@@ -1586,44 +1711,41 @@ def _iterative_refine_free_rows(
                             max(abs(cn).bit_length(), cd.bit_length()) > 4096
                             for cn, cd in new_row
                         ):
-                            return
+                            return best_loc_u
                         mat_q[r_other] = new_row
                     piv_cols.append(col_q)
                     r_cur += 1
 
-                # Algebraically inconsistent check.
                 for r_rem in range(r_cur, nf_s):
                     if mat_q[r_rem][mc_s][0] != 0:
-                        return
+                        return best_loc_u
                 if not piv_cols:
-                    return
+                    return best_loc_u
                 piv_set = set(piv_cols)
                 free_cols = [q for q in range(mc_s) if q not in piv_set]
                 rank_r = len(piv_cols)
 
                 # Candidate 0: exact rational basic vertex (u_free = 0).
                 if all(mat_q[i][mc_s][0] >= 0 for i in range(rank_r)):
-                    u_bas = np.zeros(m, dtype=float)
+                    u_bas = np.zeros(mc_s, dtype=float)
                     bas_ok = True
                     for i, pq in enumerate(piv_cols):
                         fv = _ratio_to_float(mat_q[i][mc_s][0], mat_q[i][mc_s][1])
                         if not np.isfinite(fv):
                             bas_ok = False
                             break
-                        u_bas[cols_sub[pq]] = fv
+                        u_bas[pq] = fv
                     if bas_ok:
-                        _consider(u_bas)
-                        if best_s == 0.0:
-                            return
+                        _consider_loc(u_bas)
+                        if best_loc_s == 0.0:
+                            return best_loc_u
 
                 # 1-free-variable exact rational ray + CRT dyadic congruence.
                 for fq in free_cols:
-                    if best_s == 0.0:
-                        return
+                    if best_loc_s == 0.0:
+                        return best_loc_u
                     c_vec = [mat_q[i][mc_s] for i in range(rank_r)]
                     d_vec = [(-mat_q[i][fq][0], mat_q[i][fq][1]) for i in range(rank_r)]
-                    # Exact feasibility interval t in [t_lo, t_hi] with t >= 0
-                    # and c_i + d_i * t >= 0 for every pivot i.
                     t_lo: Tuple[int, int] = (0, 1)
                     t_hi: Optional[Tuple[int, int]] = None
                     ray_feas = True
@@ -1648,11 +1770,11 @@ def _iterative_refine_free_rows(
                         continue
 
                     def _eval_ray_t(t_num: int, t_den: int) -> None:
-                        u_ry = np.zeros(m, dtype=float)
+                        u_ry = np.zeros(mc_s, dtype=float)
                         ft = _ratio_to_float(t_num, t_den)
                         if not (np.isfinite(ft) and ft >= 0.0):
                             return
-                        u_ry[cols_sub[fq]] = ft
+                        u_ry[fq] = ft
                         for i, pq in enumerate(piv_cols):
                             cn, cd = c_vec[i]
                             dn, dd = d_vec[i]
@@ -1663,21 +1785,17 @@ def _iterative_refine_free_rows(
                             fp = _ratio_to_float(pn, pd)
                             if not np.isfinite(fp):
                                 return
-                            u_ry[cols_sub[pq]] = fp
-                        _consider(u_ry)
+                            u_ry[pq] = fp
+                        _consider_loc(u_ry)
 
-                    # Try exact rational ray endpoints (adjacent basic vertices).
                     _eval_ray_t(t_lo[0], t_lo[1])
-                    if best_s == 0.0:
-                        return
+                    if best_loc_s == 0.0:
+                        return best_loc_u
                     if t_hi is not None and (t_hi[0] * t_lo[1] != t_lo[0] * t_hi[1]):
                         _eval_ray_t(t_hi[0], t_hi[1])
-                        if best_s == 0.0:
-                            return
+                        if best_loc_s == 0.0:
+                            return best_loc_u
 
-                    # Choose power-of-2 grid exponents e_t for t = k * 2**e_t:
-                    # 0 (exact integers), tiny ULP scale near c_vec (satisfies
-                    # tight complementarity slack), and scale near t_lo.
                     e_candidates: List[int] = [0]
                     c_max_f = 0.0
                     for cn, cd in c_vec:
@@ -1697,13 +1815,11 @@ def _iterative_refine_free_rows(
                             e_candidates.append(e_tl)
 
                     for e_t in e_candidates:
-                        if best_s == 0.0:
-                            return
-                        # t = k / (1 << (-e_t)) since e_t <= 0.
+                        if best_loc_s == 0.0:
+                            return best_loc_u
                         shift_neg = -e_t
                         t_scale_den = 1 << shift_neg
-                        # Compute exact integer k bounds from [t_lo, t_hi].
-                        k_lo_i = -((-(t_lo[0] << shift_neg)) // t_lo[1])
+                        k_lo_i = _ceil_div(t_lo[0] << shift_neg, t_lo[1])
                         if k_lo_i < 0:
                             k_lo_i = 0
                         k_hi_i: Optional[int] = (
@@ -1719,7 +1835,6 @@ def _iterative_refine_free_rows(
                         for i in range(rank_r):
                             cn, cd = c_vec[i]
                             dn, dd = d_vec[i]
-                            # u_i(k) = (cn * dd * 2^s + dn * cd * k) / (cd * dd * 2^s)
                             n_i = (cn * dd) << shift_neg
                             m_i = dn * cd
                             d_i = cd * dd
@@ -1743,16 +1858,109 @@ def _iterative_refine_free_rows(
                                 break
                         if not crt_ok:
                             continue
-                        # Smallest k >= k_lo_i with k == crt_r (mod crt_m).
-                        step_k = -((-(k_lo_i - crt_r)) // crt_m)
+                        step_k = _ceil_div(k_lo_i - crt_r, crt_m)
                         k_star = crt_r + step_k * crt_m
                         if k_hi_i is None or k_star <= k_hi_i:
                             _eval_ray_t(k_star, t_scale_den)
-                            if best_s == 0.0:
-                                return
+                            if best_loc_s == 0.0:
+                                return best_loc_u
 
-            # Prefer active positive columns as pivots and zero columns as free
-            # ray variables; try zero-slack columns first so comp_gap stays 0.
+                # Multi-free-variable sequential row substitution (handles
+                # coupled triangular/multi-free components where >= 2 free
+                # columns must be simultaneously nonzero).
+                if best_loc_s > 0.0 and len(free_cols) >= 2 and rank_r >= 1:
+                    known_f: Dict[int, Tuple[int, int]] = {}
+                    rem_rows = list(range(rank_r))
+                    seq_ok = True
+                    while rem_rows and seq_ok:
+                        # Pick unresolved pivot row with fewest unknown free cols.
+                        best_ri = min(
+                            rem_rows,
+                            key=lambda ri: sum(
+                                1
+                                for fq_k in free_cols
+                                if fq_k not in known_f and mat_q[ri][fq_k][0] != 0
+                            ),
+                        )
+                        rem_rows.remove(best_ri)
+                        # Compute residual RHS after substituting known_f.
+                        rhs_q = mat_q[best_ri][mc_s]
+                        for fq_k, fv_q in known_f.items():
+                            if mat_q[best_ri][fq_k][0] != 0:
+                                rhs_q = _q_sub(rhs_q, _q_mul(mat_q[best_ri][fq_k], fv_q))
+                        unk_f = [
+                            fq_k
+                            for fq_k in free_cols
+                            if fq_k not in known_f and mat_q[best_ri][fq_k][0] != 0
+                        ]
+                        if not unk_f:
+                            if rhs_q[0] < 0:
+                                seq_ok = False
+                            continue
+                        # Clear denominators for equation: u_piv + sum c_q u_fq == rhs_q
+                        l_den = rhs_q[1]
+                        for fq_k in unk_f:
+                            d_f = mat_q[best_ri][fq_k][1]
+                            l_den = (l_den // _igcd(l_den, d_f)) * d_f
+                        if l_den.bit_length() > 2048:
+                            seq_ok = False
+                            break
+                        eq_int = [l_den] + [
+                            (mat_q[best_ri][fq_k][0] * (l_den // mat_q[best_ri][fq_k][1]))
+                            for fq_k in unk_f
+                        ]
+                        rhs_eq = rhs_q[0] * (l_den // rhs_q[1])
+                        sol_eq = _solve_1d_int_nonneg(eq_int, rhs_eq)
+                        if sol_eq is None:
+                            seq_ok = False
+                            break
+                        x_eq, k_eq = sol_eq
+                        den_eq = 1 << k_eq
+                        for idx_u, fq_k in enumerate(unk_f):
+                            known_f[fq_k] = _q_norm(x_eq[idx_u + 1], den_eq)
+                    if seq_ok:
+                        u_seq = np.zeros(mc_s, dtype=float)
+                        for fq_k, (fn_q, fd_q) in known_f.items():
+                            fv = _ratio_to_float(fn_q, fd_q)
+                            if not (np.isfinite(fv) and fv >= 0.0):
+                                seq_ok = False
+                                break
+                            u_seq[fq_k] = fv
+                        if seq_ok:
+                            for i, pq in enumerate(piv_cols):
+                                val_q = mat_q[i][mc_s]
+                                for fq_k, fv_q in known_f.items():
+                                    if mat_q[i][fq_k][0] != 0:
+                                        val_q = _q_sub(val_q, _q_mul(mat_q[i][fq_k], fv_q))
+                                if val_q[0] < 0:
+                                    seq_ok = False
+                                    break
+                                fv = _ratio_to_float(val_q[0], val_q[1])
+                                if not np.isfinite(fv):
+                                    seq_ok = False
+                                    break
+                                u_seq[pq] = fv
+                        if seq_ok:
+                            _consider_loc(u_seq)
+
+                return best_loc_u
+
+            def _try_exact_components(cols_elig: List[int]) -> None:
+                if best_s == 0.0 or not cols_elig:
+                    return
+                comps = _find_components(cols_elig)
+                if not comps:
+                    return
+                u_comb = best_u.copy()
+                any_changed = False
+                for comp_r, comp_c in comps:
+                    u_loc = _solve_exact_component(comp_r, comp_c)
+                    if u_loc is not None:
+                        u_comb[comp_c] = u_loc
+                        any_changed = True
+                if any_changed:
+                    _consider(u_comb)
+
             active_pos = [
                 j
                 for j in range(m)
@@ -1766,153 +1974,178 @@ def _iterative_refine_free_rows(
             ordered_all = active_pos + active_zero
             zero_slack_cols = [j for j in ordered_all if constraint_slack[j] == 0.0]
             if zero_slack_cols:
-                _try_exact_subset(zero_slack_cols)
+                _try_exact_components(zero_slack_cols)
             if (
                 best_s > 0.0
                 and len(ordered_all) > len(zero_slack_cols)
                 and (complementarity_tol is None or complementarity_tol > 0.0)
             ):
-                _try_exact_subset(ordered_all)
+                _try_exact_components(ordered_all)
 
-        # Global small-dyadic cone MILP fallback when local ULP refinement
-        # cannot bridge a large distance to an exact float64 solution (e.g.
-        # non-power-of-2 huge scales such as 1e50..1e300 with coprime mantissas).
-        if best_s > 1e-15 and 1 <= a_f.shape[0] <= 8 and 1 <= m <= 16:
-            g_peak = float(np.max(np.abs(g_f)))
-            if np.isfinite(g_peak) and g_peak > 0.0:
-                for shift_bits in (None, 0, -1, -2):
-                    if best_s == 0.0:
-                        break
-                    elig_list: List[int] = []
-                    step_list: List[float] = []
-                    for j in range(m):
-                        if not np.any(a_f[:, j] != 0.0):
+            # Global small-dyadic cone MILP fallback per connected component when
+            # local ULP refinement and exact 1-ray/sequential rational solvers
+            # leave a residual (e.g. non-power-of-2 huge scales 1e50..1e300).
+            if best_s > 1e-15:
+                milp_cols = (
+                    zero_slack_cols
+                    if (complementarity_tol is not None and complementarity_tol <= 0.0)
+                    else ordered_all
+                )
+                comps_m = _find_components(milp_cols)
+                if comps_m:
+                    u_m_comb = best_u.copy()
+                    any_m_changed = False
+                    for comp_r, comp_c in comps_m:
+                        nf_c = len(comp_r)
+                        mc_c = len(comp_c)
+                        if not (1 <= nf_c <= 8 and 1 <= mc_c <= 16):
                             continue
-                        c_j = float(col_scale[j])
-                        if not (np.isfinite(c_j) and c_j > 1e-300):
+                        a_c = a_f[np.ix_(comp_r, comp_c)]
+                        g_c_vec = g_f[comp_r]
+                        r_c_cur = _exact_linear_residual(g_c_vec, a_c, best_u[comp_c])
+                        if np.all(np.isfinite(r_c_cur)) and float(np.max(np.abs(r_c_cur))) <= 1e-15:
                             continue
-                        if (
-                            complementarity_tol is not None
-                            and complementarity_tol <= 0.0
-                            and constraint_slack[j] > 0.0
-                        ):
+                        g_peak = float(np.max(np.abs(g_c_vec)))
+                        if not (np.isfinite(g_peak) and g_peak > 0.0):
                             continue
-                        if shift_bits is None:
-                            st_j = 1.0
-                        else:
-                            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
-                                u_ref = max(float(best_u[j]), g_peak / c_j)
-                            if not (np.isfinite(u_ref) and u_ref > 0.0):
+                        best_cm_s = (
+                            float(np.max(np.abs(r_c_cur)))
+                            if np.all(np.isfinite(r_c_cur))
+                            else np.inf
+                        )
+                        best_cm_u: Optional[np.ndarray] = None
+                        for shift_bits in (None, 0, -1, -2):
+                            if best_cm_s == 0.0:
+                                break
+                            elig_q: List[int] = []
+                            step_q: List[float] = []
+                            for q_idx, j_col in enumerate(comp_c):
+                                c_j = float(col_scale[j_col])
+                                if not (np.isfinite(c_j) and c_j > 1e-300):
+                                    continue
+                                if shift_bits is None:
+                                    st_j = 1.0
+                                else:
+                                    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                                        u_ref = max(float(best_u[j_col]), g_peak / c_j)
+                                    if not (np.isfinite(u_ref) and u_ref > 0.0):
+                                        continue
+                                    _, exp_j = np.frexp(u_ref)
+                                    exp_s = min(1023, max(-1022, int(exp_j) + shift_bits))
+                                    st_j = float(np.ldexp(1.0, exp_s))
+                                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                    a_col_st = a_c[:, q_idx] * st_j
+                                if np.isfinite(st_j) and st_j > 0.0 and np.all(np.isfinite(a_col_st)):
+                                    elig_q.append(q_idx)
+                                    step_q.append(st_j)
+                            if not elig_q:
                                 continue
-                            _, exp_j = np.frexp(u_ref)
-                            exp_s = min(1023, max(-1022, int(exp_j) + shift_bits))
-                            st_j = float(np.ldexp(1.0, exp_s))
-                        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                            a_col_st = a_f[:, j] * st_j
-                        if np.isfinite(st_j) and st_j > 0.0 and np.all(np.isfinite(a_col_st)):
-                            elig_list.append(j)
-                            step_list.append(st_j)
-                    if not elig_list:
-                        continue
-                    elig = np.asarray(elig_list, dtype=int)
-                    st_vec = np.asarray(step_list, dtype=float)
-                    k_e = int(elig.size)
-                    n_f = int(a_f.shape[0])
-                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                        a_st = a_f[:, elig] * st_vec[np.newaxis, :]
-                    if not np.all(np.isfinite(a_st)):
-                        continue
-                    n_v = k_e + 2 * n_f
-                    c_g = np.zeros(n_v, dtype=float)
-                    c_g[:k_e] = 1e-5
-                    int_g = np.zeros(n_v, dtype=int)
-                    int_g[:k_e] = 1
-                    lb_g = np.zeros(n_v, dtype=float)
-                    ub_g = np.full(n_v, np.inf, dtype=float)
-                    ub_g[:k_e] = 64.0
-                    rsc_g = np.maximum(np.abs(g_f), np.max(np.abs(a_st), axis=1))
-                    rsc_g = np.where(rsc_g > 1e-300, rsc_g, 1.0)
-                    rsc_g_peak = float(np.max(rsc_g))
-                    r_g: List[int] = []
-                    c_gi: List[int] = []
-                    v_g: List[float] = []
-                    clb_g: List[float] = []
-                    cub_g: List[float] = []
-                    rid_g = 0
-                    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
-                        for i in range(n_f):
-                            rsc_i = float(rsc_g[i])
-                            for q in range(k_e):
-                                vq = float(a_st[i, q] / rsc_i)
-                                if vq != 0.0:
-                                    r_g.append(rid_g)
-                                    c_gi.append(q)
-                                    v_g.append(vq)
-                            r_g.append(rid_g)
-                            c_gi.append(k_e + i)
-                            v_g.append(-1.0)
-                            r_g.append(rid_g)
-                            c_gi.append(k_e + n_f + i)
-                            v_g.append(1.0)
-                            rhs_i = float(-g_f[i] / rsc_i)
-                            clb_g.append(rhs_i)
-                            cub_g.append(rhs_i)
-                            w_i = rsc_i / rsc_g_peak if rsc_g_peak > 0.0 else 1.0
-                            c_g[k_e + i] = w_i
-                            c_g[k_e + n_f + i] = w_i
-                            rid_g += 1
-                    if (
-                        complementarity_tol is not None
-                        and np.any(constraint_slack[elig] > 0.0)
-                    ):
-                        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                            s_eg = constraint_slack[elig] * st_vec
-                        if np.all(np.isfinite(s_eg)):
-                            c_sc_g = max(
-                                abs(float(complementarity_tol)),
-                                _finite_vec_mag(s_eg),
-                                1e-300,
-                            )
-                        else:
-                            c_sc_g = np.inf
-                        if np.isfinite(c_sc_g):
-                            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
-                                for q in range(k_e):
-                                    if s_eg[q] != 0.0:
-                                        r_g.append(rid_g)
-                                        c_gi.append(q)
-                                        v_g.append(float(s_eg[q] / c_sc_g))
-                                clb_g.append(-np.inf)
-                                cub_g.append(float(complementarity_tol) / c_sc_g)
-                            rid_g += 1
-                    if (
-                        np.all(np.isfinite(v_g))
-                        and np.all(np.isfinite(cub_g))
-                        and not np.any(np.isnan(clb_g))
-                        and np.all(np.isfinite(c_g))
-                    ):
-                        try:
-                            g_res = milp(
-                                c=c_g,
-                                integrality=int_g,
-                                bounds=Bounds(lb_g, ub_g),
-                                constraints=LinearConstraint(
-                                    csc_matrix((v_g, (r_g, c_gi)), shape=(rid_g, n_v)),
-                                    clb_g,
-                                    cub_g,
-                                ),
-                                options={"time_limit": 0.1, "mip_rel_gap": 1e-11},
-                            )
-                        except (RuntimeError, ValueError):
-                            g_res = None
-                        if g_res is not None and g_res.success and g_res.x is not None:
-                            k_g_sol = np.maximum(0, np.round(g_res.x[:k_e]).astype(int))
+                            elig_arr = np.asarray(elig_q, dtype=int)
+                            st_vec = np.asarray(step_q, dtype=float)
+                            k_e = int(elig_arr.size)
                             with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                                u_vals = k_g_sol.astype(float) * st_vec
-                            if np.all(np.isfinite(u_vals)):
-                                u_glob = np.zeros(m, dtype=float)
-                                u_glob[elig] = u_vals
-                                _consider(u_glob)
+                                a_st = a_c[:, elig_arr] * st_vec[np.newaxis, :]
+                            if not np.all(np.isfinite(a_st)):
+                                continue
+                            n_v = k_e + 2 * nf_c
+                            c_g = np.zeros(n_v, dtype=float)
+                            c_g[:k_e] = 1e-5
+                            int_g = np.zeros(n_v, dtype=int)
+                            int_g[:k_e] = 1
+                            lb_g = np.zeros(n_v, dtype=float)
+                            ub_g = np.full(n_v, np.inf, dtype=float)
+                            ub_g[:k_e] = 64.0
+                            rsc_g = np.maximum(np.abs(g_c_vec), np.max(np.abs(a_st), axis=1))
+                            rsc_g = np.where(rsc_g > 1e-300, rsc_g, 1.0)
+                            rsc_g_peak = float(np.max(rsc_g))
+                            r_g: List[int] = []
+                            c_gi: List[int] = []
+                            v_g: List[float] = []
+                            clb_g: List[float] = []
+                            cub_g: List[float] = []
+                            rid_g = 0
+                            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                                for i in range(nf_c):
+                                    rsc_i = float(rsc_g[i])
+                                    for q in range(k_e):
+                                        vq = float(a_st[i, q] / rsc_i)
+                                        if vq != 0.0:
+                                            r_g.append(rid_g)
+                                            c_gi.append(q)
+                                            v_g.append(vq)
+                                    r_g.append(rid_g)
+                                    c_gi.append(k_e + i)
+                                    v_g.append(-1.0)
+                                    r_g.append(rid_g)
+                                    c_gi.append(k_e + nf_c + i)
+                                    v_g.append(1.0)
+                                    rhs_i = float(-g_c_vec[i] / rsc_i)
+                                    clb_g.append(rhs_i)
+                                    cub_g.append(rhs_i)
+                                    w_i = rsc_i / rsc_g_peak if rsc_g_peak > 0.0 else 1.0
+                                    c_g[k_e + i] = w_i
+                                    c_g[k_e + nf_c + i] = w_i
+                                    rid_g += 1
+                            comp_sl = np.array([constraint_slack[comp_c[q]] for q in elig_q], dtype=float)
+                            if complementarity_tol is not None and np.any(comp_sl > 0.0):
+                                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                    s_eg = comp_sl * st_vec
+                                if np.all(np.isfinite(s_eg)):
+                                    c_sc_g = max(
+                                        abs(float(complementarity_tol)),
+                                        _finite_vec_mag(s_eg),
+                                        1e-300,
+                                    )
+                                else:
+                                    c_sc_g = np.inf
+                                if np.isfinite(c_sc_g):
+                                    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                                        for q in range(k_e):
+                                            if s_eg[q] != 0.0:
+                                                r_g.append(rid_g)
+                                                c_gi.append(q)
+                                                v_g.append(float(s_eg[q] / c_sc_g))
+                                        clb_g.append(-np.inf)
+                                        cub_g.append(float(complementarity_tol) / c_sc_g)
+                                    rid_g += 1
+                            if (
+                                np.all(np.isfinite(v_g))
+                                and np.all(np.isfinite(cub_g))
+                                and not np.any(np.isnan(clb_g))
+                                and np.all(np.isfinite(c_g))
+                            ):
+                                try:
+                                    g_res = milp(
+                                        c=c_g,
+                                        integrality=int_g,
+                                        bounds=Bounds(lb_g, ub_g),
+                                        constraints=LinearConstraint(
+                                            csc_matrix((v_g, (r_g, c_gi)), shape=(rid_g, n_v)),
+                                            clb_g,
+                                            cub_g,
+                                        ),
+                                        options={"time_limit": 0.1, "mip_rel_gap": 1e-11},
+                                    )
+                                except (RuntimeError, ValueError):
+                                    g_res = None
+                                if g_res is not None and g_res.success and g_res.x is not None:
+                                    k_g_sol = np.maximum(0, np.round(g_res.x[:k_e]).astype(int))
+                                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                        u_vals = k_g_sol.astype(float) * st_vec
+                                    if np.all(np.isfinite(u_vals)):
+                                        u_cand_c = np.zeros(mc_c, dtype=float)
+                                        u_cand_c[elig_arr] = u_vals
+                                        r_cand_c = _exact_linear_residual(g_c_vec, a_c, u_cand_c)
+                                        if np.all(np.isfinite(r_cand_c)):
+                                            sc_cand = float(np.max(np.abs(r_cand_c)))
+                                            if sc_cand < best_cm_s:
+                                                best_cm_s = sc_cand
+                                                best_cm_u = u_cand_c
+                        if best_cm_u is not None:
+                            u_m_comb[comp_c] = best_cm_u
+                            any_m_changed = True
+                    if any_m_changed:
+                        _consider(u_m_comb)
     return best_u
 
 

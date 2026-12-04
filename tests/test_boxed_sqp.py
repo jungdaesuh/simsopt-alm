@@ -371,6 +371,22 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
                 stationarity_tol=1e-6, complementarity_tol=1e-6,
             )
             self.assertLessEqual(w_2p.stationarity_norm, 1e-6)
+            # 3-col coprime tuple, zero-padded constraints/coords, kron(I_3, a),
+            # dense row-mixed 3x9, and rank-1 redundant-row 2x3 at 2**100.
+            a3 = np.array([[1022117.0], [1028171.0], [-1032247.0]])
+            for mat_c, g_c in (
+                (a3, -np.ones(1)),
+                (np.array([[10007.0], [-10009.0]] + [[0.0]] * 15), -np.ones(1)),
+                (np.hstack([np.array([[10007.0], [-10009.0]]), np.zeros((2, 8))]), np.array([-1.0] + [0.0] * 8)),
+                (np.kron(np.eye(3), a3), -np.ones(3)),
+                (np.kron(np.eye(3), a3) @ np.array([[1.0, 1.0, 0.0], [1.0, 2.0, 1.0], [0.0, 1.0, 2.0]]).T, -(np.array([[1.0, 1.0, 0.0], [1.0, 2.0, 1.0], [0.0, 1.0, 2.0]]) @ np.ones(3))),
+                (np.hstack([a3, 2.0 * a3]), np.array([-1.0, -2.0])),
+            ):
+                w_c = nonnegative_kkt_witness(
+                    s100 * g_c, np.zeros(mat_c.shape[0]), s100 * mat_c,
+                    stationarity_tol=1e-6, complementarity_tol=1e-6,
+                )
+                self.assertLessEqual(w_c.stationarity_norm, 1e-6)
 
     def test_settings_inputs_and_result_dataclass_validation(self) -> None:
         for kwargs in (
