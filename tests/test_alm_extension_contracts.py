@@ -332,11 +332,16 @@ class AlmEvaluationSchemaCompletenessTests(unittest.TestCase):
     application adds beyond these stay undeclared diagnostics."""
 
     def test_the_package_module_list_is_complete(self):
-        # Every solver module; signed_constraints (simsopt geometry rows) is
-        # an evaluator-side module the solver never reads.
+        # Every core minimize_alm module; signed_constraints, jax_evaluator,
+        # adaptive, sqp and continuation are opt-in sibling/evaluator modules
+        # outside minimize_alm's ALMEvaluation loop.
         package_dir = Path(alm.__file__).parent
         on_disk = {path.relative_to(package_dir) for path in package_dir.rglob("*.py")} - {
-            Path("signed_constraints.py")
+            Path("signed_constraints.py"),
+            Path("jax_evaluator.py"),
+            Path("adaptive.py"),
+            Path("sqp.py"),
+            Path("continuation.py"),
         }
         scanned = [Path(module.__file__).relative_to(package_dir) for module in ALM_MODULES]
         self.assertEqual(len(scanned), len(set(scanned)))
