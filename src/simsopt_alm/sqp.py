@@ -168,13 +168,10 @@ class KKTWitness:
             raise ValueError(
                 "KKTWitness.active_indices must be an ordered sequence of integers"
             ) from exc
-        parsed_active = []
-        for idx in raw_active:
-            if not _is_strict_int(idx) or int(idx) < 0:
-                raise ValueError(
-                    "KKTWitness.active_indices must contain nonnegative integers"
-                )
-            parsed_active.append(int(idx))
+        parsed_active = [
+            _finite_int("KKTWitness.active_indices", idx, 0)
+            for idx in raw_active
+        ]
         object.__setattr__(self, "active_indices", tuple(parsed_active))
 
 

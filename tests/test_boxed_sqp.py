@@ -323,6 +323,7 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
             lambda: nonnegative_kkt_witness([1.0], [0.0], ([1.0],), stationarity_tol=True),
             lambda: replace(res, hard_max_violation=-1.0),
             lambda: replace(res, success="yes"),
+            lambda: KKTWitness([0.0], 0.0, 0.0, 0.0, [2**63]),
             lambda: SQPOuterRecord(0, 0.5, 0.0, 0.0, 0.0, True, True, 0, 1, 1, np.nan, "ok"),
         ):
             with self.assertRaises(ValueError):
