@@ -339,6 +339,38 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
                 stationarity_tol=1e-6, complementarity_tol=1e-6,
             )
             self.assertLessEqual(w_dec.stationarity_norm, 1e-6)
+            # Large coprime multipliers (10007*5004 - 10009*5003 == 1) at 2**100,
+            # reversed rows, tight active slack, and 2D prime chain.
+            for rows_p in ([[10007.0 * s100], [-10009.0 * s100]], [[-10009.0 * s100], [10007.0 * s100]]):
+                w_p = nonnegative_kkt_witness(
+                    [-s100], [0.0, 0.0], rows_p,
+                    stationarity_tol=1e-6, complementarity_tol=1e-6,
+                )
+                self.assertLessEqual(w_p.stationarity_norm, 1e-6)
+            r_p = minimize_boxed_sqp(
+                [0.0],
+                ("a", "b"),
+                lambda x: ALMPhysics(
+                    float(-s100 * x[0]), [-s100],
+                    [10007.0 * s100 * x[0], -10009.0 * s100 * x[0]],
+                    [[10007.0 * s100], [-10009.0 * s100]],
+                ),
+                SQPSettings(stationarity_tol=1e-6, feasibility_tol=1e-6),
+            )
+            self.assertEqual(r_p.termination_reason, "converged")
+            self.assertTrue(r_p.success)
+            w_ps = nonnegative_kkt_witness(
+                [-s100], [0.0, -1e-7], [[10007.0 * s100], [-10009.0 * s100]],
+                stationarity_tol=1e-6, complementarity_tol=1e-6,
+            )
+            self.assertLessEqual(w_ps.stationarity_norm, 1e-6)
+            self.assertLessEqual(w_ps.complementarity_gap, 1e-6)
+            w_2p = nonnegative_kkt_witness(
+                [-s100, -s100], [0.0, 0.0, 0.0],
+                [[10007.0 * s100, 0.0], [-10009.0 * s100, 10007.0 * s100], [0.0, -10009.0 * s100]],
+                stationarity_tol=1e-6, complementarity_tol=1e-6,
+            )
+            self.assertLessEqual(w_2p.stationarity_norm, 1e-6)
 
     def test_settings_inputs_and_result_dataclass_validation(self) -> None:
         for kwargs in (
