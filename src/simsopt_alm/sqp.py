@@ -43,6 +43,7 @@ from .adaptive import (
     _exact_linear_residual,
     _finite_col_scales,
     _finite_vec_mag,
+    _is_real_dtype,
     _hard_channels,
     _is_real_scalar,
     _is_strict_int,
@@ -507,6 +508,16 @@ def _validate_witness_inputs(base_grad, constraint_values, constraint_grads):
     values = _real_array("constraint_values", constraint_values).reshape(-1)
     if isinstance(constraint_grads, (str, bytes, Mapping, set, frozenset)):
         raise ValueError("constraint_grads must be a sequence of gradient vectors")
+    raw_cg_dtype = getattr(constraint_grads, "dtype", None)
+    if raw_cg_dtype is not None:
+        try:
+            np_cg_dt = np.dtype(raw_cg_dtype)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "constraint_grads must be a sequence of gradient vectors"
+            ) from exc
+        if not (_is_real_dtype(np_cg_dt) or np_cg_dt.kind == "O"):
+            raise ValueError("constraint_grads must contain real numeric gradients")
     try:
         raw_grads = iter(constraint_grads)
     except TypeError as exc:
@@ -1705,10 +1716,7 @@ def _iterative_refine_free_rows(
                 mc_s = len(red_cols)
                 if nf_s == 0 or mc_s == 0:
                     return None
-                if nf_s == 1:
-                    if mc_s > 256:
-                        return None
-                elif nf_s > 32 or mc_s > 64:
+                if nf_s > 128 or mc_s > 512:
                     return None
                 col_pos_map = {j: idx for idx, j in enumerate(comp_cols)}
                 red_to_comp = [col_pos_map[j] for j in red_cols]
@@ -1856,57 +1864,73 @@ def _iterative_refine_free_rows(
                             if best_loc_s == 0.0:
                                 return _scatter_red(best_loc_u)
 
-                # Exact rational Gauss-Jordan RREF on [A_int | b_int].
-                mat_q: List[List[Tuple[int, int]]] = [
-                    [(a_int[i][q], 1) for q in range(mc_s)] + [(b_int[i], 1)]
-                    for i in range(nf_s)
-                ]
-                piv_cols: List[int] = []
-                r_cur = 0
-                for col_q in range(mc_s):
-                    if r_cur >= nf_s:
-                        break
-                    piv_r = None
-                    for r_try in range(r_cur, nf_s):
-                        if mat_q[r_try][col_q][0] != 0:
-                            piv_r = r_try
+                # Exact rational Gauss-Jordan RREF on [A_int | b_int] (for small
+                # components; larger components proceed directly to early face
+                # reduction + HNF + LLL + Babai below).
+                if nf_s <= 16 and mc_s <= 32:
+                    mat_q: List[List[Tuple[int, int]]] = [
+                        [(a_int[i][q], 1) for q in range(mc_s)] + [(b_int[i], 1)]
+                        for i in range(nf_s)
+                    ]
+                    piv_cols: List[int] = []
+                    r_cur = 0
+                    rref_ok = True
+                    for col_q in range(mc_s):
+                        if r_cur >= nf_s or not rref_ok:
                             break
-                    if piv_r is None:
-                        continue
-                    if piv_r != r_cur:
-                        mat_q[r_cur], mat_q[piv_r] = mat_q[piv_r], mat_q[r_cur]
-                    piv_v = mat_q[r_cur][col_q]
-                    mat_q[r_cur] = [_q_div(cell, piv_v) for cell in mat_q[r_cur]]
-                    for r_other in range(nf_s):
-                        if r_other == r_cur:
+                        piv_r = None
+                        for r_try in range(r_cur, nf_s):
+                            if mat_q[r_try][col_q][0] != 0:
+                                piv_r = r_try
+                                break
+                        if piv_r is None:
                             continue
-                        fac = mat_q[r_other][col_q]
-                        if fac[0] == 0:
-                            continue
-                        new_row = [
-                            _q_sub(mat_q[r_other][c_k], _q_mul(fac, mat_q[r_cur][c_k]))
-                            for c_k in range(mc_s + 1)
-                        ]
-                        if any(
-                            max(abs(cn).bit_length(), cd.bit_length()) > 4096
-                            for cn, cd in new_row
-                        ):
-                            return _scatter_red(best_loc_u)
-                        mat_q[r_other] = new_row
-                    piv_cols.append(col_q)
-                    r_cur += 1
+                        if piv_r != r_cur:
+                            mat_q[r_cur], mat_q[piv_r] = mat_q[piv_r], mat_q[r_cur]
+                        piv_v = mat_q[r_cur][col_q]
+                        mat_q[r_cur] = [_q_div(cell, piv_v) for cell in mat_q[r_cur]]
+                        for r_other in range(nf_s):
+                            if r_other == r_cur:
+                                continue
+                            fac = mat_q[r_other][col_q]
+                            if fac[0] == 0:
+                                continue
+                            new_row = [
+                                _q_sub(mat_q[r_other][c_k], _q_mul(fac, mat_q[r_cur][c_k]))
+                                for c_k in range(mc_s + 1)
+                            ]
+                            if any(
+                                max(abs(cn).bit_length(), cd.bit_length()) > 4096
+                                for cn, cd in new_row
+                            ):
+                                rref_ok = False
+                                break
+                            mat_q[r_other] = new_row
+                        if not rref_ok:
+                            break
+                        piv_cols.append(col_q)
+                        r_cur += 1
+                else:
+                    rref_ok = False
+                    piv_cols = []
+                    r_cur = 0
+                    mat_q = []
 
-                for r_rem in range(r_cur, nf_s):
-                    if mat_q[r_rem][mc_s][0] != 0:
-                        return _scatter_red(best_loc_u)
-                if not piv_cols:
-                    return _scatter_red(best_loc_u)
-                piv_set = set(piv_cols)
-                free_cols = [q for q in range(mc_s) if q not in piv_set]
-                rank_r = len(piv_cols)
+                if rref_ok:
+                    for r_rem in range(r_cur, nf_s):
+                        if mat_q[r_rem][mc_s][0] != 0:
+                            return _scatter_red(best_loc_u)
+                if not rref_ok or not piv_cols:
+                    piv_set: set = set()
+                    free_cols: List[int] = []
+                    rank_r = 0
+                else:
+                    piv_set = set(piv_cols)
+                    free_cols = [q for q in range(mc_s) if q not in piv_set]
+                    rank_r = len(piv_cols)
 
                 # Candidate 0: exact rational basic vertex (v_free = 0).
-                if all(mat_q[i][mc_s][0] >= 0 for i in range(rank_r)):
+                if rref_ok and rank_r > 0 and all(mat_q[i][mc_s][0] >= 0 for i in range(rank_r)):
                     u_bas = np.zeros(mc_s, dtype=float)
                     bas_ok = True
                     for i, pq in enumerate(piv_cols):
@@ -2125,11 +2149,10 @@ def _iterative_refine_free_rows(
                             if best_loc_s == 0.0:
                                 return _scatter_red(best_loc_u)
 
-                # Exact Column-HNF + Exact-Rational LLL + Chebyshev-Interior LP
-                # + Babai Nearest-Plane dyadic solver. Order-independent and
-                # uncapped (solves arbitrary exact integer/dyadic certificates
-                # up to 53-bit float64 precision in polynomial time).
-                if best_loc_s > 0.0 and nf_s <= 12 and mc_s <= 24:
+                # Exact Column-HNF + Incremental Exact-Rational LLL + Chebyshev LP
+                # + Babai Nearest-Plane dyadic solver, with early relative-interior
+                # face extraction so forced-zero columns are pruned BEFORE size gates.
+                if best_loc_s > 0.0 and nf_s <= 128 and mc_s <= 512:
                     def _q_add_loc(
                         q1: Tuple[int, int], q2: Tuple[int, int]
                     ) -> Tuple[int, int]:
@@ -2193,11 +2216,11 @@ def _iterative_refine_free_rows(
                                         for row in u_m:
                                             row[j_h] -= q_h * row[piv_h]
                             if any(
-                                abs(val).bit_length() > 4096
+                                abs(val).bit_length() > 16384
                                 for row in h_m
                                 for val in row
                             ) or any(
-                                abs(val).bit_length() > 4096
+                                abs(val).bit_length() > 16384
                                 for row in u_m
                                 for val in row
                             ):
@@ -2239,7 +2262,7 @@ def _iterative_refine_free_rows(
                                             for t in range(n_c)
                                         ]
                             if any(
-                                max(abs(vn).bit_length(), vd.bit_length()) > 4096
+                                max(abs(vn).bit_length(), vd.bit_length()) > 16384
                                 for vn, vd in vec
                             ):
                                 return None
@@ -2251,6 +2274,7 @@ def _iterative_refine_free_rows(
                         return b_star, mu_m, norm2_v
 
                     def _lll_exact(cols_k: List[List[int]]) -> Optional[List[List[int]]]:
+                        """Textbook O(k) incremental exact-rational LLL (no full GS recompute)."""
                         k_c = len(cols_k)
                         if k_c <= 1:
                             return [col[:] for col in cols_k]
@@ -2259,10 +2283,10 @@ def _iterative_refine_free_rows(
                         gs_res = _gs_exact(b_cols)
                         if gs_res is None:
                             return None
-                        b_star, mu_m, norm2_v = gs_res
+                        _, mu_m, norm2_v = gs_res
                         idx_l = 1
                         iters_l = 0
-                        while idx_l < k_c and iters_l < 400:
+                        while idx_l < k_c and iters_l < 20000:
                             iters_l += 1
                             for j_l in range(idx_l - 1, -1, -1):
                                 mn, md = mu_m[idx_l][j_l]
@@ -2273,11 +2297,16 @@ def _iterative_refine_free_rows(
                                             b_cols[idx_l][t] - q_r * b_cols[j_l][t]
                                             for t in range(n_c)
                                         ]
-                                        gs_res = _gs_exact(b_cols)
-                                        if gs_res is None:
-                                            return None
-                                        b_star, mu_m, norm2_v = gs_res
-                            mu2 = _q_mul(mu_m[idx_l][idx_l - 1], mu_m[idx_l][idx_l - 1])
+                                        q_rat = (q_r, 1)
+                                        mu_m[idx_l][j_l] = _q_sub(mu_m[idx_l][j_l], q_rat)
+                                        for t_j in range(j_l):
+                                            if mu_m[j_l][t_j][0] != 0:
+                                                mu_m[idx_l][t_j] = _q_sub(
+                                                    mu_m[idx_l][t_j],
+                                                    _q_mul(q_rat, mu_m[j_l][t_j]),
+                                                )
+                            mu0 = mu_m[idx_l][idx_l - 1]
+                            mu2 = _q_mul(mu0, mu0)
                             rhs_lov = _q_mul(_q_sub((3, 4), mu2), norm2_v[idx_l - 1])
                             if (
                                 norm2_v[idx_l][0] * rhs_lov[1]
@@ -2285,32 +2314,65 @@ def _iterative_refine_free_rows(
                             ):
                                 idx_l += 1
                             else:
-                                b_cols[idx_l], b_cols[idx_l - 1] = (
-                                    b_cols[idx_l - 1],
-                                    b_cols[idx_l],
+                                k_i = idx_l
+                                b_cols[k_i], b_cols[k_i - 1] = (
+                                    b_cols[k_i - 1],
+                                    b_cols[k_i],
                                 )
-                                gs_res = _gs_exact(b_cols)
-                                if gs_res is None:
+                                n2_prev = norm2_v[k_i - 1]
+                                n2_cur = norm2_v[k_i]
+                                new_n2_prev = _q_add_loc(n2_cur, _q_mul(mu2, n2_prev))
+                                if new_n2_prev[0] <= 0:
                                     return None
-                                b_star, mu_m, norm2_v = gs_res
-                                idx_l = max(1, idx_l - 1)
+                                new_mu0 = _q_div(_q_mul(mu0, n2_prev), new_n2_prev)
+                                new_n2_cur = _q_div(_q_mul(n2_cur, n2_prev), new_n2_prev)
+                                mu_m[k_i][k_i - 1] = new_mu0
+                                norm2_v[k_i - 1] = new_n2_prev
+                                norm2_v[k_i] = new_n2_cur
+                                for j_s in range(k_i - 1):
+                                    mu_m[k_i - 1][j_s], mu_m[k_i][j_s] = (
+                                        mu_m[k_i][j_s],
+                                        mu_m[k_i - 1][j_s],
+                                    )
+                                for i_s in range(k_i + 1, k_c):
+                                    t_old = mu_m[i_s][k_i]
+                                    new_ik = _q_sub(
+                                        mu_m[i_s][k_i - 1], _q_mul(mu0, t_old)
+                                    )
+                                    mu_m[i_s][k_i] = new_ik
+                                    mu_m[i_s][k_i - 1] = _q_add_loc(
+                                        t_old, _q_mul(new_mu0, new_ik)
+                                    )
+                                idx_l = max(1, k_i - 1)
                         return b_cols
 
                     def _solve_hnf_on_cols(sub_q: List[int]) -> None:
                         if best_loc_s == 0.0 or not sub_q:
                             return
+                        # Drop rows that are identically zero on sub_q (verifying
+                        # their RHS is also 0 so sub_q remains feasible).
+                        sub_rows: List[int] = []
+                        for i in range(nf_s):
+                            if any(a_int[i][q] != 0 for q in sub_q):
+                                sub_rows.append(i)
+                            elif b_int[i] != 0:
+                                return
+                        nr_s = len(sub_rows)
                         ms = len(sub_q)
-                        a_sub_i = [[a_int[i][q] for q in sub_q] for i in range(nf_s)]
+                        if nr_s == 0 or ms == 0 or nr_s > 24 or ms > 48:
+                            return
+                        a_sub_i = [[a_int[i][q] for q in sub_q] for i in sub_rows]
+                        b_sub_i = [b_int[i] for i in sub_rows]
                         hnf_res = _col_hnf(a_sub_i)
                         if hnf_res is None:
                             return
                         h_m, u_m, rk_h = hnf_res
-                        # Forward solve H[:, :rk_h] @ y == b_int over dyadic rationals.
+                        # Forward solve H[:, :rk_h] @ y == b_sub_i over dyadic rationals.
                         y_n = [0] * rk_h
                         y_p = [0] * rk_h
                         piv_r_list: List[Tuple[int, int]] = []
                         c_cur = 0
-                        for i in range(nf_s):
+                        for i in range(nr_s):
                             if c_cur < rk_h and h_m[i][c_cur] != 0:
                                 piv_r_list.append((i, c_cur))
                                 c_cur += 1
@@ -2318,7 +2380,7 @@ def _iterative_refine_free_rows(
                             return
                         for ri_p, ci_p in piv_r_list:
                             max_p = max([0] + [y_p[j] for j in range(ci_p)])
-                            rhs_n = b_int[ri_p] << max_p
+                            rhs_n = b_sub_i[ri_p] << max_p
                             for j in range(ci_p):
                                 rhs_n -= h_m[ri_p][j] * (y_n[j] << (max_p - y_p[j]))
                             diag_h = h_m[ri_p][ci_p]
@@ -2344,9 +2406,9 @@ def _iterative_refine_free_rows(
                             yj = y_n[j] << (p0_h - y_p[j])
                             for rm in range(ms):
                                 v0_n[rm] += u_m[rm][j] * yj
-                        for i in range(nf_s):
+                        for i in range(nr_s):
                             if sum(a_sub_i[i][j] * v0_n[j] for j in range(ms)) != (
-                                b_int[i] << p0_h
+                                b_sub_i[i] << p0_h
                             ):
                                 return
                         k_null = ms - rk_h
@@ -2379,10 +2441,10 @@ def _iterative_refine_free_rows(
                         b_star_k, _, norm2_k = gs_k
                         max_k_abs = max(abs(x) for col in k_cols for x in col)
                         # Build float64 equality system for Chebyshev interior LP.
-                        a_lp = np.zeros((nf_s, ms), dtype=float)
-                        b_lp = np.zeros(nf_s, dtype=float)
-                        for i in range(nf_s):
-                            b_lp[i] = _ratio_to_float(b_int[i], 1)
+                        a_lp = np.zeros((nr_s, ms), dtype=float)
+                        b_lp = np.zeros(nr_s, dtype=float)
+                        for i in range(nr_s):
+                            b_lp[i] = _ratio_to_float(b_sub_i[i], 1)
                             for idx_s in range(ms):
                                 a_lp[i, idx_s] = _ratio_to_float(a_sub_i[i][idx_s], 1)
                         if not (np.all(np.isfinite(a_lp)) and np.all(np.isfinite(b_lp))):
@@ -2498,7 +2560,7 @@ def _iterative_refine_free_rows(
                                     c_ch,
                                     A_ub=np.vstack(ub_rows),
                                     b_ub=np.asarray(ub_rhs, dtype=float),
-                                    A_eq=np.hstack([a_eq_w, np.zeros((nf_s, 1), dtype=float)]),
+                                    A_eq=np.hstack([a_eq_w, np.zeros((nr_s, 1), dtype=float)]),
                                     b_eq=b_eq_w,
                                     bounds=bnds_ch,
                                     method="highs",
@@ -2528,7 +2590,6 @@ def _iterative_refine_free_rows(
                                 v_cur = v0_n[:]
                                 p_rem = p0_h - q_d
                                 p_out = p0_h
-                            # Target scaled by 2^q_d in exact rationals.
                             t_sc_rat = [
                                 (tn << q_d, td) if td == 1 else _q_norm(tn << q_d, td)
                                 for tn, td in t_base_rat
@@ -2573,13 +2634,10 @@ def _iterative_refine_free_rows(
                                         if best_loc_s == 0.0:
                                             return
 
-                    # 1. Run HNF + LLL + Babai on the full component support.
-                    _solve_hnf_on_cols(list(range(mc_s)))
-                    if best_loc_s == 0.0:
-                        return _scatter_red(best_loc_u)
-                    # 2. If any coordinates are forced to zero on the feasible
-                    # face, extract the strictly-positive relative interior
-                    # support via one LP and retry HNF + LLL + Babai there.
+                    # 1. Extract strictly-positive relative-interior support via
+                    # one continuous LP BEFORE HNF size limits, dropping any
+                    # forced-zero coordinates (and resulting all-zero rows).
+                    ri_supp: Optional[List[int]] = None
                     a_ri = np.zeros((nf_s, mc_s), dtype=float)
                     b_ri = np.zeros(nf_s, dtype=float)
                     for i in range(nf_s):
@@ -2600,7 +2658,6 @@ def _iterative_refine_free_rows(
                             and np.all(np.isfinite(a_eq_ri))
                             and np.all(np.isfinite(b_eq_ri))
                         ):
-                            # max sum(w_q) s.t. A_eq v == b_eq, 0 <= w_q <= v_q, w_q <= 1
                             c_ri = np.concatenate([np.zeros(mc_s), -np.ones(mc_s)])
                             a_ub_ri = np.hstack([-np.eye(mc_s), np.eye(mc_s)])
                             try:
@@ -2625,9 +2682,15 @@ def _iterative_refine_free_rows(
                                     q for q in range(mc_s) if float(lp_ri.x[q]) > 1e-12
                                 ]
                                 if 1 <= len(pos_supp) < mc_s:
-                                    _solve_hnf_on_cols(pos_supp)
-                                    if best_loc_s == 0.0:
-                                        return _scatter_red(best_loc_u)
+                                    ri_supp = pos_supp
+                    if ri_supp is not None:
+                        _solve_hnf_on_cols(ri_supp)
+                        if best_loc_s == 0.0:
+                            return _scatter_red(best_loc_u)
+                    if nf_s <= 24 and mc_s <= 48:
+                        _solve_hnf_on_cols(list(range(mc_s)))
+                        if best_loc_s == 0.0:
+                            return _scatter_red(best_loc_u)
 
                 return _scatter_red(best_loc_u)
 

@@ -436,6 +436,28 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
             )
             self.assertEqual(r_d.termination_reason, "converged")
             self.assertTrue(r_d.success)
+            # 8x16 exact lattice reduction (>400 LLL steps) and D + 19 forced-zero constraints.
+            rng_lll = np.random.default_rng(45321)
+            for n_l, m_l, low_l in ((3, 25, 10_000_000), (13, 26, 200), (4, 9, 10_000_000), (6, 12, 200), (12, 24, 200)):
+                b_l = rng_lll.integers(-10000, 10000, size=(m_l, n_l))
+                u_l = rng_lll.integers(low_l, 2 * low_l, size=m_l)
+            b8, u8 = b_l[:16, :8].astype(float), u_l[:16].astype(float)
+            w8 = nonnegative_kkt_witness(
+                s100 * (-(b8.T @ u8)), np.zeros(16), s100 * b8,
+                stationarity_tol=1e-6, complementarity_tol=1e-6,
+            )
+            self.assertLessEqual(w8.stationarity_norm, 1e-6)
+            a_fz = s100 * np.vstack([
+                np.column_stack([rows_b, np.zeros(6)]),
+                [(k, 0.0, 0.0, 1.0) for k in range(1, 20)],
+            ])
+            g_fz = s100 * np.array([1579087.75, -1253717.5, -1543891.625, 0.0])
+            r_fz = minimize_boxed_sqp(
+                np.zeros(4), tuple(str(i) for i in range(25)),
+                lambda x: ALMPhysics(float(g_fz @ x), g_fz, a_fz @ x, a_fz),
+            )
+            self.assertEqual(r_fz.termination_reason, "converged")
+            self.assertTrue(r_fz.success)
 
     def test_settings_inputs_and_result_dataclass_validation(self) -> None:
         for kwargs in (

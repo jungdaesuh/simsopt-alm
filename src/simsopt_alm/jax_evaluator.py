@@ -133,14 +133,41 @@ def _require_real_array(name: str, value) -> np.ndarray:
     """Return ``value`` as a finite float array, rejecting non-real dtypes and mixed bools."""
     if isinstance(value, (str, bytes, bool, np.bool_, Mapping, set, frozenset)):
         raise ValueError(f"{name} must be a real numeric array")
-    if isinstance(value, np.ndarray):
-        raw = value
+    raw_dtype = getattr(value, "dtype", None)
+    if raw_dtype is not None:
+        try:
+            np_dt = np.dtype(raw_dtype)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a real numeric array") from exc
+        if _is_real_dtype(np_dt):
+            try:
+                array = np.array(value, dtype=float, copy=True)
+            except Exception as exc:
+                raise ValueError(f"{name} must be a real numeric array") from exc
+        elif np_dt.kind == "O":
+            try:
+                raw = np.asarray(value, dtype=object)
+            except Exception as exc:
+                raise ValueError(f"{name} must be a real numeric array") from exc
+            flat = [item for item in raw.reshape(-1)]
+            for item in flat:
+                if not _is_real_scalar(item):
+                    raise ValueError(f"{name} must contain real numbers")
+            try:
+                array = np.array([float(item) for item in flat], dtype=float).reshape(
+                    raw.shape
+                )
+            except OverflowError as exc:
+                raise ValueError(f"{name} must be finite") from exc
+        else:
+            raise ValueError(
+                f"{name} must be a real numeric array; got dtype {np_dt}"
+            )
     else:
         try:
             raw = np.asarray(value, dtype=object)
         except Exception as exc:
             raise ValueError(f"{name} must be a real numeric array") from exc
-    if raw.dtype.kind == "O":
         flat = [item for item in raw.reshape(-1)]
         for item in flat:
             if not _is_real_scalar(item):
@@ -151,12 +178,6 @@ def _require_real_array(name: str, value) -> np.ndarray:
             )
         except OverflowError as exc:
             raise ValueError(f"{name} must be finite") from exc
-    elif _is_real_dtype(raw.dtype):
-        array = raw.astype(float, copy=False)
-    else:
-        raise ValueError(
-            f"{name} must be a real numeric array; got dtype {raw.dtype}"
-        )
     if not np.all(np.isfinite(array)):
         raise ValueError(f"{name} must be finite")
     return array

@@ -155,14 +155,37 @@ def _real_array(
 ) -> np.ndarray:
     if isinstance(values, (str, bytes, bool, np.bool_, Mapping, set, frozenset)):
         raise ValueError(f"{name} must be a real numeric array")
-    if isinstance(values, np.ndarray):
-        raw = values
+    raw_dtype = getattr(values, "dtype", None)
+    if raw_dtype is not None:
+        try:
+            np_dt = np.dtype(raw_dtype)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a real numeric array") from exc
+        if _is_real_dtype(np_dt):
+            try:
+                arr = np.array(values, dtype=float, copy=True)
+            except Exception as exc:
+                raise ValueError(f"{name} must be a real numeric array") from exc
+        elif np_dt.kind == "O":
+            try:
+                raw = np.asarray(values, dtype=object)
+            except Exception as exc:
+                raise ValueError(f"{name} must be a real numeric array") from exc
+            flat = [item for item in raw.reshape(-1)]
+            for item in flat:
+                if not _is_real_scalar(item):
+                    raise ValueError(f"{name} must contain real numbers")
+            try:
+                arr = np.array([float(item) for item in flat], dtype=float).reshape(raw.shape)
+            except OverflowError as exc:
+                raise ValueError(f"{name} must be finite") from exc
+        else:
+            raise ValueError(f"{name} must be a real numeric array")
     else:
         try:
             raw = np.asarray(values, dtype=object)
         except Exception as exc:
             raise ValueError(f"{name} must be a real numeric array") from exc
-    if raw.dtype.kind == "O":
         flat = [item for item in raw.reshape(-1)]
         for item in flat:
             if not _is_real_scalar(item):
@@ -171,10 +194,6 @@ def _real_array(
             arr = np.array([float(item) for item in flat], dtype=float).reshape(raw.shape)
         except OverflowError as exc:
             raise ValueError(f"{name} must be finite") from exc
-    elif _is_real_dtype(raw.dtype):
-        arr = np.array(raw, dtype=float, copy=True)
-    else:
-        raise ValueError(f"{name} must be a real numeric array")
     if expected_ndim is not None and arr.ndim != expected_ndim:
         raise ValueError(f"{name} must be {expected_ndim}-dimensional")
     if not allow_nonfinite and not np.all(np.isfinite(arr)):
@@ -1074,11 +1093,15 @@ def _validate_constraint_margins(
         return margins
     if isinstance(constraint_margins, (str, bytes, bool, np.bool_, Mapping, set, frozenset)):
         raise ValueError("constraint_margins must be scalar or a numeric vector")
-    if isinstance(constraint_margins, np.ndarray):
-        if not (
-            _is_real_dtype(constraint_margins.dtype)
-            or constraint_margins.dtype.kind == "O"
-        ):
+    raw_m_dtype = getattr(constraint_margins, "dtype", None)
+    if raw_m_dtype is not None:
+        try:
+            np_m_dt = np.dtype(raw_m_dtype)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "constraint_margins must be scalar or a real numeric vector"
+            ) from exc
+        if not (_is_real_dtype(np_m_dt) or np_m_dt.kind == "O"):
             raise ValueError(
                 "constraint_margins must be scalar or a real numeric vector"
             )
@@ -1554,6 +1577,14 @@ def _normalize_base_bounds(base_bounds, n_dof: int):
                 raw_side, (str, bytes, bool, np.bool_, Mapping, set, frozenset)
             ):
                 raise ValueError(f"{side_name} must be a real numeric bound")
+            raw_s_dtype = getattr(raw_side, "dtype", None)
+            if raw_s_dtype is not None:
+                try:
+                    np_s_dt = np.dtype(raw_s_dtype)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{side_name} must be a real numeric bound") from exc
+                if not (_is_real_dtype(np_s_dt) or np_s_dt.kind == "O"):
+                    raise ValueError(f"{side_name} must be a real numeric bound")
             if isinstance(raw_side, np.ndarray):
                 arr = raw_side
             else:
@@ -1585,6 +1616,18 @@ def _normalize_base_bounds(base_bounds, n_dof: int):
             raise ValueError(
                 "base_bounds must be a sequence of (lower, upper) pairs"
             )
+        raw_b_dtype = getattr(base_bounds, "dtype", None)
+        if raw_b_dtype is not None:
+            try:
+                np_b_dt = np.dtype(raw_b_dtype)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "base_bounds must be a sequence of (lower, upper) pairs"
+                ) from exc
+            if not (_is_real_dtype(np_b_dt) or np_b_dt.kind == "O"):
+                raise ValueError(
+                    "base_bounds must contain real numeric bounds"
+                )
         try:
             raw_pairs = list(base_bounds)
         except TypeError as exc:

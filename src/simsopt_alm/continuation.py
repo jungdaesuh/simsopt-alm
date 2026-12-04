@@ -172,11 +172,24 @@ def _require_finite_array(values, name, ndim=None):
     if isinstance(values, (str, bytes, bool, np.bool_, Mapping, set, frozenset)):
         raise ValueError(f"{name} must be a real float array")
     try:
-        if isinstance(values, np.ndarray):
-            raw = values
+        raw_dtype = getattr(values, "dtype", None)
+        if raw_dtype is not None:
+            np_dt = np.dtype(raw_dtype)
+            if _is_real_dtype(np_dt):
+                array = np.array(values, dtype=float, copy=True)
+            elif np_dt.kind == "O":
+                raw = np.asarray(values, dtype=object)
+                flat = [item for item in raw.reshape(-1)]
+                for item in flat:
+                    if not _is_real_scalar(item):
+                        raise ValueError
+                array = np.array([float(item) for item in flat], dtype=float).reshape(
+                    raw.shape
+                )
+            else:
+                raise ValueError
         else:
             raw = np.asarray(values, dtype=object)
-        if raw.dtype.kind == "O":
             flat = [item for item in raw.reshape(-1)]
             for item in flat:
                 if not _is_real_scalar(item):
@@ -184,10 +197,6 @@ def _require_finite_array(values, name, ndim=None):
             array = np.array([float(item) for item in flat], dtype=float).reshape(
                 raw.shape
             )
-        elif _is_real_dtype(raw.dtype):
-            array = np.array(raw, dtype=float, copy=True)
-        else:
-            raise ValueError
     except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{name} must be a real float array") from None
     if ndim is not None and array.ndim != ndim:

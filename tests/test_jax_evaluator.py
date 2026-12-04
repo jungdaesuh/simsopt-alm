@@ -28,7 +28,8 @@ from simsopt_alm.jax_evaluator import (
     Stage2JAXSpec,
     stage2_spec_from_simsopt,
 )
-from simsopt_alm.sqp import nonnegative_kkt_witness
+from simsopt_alm.continuation import prolongate_fourier_dofs
+from simsopt_alm.sqp import KKTWitness, nonnegative_kkt_witness
 
 QA_INPUT = Path(simsopt_alm.__file__).parent / "data" / "input.LandremanPaul2021_QA"
 
@@ -253,12 +254,24 @@ class Stage2JAXEvaluatorTests(unittest.TestCase):
         np.testing.assert_allclose(spec_hi.surface_unitnormal, [[[1.0, 0.0, 0.0]]])
         with self.assertRaisesRegex(ValueError, "unit length"):
             replace(spec_hi, surface_unitnormal=np.array([[[1e200, 0.0, 0.0]]]))
-        # JAX array bounds (including bfloat16) and int32 indices are accepted cleanly.
+        # JAX array bounds (including bfloat16) and int32 indices are accepted cleanly,
+        # while empty JAX bool/complex arrays are rejected across numeric validators.
         w_jax = nonnegative_kkt_witness(
-            jnp.array([1.0]), jnp.array([]), (), x=jnp.array([0.0]),
+            jnp.array([1.0]), jnp.empty((0,), dtype=jnp.bfloat16), (), x=jnp.array([0.0]),
             base_bounds=jnp.array([[-1.0, 1.0]], dtype=jnp.bfloat16),
         )
         self.assertAlmostEqual(w_jax.stationarity_norm, 1.0, places=12)
+        for bad_dt in (jnp.bool_, jnp.complex64):
+            bad_empty = jnp.empty((0,), dtype=bad_dt)
+            for bad_fn in (
+                lambda b=bad_empty: nonnegative_kkt_witness([0.0], b, []),
+                lambda b=bad_empty: nonnegative_kkt_witness([0.0], [], jnp.empty((0, 1), dtype=b.dtype)),
+                lambda b=bad_empty: nonnegative_kkt_witness([], [], [], x=[], base_bounds=jnp.empty((0, 2), dtype=b.dtype)),
+                lambda b=bad_empty: KKTWitness(b, 0.0, 0.0, 0.0, ()),
+                lambda b=bad_empty: prolongate_fourier_dofs(b, n_curves=0, src_order=0, dst_order=0),
+            ):
+                with self.assertRaises(ValueError):
+                    bad_fn()
 
         # Invalid specs, controls, curves, currents, and collections fail cleanly.
         jit_before = ev.jit_compile_count

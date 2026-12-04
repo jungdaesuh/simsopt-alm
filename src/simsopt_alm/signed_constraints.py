@@ -166,25 +166,43 @@ def _require_real_float_array(name: str, values) -> np.ndarray:
     """Convert numeric array-like to float64, rejecting strings, mappings, sets, and bools."""
     if isinstance(values, (str, bytes, bool, np.bool_, Mapping, set, frozenset)):
         raise ValueError(f"{name} must be a real numeric array")
-    if isinstance(values, np.ndarray):
-        raw = values
-    else:
+    raw_dtype = getattr(values, "dtype", None)
+    if raw_dtype is not None:
         try:
-            raw = np.asarray(values, dtype=object)
-        except Exception as exc:
+            np_dt = np.dtype(raw_dtype)
+        except (TypeError, ValueError) as exc:
             raise ValueError(f"{name} must be a real numeric array") from exc
-    if raw.dtype.kind == "O":
-        flat = [item for item in raw.reshape(-1)]
-        for item in flat:
-            if not _is_real_scalar(item):
-                raise ValueError(f"{name} must contain real numbers")
-        try:
-            return np.array([float(item) for item in flat], dtype=float).reshape(raw.shape)
-        except OverflowError as exc:
-            raise ValueError(f"{name} must be finite") from exc
-    if _is_real_dtype(raw.dtype):
-        return np.asarray(raw, dtype=float)
-    raise ValueError(f"{name} must be a real numeric array")
+        if _is_real_dtype(np_dt):
+            try:
+                return np.array(values, dtype=float, copy=True)
+            except Exception as exc:
+                raise ValueError(f"{name} must be a real numeric array") from exc
+        if np_dt.kind == "O":
+            try:
+                raw = np.asarray(values, dtype=object)
+            except Exception as exc:
+                raise ValueError(f"{name} must be a real numeric array") from exc
+            flat = [item for item in raw.reshape(-1)]
+            for item in flat:
+                if not _is_real_scalar(item):
+                    raise ValueError(f"{name} must contain real numbers")
+            try:
+                return np.array([float(item) for item in flat], dtype=float).reshape(raw.shape)
+            except OverflowError as exc:
+                raise ValueError(f"{name} must be finite") from exc
+        raise ValueError(f"{name} must be a real numeric array")
+    try:
+        raw = np.asarray(values, dtype=object)
+    except Exception as exc:
+        raise ValueError(f"{name} must be a real numeric array") from exc
+    flat = [item for item in raw.reshape(-1)]
+    for item in flat:
+        if not _is_real_scalar(item):
+            raise ValueError(f"{name} must contain real numbers")
+    try:
+        return np.array([float(item) for item in flat], dtype=float).reshape(raw.shape)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be finite") from exc
 
 
 def require_sample_coordinates(points) -> np.ndarray:
