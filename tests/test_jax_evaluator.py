@@ -10,16 +10,14 @@ import numpy as np
 
 import simsopt_alm
 from simsopt._core import Optimizable
-from simsopt.field import BiotSavart, Current, ScaledCurrent, coils_via_symmetries
-from simsopt.geo import (
-    CurveLength,
-    CurvePlanarFourier,
-    CurveXYZFourier,
-    MeanSquaredCurvature,
-    RotatedCurve,
-    SurfaceRZFourier,
-    create_equally_spaced_curves,
-)
+from simsopt.field import BiotSavart, Current, coils_via_symmetries
+from simsopt.field.coil import ScaledCurrent
+from simsopt.geo import create_equally_spaced_curves
+from simsopt.geo.curve import RotatedCurve
+from simsopt.geo.curveobjectives import CurveLength, MeanSquaredCurvature
+from simsopt.geo.curveplanarfourier import CurvePlanarFourier
+from simsopt.geo.curvexyzfourier import CurveXYZFourier
+from simsopt.geo.surfacerzfourier import SurfaceRZFourier
 from simsopt.objectives import SquaredFlux
 
 from simsopt_alm import ALMPhysics, cached_alm_evaluator, signed_constraints
