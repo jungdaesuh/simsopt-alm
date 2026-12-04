@@ -292,6 +292,28 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
                 base_bounds=[(-1e308, 1e308)],
             )
             self.assertTrue(np.all(np.isfinite(r_bnd_hi.x)))
+            # Zero-valued active columns must enter during ULP refinement at 2**40 scale.
+            s40 = 2.0 ** 40
+            w_zero_enter = nonnegative_kkt_witness(
+                [8.0 * s40], [0.0, 0.0], [[-3.0 * s40], [s40]],
+                stationarity_tol=1e-6, complementarity_tol=1e-6,
+            )
+            self.assertLessEqual(w_zero_enter.stationarity_norm, 1e-6)
+            self.assertLessEqual(w_zero_enter.complementarity_gap, 1e-6)
+            r_zero_enter = minimize_boxed_sqp(
+                [0.0],
+                ("c0", "c1"),
+                lambda x: ALMPhysics(
+                    float(8.0 * s40 * x[0]),
+                    [8.0 * s40],
+                    [-3.0 * s40 * x[0], s40 * x[0]],
+                    [[-3.0 * s40], [s40]],
+                ),
+                SQPSettings(stationarity_tol=1e-6, feasibility_tol=1e-6),
+                base_bounds=[(-1.0, 1.0)],
+            )
+            self.assertEqual(r_zero_enter.termination_reason, "converged")
+            self.assertLessEqual(r_zero_enter.kkt_witness.stationarity_norm, 1e-6)
 
     def test_settings_inputs_and_result_dataclass_validation(self) -> None:
         for kwargs in (
