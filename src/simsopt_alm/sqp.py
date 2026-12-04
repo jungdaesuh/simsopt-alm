@@ -446,6 +446,18 @@ class SQPResult:
             raise ValueError(
                 "SQPResult.history must be an ordered sequence of SQPOuterRecord"
             )
+        raw_h_dtype = getattr(self.history, "dtype", None)
+        if raw_h_dtype is not None:
+            try:
+                np_h_dt = np.dtype(raw_h_dtype)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "SQPResult.history must be an ordered sequence of SQPOuterRecord"
+                ) from exc
+            if getattr(self.history, "ndim", None) != 1 or np_h_dt.kind != "O":
+                raise ValueError(
+                    "SQPResult.history must be an ordered sequence of SQPOuterRecord"
+                )
         try:
             history_tuple = tuple(self.history)
         except TypeError as exc:

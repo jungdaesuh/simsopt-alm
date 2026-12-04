@@ -29,7 +29,11 @@ from simsopt_alm.jax_evaluator import (
     Stage2JAXSpec,
     stage2_spec_from_simsopt,
 )
-from simsopt_alm.continuation import prolongate_fourier_dofs
+from simsopt_alm.continuation import (
+    ContinuationResult,
+    prolongate_fourier_dofs,
+    transfer_curve_and_current_dofs,
+)
 from simsopt_alm.sqp import (
     KKTWitness,
     minimize_alm_sqp_hybrid,
@@ -294,6 +298,28 @@ class Stage2JAXEvaluatorTests(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 stage2_spec_from_simsopt([bad_curve], [current], surface)
+        # Empty typed numeric/bool/complex arrays are rejected for object sequences.
+        dummy_phys2 = lambda x: ALMPhysics(0.0, [0.0], [-1.0], [[0.0]])
+        alm_ok = minimize_adaptive_alm([0.0], ["t"], dummy_phys2)
+        sqp_ok = minimize_boxed_sqp([0.0], ["t"], dummy_phys2)
+        obj_stub = SimpleNamespace(x=np.array([0.0]))
+        surf_stub = SimpleNamespace(gamma=lambda: np.zeros((1, 1, 3)))
+        for make_empty in (np.empty, jnp.empty):
+            for bad_dt in (np.bool_, np.complex64, np.float32):
+                bad_seq = make_empty((0,), dtype=bad_dt)
+                for bad_fn in (
+                    lambda b=bad_seq: replace(alm_ok, history=b),
+                    lambda b=bad_seq: replace(sqp_ok, history=b),
+                    lambda b=bad_seq: ContinuationResult([0.0], 0.0, 0.0, True, 0, 0.0, b),
+                    lambda b=bad_seq: transfer_curve_and_current_dofs(b, []),
+                    lambda b=bad_seq: transfer_curve_and_current_dofs([], b),
+                    lambda b=bad_seq: transfer_curve_and_current_dofs([], [], b, []),
+                    lambda b=bad_seq: transfer_curve_and_current_dofs([], [], [], b),
+                    lambda b=bad_seq: signed_constraints.smooth_min_curve_curve_signed_constraint(b, 0.1, 0.01, obj_stub),
+                    lambda b=bad_seq: signed_constraints.smooth_min_curve_surface_signed_constraint(b, surf_stub, 0.1, 0.01, obj_stub),
+                ):
+                    with self.assertRaises(ValueError):
+                        bad_fn()
 
         # Invalid specs, controls, curves, currents, and collections fail cleanly.
         jit_before = ev.jit_compile_count

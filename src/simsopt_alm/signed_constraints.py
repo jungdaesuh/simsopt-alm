@@ -152,10 +152,34 @@ def _is_strict_int(item) -> bool:
     return False
 
 
-def _ordered_iterable(name: str, value) -> list:
-    """Materialize an ordered iterable, rejecting strings, bytes, mappings, and sets."""
+def _ordered_iterable(
+    name: str,
+    value,
+    *,
+    allow_real_ndim: Optional[int] = None,
+    allow_int_ndim: Optional[int] = None,
+) -> list:
+    """Materialize an ordered iterable, rejecting strings, bytes, mappings, sets, and incompatible typed arrays."""
     if isinstance(value, (str, bytes, Mapping, set, frozenset)):
         raise ValueError(f"{name} must be an ordered sequence")
+    raw_dtype = getattr(value, "dtype", None)
+    if raw_dtype is not None:
+        try:
+            np_dt = np.dtype(raw_dtype)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be an ordered sequence") from exc
+        ndim = getattr(value, "ndim", None)
+        ok = (ndim == 1 and np_dt.kind == "O") or (
+            allow_real_ndim is not None
+            and ndim == allow_real_ndim
+            and _is_real_dtype(np_dt)
+        ) or (
+            allow_int_ndim is not None
+            and ndim == allow_int_ndim
+            and np_dt.kind in ("i", "u", "O")
+        )
+        if not ok:
+            raise ValueError(f"{name} must be an ordered sequence")
     try:
         return list(value)
     except TypeError as exc:
@@ -252,14 +276,14 @@ def soft_min_pair_distance(point_sets, set_pairs, temperature: float, *, pair_we
     shift the value by ``-T log(w)`` and leave the gradient unchanged.
     """
     temperature = require_smoothing_temperature(temperature)
-    raw_point_sets = _ordered_iterable("point_sets", point_sets)
+    raw_point_sets = _ordered_iterable("point_sets", point_sets, allow_real_ndim=3)
     point_sets = [require_sample_coordinates(points) for points in raw_point_sets]
     for index, points in enumerate(point_sets):
         if points.ndim != 2 or points.shape[1] != 3 or len(points) == 0:
             raise ValueError(
                 f"point_sets[{index}] must have shape (n, 3) with n >= 1; got {points.shape}"
             )
-    raw_pairs = _ordered_iterable("set_pairs", set_pairs)
+    raw_pairs = _ordered_iterable("set_pairs", set_pairs, allow_int_ndim=2)
     if not raw_pairs:
         raise ValueError("set_pairs must contain at least one index pair")
     n_sets = len(point_sets)

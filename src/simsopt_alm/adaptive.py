@@ -802,6 +802,18 @@ class AdaptiveALMResult:
             raise ValueError(
                 "AdaptiveALMResult.history must be an ordered sequence of AdaptiveALMOuterRecord"
             )
+        raw_h_dtype = getattr(self.history, "dtype", None)
+        if raw_h_dtype is not None:
+            try:
+                np_h_dt = np.dtype(raw_h_dtype)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "AdaptiveALMResult.history must be an ordered sequence of AdaptiveALMOuterRecord"
+                ) from exc
+            if getattr(self.history, "ndim", None) != 1 or np_h_dt.kind != "O":
+                raise ValueError(
+                    "AdaptiveALMResult.history must be an ordered sequence of AdaptiveALMOuterRecord"
+                )
         try:
             history_tuple = tuple(self.history)
         except TypeError as exc:

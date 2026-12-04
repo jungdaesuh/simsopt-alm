@@ -158,9 +158,17 @@ def _require_temperature(value):
 
 
 def _ordered_iterable(name: str, value) -> list:
-    """Materialize an ordered iterable, rejecting strings, bytes, mappings, and sets."""
+    """Materialize an ordered iterable, rejecting strings, bytes, mappings, sets, and typed numeric arrays."""
     if isinstance(value, (str, bytes, Mapping, set, frozenset)):
         raise ValueError(f"{name} must be an ordered sequence")
+    raw_dtype = getattr(value, "dtype", None)
+    if raw_dtype is not None:
+        try:
+            np_dt = np.dtype(raw_dtype)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be an ordered sequence") from exc
+        if getattr(value, "ndim", None) != 1 or np_dt.kind != "O":
+            raise ValueError(f"{name} must be an ordered sequence")
     try:
         return list(value)
     except TypeError as exc:
