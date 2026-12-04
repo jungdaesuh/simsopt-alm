@@ -21,7 +21,11 @@ from simsopt.geo.surfacerzfourier import SurfaceRZFourier
 from simsopt.objectives import SquaredFlux
 
 from simsopt_alm import ALMPhysics, cached_alm_evaluator, signed_constraints
-from simsopt_alm.adaptive import fourier_sobolev_scales, minimize_adaptive_alm
+from simsopt_alm.adaptive import (
+    AdaptiveALMSettings,
+    fourier_sobolev_scales,
+    minimize_adaptive_alm,
+)
 from simsopt_alm.jax_evaluator import (
     Stage2JAXEvaluator,
     Stage2JAXSpec,
@@ -34,6 +38,7 @@ from simsopt_alm.continuation import (
 )
 from simsopt_alm.sqp import (
     KKTWitness,
+    SQPSettings,
     minimize_alm_sqp_hybrid,
     minimize_boxed_sqp,
     nonnegative_kkt_witness,
@@ -342,6 +347,70 @@ class Stage2JAXEvaluatorTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bad_call()
         self.assertEqual(ev.jit_compile_count, jit_before)
+
+        # Non-finite Stage2JAXEvaluator inner trials backtrack cleanly in
+        # minimize_adaptive_alm and minimize_alm_sqp_hybrid, while direct
+        # calls still raise ValueError and malformed physics schemas still fail.
+        zero_x = np.zeros_like(x0)
+        with self.assertRaises(ValueError):
+            ev(zero_x)
+        tripped = [0]
+
+        def flaky_jax_eval(x):
+            if tripped[0] == 1:
+                tripped[0] += 1
+                return ev(zero_x)
+            tripped[0] += 1
+            return ev(x)
+
+        alm_rec = minimize_adaptive_alm(
+            x0,
+            spec.constraint_names(),
+            flaky_jax_eval,
+            AdaptiveALMSettings(
+                max_outer_iterations=1,
+                inner_maxiter_per_outer=3,
+                max_physics_evals=8,
+            ),
+        )
+        self.assertGreaterEqual(tripped[0], 2)
+        self.assertTrue(np.all(np.isfinite(alm_rec.x)))
+
+        tripped[0] = 0
+        hyb_rec = minimize_alm_sqp_hybrid(
+            x0,
+            spec.constraint_names(),
+            flaky_jax_eval,
+            alm_settings=AdaptiveALMSettings(
+                max_outer_iterations=1,
+                inner_maxiter_per_outer=3,
+                max_physics_evals=6,
+            ),
+            sqp_settings=SQPSettings(max_outer_steps=1, max_physics_evals=2),
+            max_physics_evals=8,
+        )
+        self.assertGreaterEqual(tripped[0], 2)
+        self.assertTrue(np.all(np.isfinite(hyb_rec.x)))
+
+        schema_calls = [0]
+
+        def bad_schema_eval(x):
+            schema_calls[0] += 1
+            if schema_calls[0] == 1:
+                return ev(x)
+            return ALMPhysics(0.0, np.zeros(1), np.zeros(0), ())
+
+        with self.assertRaises(ValueError):
+            minimize_adaptive_alm(
+                x0,
+                spec.constraint_names(),
+                bad_schema_eval,
+                AdaptiveALMSettings(
+                    max_outer_iterations=1,
+                    inner_maxiter_per_outer=2,
+                    max_physics_evals=5,
+                ),
+            )
 
 
 if __name__ == "__main__":
