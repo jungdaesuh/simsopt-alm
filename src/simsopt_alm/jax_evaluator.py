@@ -41,6 +41,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ._src.problem.physics import ALMPhysics
+from .adaptive import _UnusableEvaluation
 
 jax.config.update("jax_enable_x64", True)
 
@@ -1330,7 +1331,7 @@ class Stage2JAXEvaluator:
             and np.all(np.isfinite(constraint_jacobian))
             and np.all(np.isfinite(hard_values))
         ):
-            raise ValueError("the JAX Stage-2 evaluation is not finite at x")
+            raise _UnusableEvaluation("the JAX Stage-2 evaluation is not finite at x")
         hard_violation = np.maximum(hard_values, 0.0)
         max_violation = (
             float(np.max(hard_violation)) if hard_violation.size else 0.0
