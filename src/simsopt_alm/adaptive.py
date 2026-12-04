@@ -1396,7 +1396,7 @@ def _finite_col_scales(mat: np.ndarray) -> np.ndarray:
     norms = _safe_col_norms(arr)
     peaks = np.max(np.abs(arr), axis=0)
     raw = np.where(np.isfinite(norms), norms, peaks)
-    return np.where(np.isfinite(raw) & (raw > 1e-300), raw, 1.0)
+    return np.where(np.isfinite(raw) & (raw > 0.0), raw, 1.0)
 
 
 def _bad_trial_barrier(

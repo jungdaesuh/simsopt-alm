@@ -331,6 +331,30 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
             )
             self.assertEqual(r_sc_dyn.termination_reason, "converged")
             self.assertTrue(r_sc_dyn.success)
+            # Tiny normal scale below 1e-300 (2**-1000 and 1e-305) bounded witness & SQP.
+            for s_tiny in (2.0**-1000, 1e-305):
+                a_t = s_tiny * np.array([[-4.0, -2.0], [-2.0, 4.0]])
+                g_t = s_tiny * np.array([7.0, 4.0])
+                b_t = [(None, 0.0), (None, None)]
+                for a_ord in (a_t, a_t[::-1]):
+                    w_t = nonnegative_kkt_witness(
+                        g_t, [0.0, 0.0], a_ord, x=[0.0, 0.0], base_bounds=b_t,
+                        stationarity_tol=1e-6 * s_tiny, complementarity_tol=1e-6,
+                    )
+                    self.assertEqual(w_t.stationarity_norm, 0.0)
+                for dyn_t in (False, True):
+                    r_t = minimize_boxed_sqp(
+                        [0.0, 0.0], ["a", "b"],
+                        lambda x, s_v=s_tiny, g_v=g_t, a_v=a_t: ALMPhysics(s_v + float(g_v @ x), g_v, a_v @ x, a_v),
+                        SQPSettings(
+                            dynamic_objective_scale=dyn_t,
+                            objective_scale_floor=s_tiny,
+                            stationarity_tol=1e-6 if dyn_t else 1e-6 * s_tiny,
+                        ),
+                        base_bounds=b_t,
+                    )
+                    self.assertTrue(r_t.success)
+                    self.assertEqual(r_t.termination_reason, "converged")
 
     def test_settings_inputs_and_result_dataclass_validation(self) -> None:
         for kwargs in (

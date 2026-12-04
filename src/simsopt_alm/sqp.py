@@ -562,6 +562,16 @@ def _validate_witness_bounds(base_bounds, dimension: int, x):
     return x_array, bounds
 
 
+def _pos_scale(*values: float) -> float:
+    """Return the largest finite positive value in ``values``, or ``1.0``."""
+    best = 0.0
+    for val in values:
+        fval = float(val)
+        if np.isfinite(fval) and fval > best:
+            best = fval
+    return best if best > 0.0 else 1.0
+
+
 def _ruiz_equilibrate(
     mat: np.ndarray, n_iters: int = 4
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -579,21 +589,21 @@ def _ruiz_equilibrate(
         return a_eq, r_scale, c_scale
     for _ in range(n_iters):
         r_inf = np.max(np.abs(a_eq), axis=1)
-        r_ok = np.isfinite(r_inf) & (r_inf > 1e-300)
+        r_ok = np.isfinite(r_inf) & (r_inf > 0.0)
         if np.any(r_ok):
             with np.errstate(over="ignore", under="ignore"):
                 r_next = r_scale[r_ok] * r_inf[r_ok]
-            r_fin = np.isfinite(r_next) & (r_next > 1e-300)
+            r_fin = np.isfinite(r_next) & (r_next > 0.0)
             if np.any(r_fin):
                 idx_r = np.flatnonzero(r_ok)[r_fin]
                 a_eq[idx_r] /= r_inf[idx_r, np.newaxis]
                 r_scale[idx_r] = r_next[r_fin]
         c_inf = np.max(np.abs(a_eq), axis=0)
-        c_ok = np.isfinite(c_inf) & (c_inf > 1e-300)
+        c_ok = np.isfinite(c_inf) & (c_inf > 0.0)
         if np.any(c_ok):
             with np.errstate(over="ignore", under="ignore"):
                 c_next = c_scale[c_ok] * c_inf[c_ok]
-            c_fin = np.isfinite(c_next) & (c_next > 1e-300)
+            c_fin = np.isfinite(c_next) & (c_next > 0.0)
             if np.any(c_fin):
                 idx_c = np.flatnonzero(c_ok)[c_fin]
                 a_eq[:, idx_c] /= c_inf[np.newaxis, idx_c]
@@ -739,7 +749,7 @@ def _iterative_refine_free_rows(
                     s_sub = constraint_slack[idx] / c_div
                 s_norm = _finite_vec_mag(s_sub)
                 uk_c_best = None
-                if s_norm > 1e-300 and np.all(np.isfinite(s_sub)):
+                if s_norm > 0.0 and np.all(np.isfinite(s_sub)):
                     s_hat = s_sub / s_norm
                     comp_uk = _exact_dot(constraint_slack, uk, 0.0)
                     with np.errstate(
@@ -1026,7 +1036,7 @@ def _polish_clip_pattern(
         if not (np.any(hi_con) or np.any(lo_con)):
             return np.zeros(m, dtype=float), False
         with np.errstate(over="ignore", divide="ignore"):
-            v_lp_scale = max(g_norm, r_scale, 1e-300) / col_scale
+            v_lp_scale = _pos_scale(g_norm, r_scale) / col_scale
         if not (np.all(np.isfinite(v_lp_scale)) and np.all(v_lp_scale > 0.0)):
             return None, False
         ub_rows: List[np.ndarray] = []
@@ -1037,9 +1047,7 @@ def _polish_clip_pattern(
                 rhs_v = float(grad[idx]) - float(hi_diff[idx])
             if not (np.all(np.isfinite(a_v)) and np.isfinite(rhs_v)):
                 return None, False
-            row_sc = max(_finite_vec_mag(a_v), abs(rhs_v), 1e-300)
-            if not np.isfinite(row_sc):
-                return None, False
+            row_sc = _pos_scale(_finite_vec_mag(a_v), abs(rhs_v))
             ub_rows.append(a_v / row_sc)
             ub_rhs.append(rhs_v / row_sc)
         for idx in np.flatnonzero(lo_con):
@@ -1048,9 +1056,7 @@ def _polish_clip_pattern(
                 rhs_v = float(lo_diff[idx]) - float(grad[idx])
             if not (np.all(np.isfinite(a_v)) and np.isfinite(rhs_v)):
                 return None, False
-            row_sc = max(_finite_vec_mag(a_v), abs(rhs_v), 1e-300)
-            if not np.isfinite(row_sc):
-                return None, False
+            row_sc = _pos_scale(_finite_vec_mag(a_v), abs(rhs_v))
             ub_rows.append(a_v / row_sc)
             ub_rhs.append(rhs_v / row_sc)
         lp_bounds: List[Tuple[float, Optional[float]]] = []
@@ -1067,10 +1073,9 @@ def _polish_clip_pattern(
                 else:
                     lp_bounds.append((0.0, None))
             if np.any(constraint_slack > 0.0):
-                row_sc = max(_finite_vec_mag(s_lp_v), float(complementarity_tol), 1e-300)
-                if np.isfinite(row_sc):
-                    ub_rows.append(s_lp_v / row_sc)
-                    ub_rhs.append(float(complementarity_tol) / row_sc)
+                row_sc = _pos_scale(_finite_vec_mag(s_lp_v), float(complementarity_tol))
+                ub_rows.append(s_lp_v / row_sc)
+                ub_rhs.append(float(complementarity_tol) / row_sc)
         else:
             lp_bounds = [(0.0, None)] * m
         s_max = float(np.max(s_lp_v)) if s_lp_v.size else 0.0
@@ -1128,7 +1133,7 @@ def _polish_clip_pattern(
     f_col_peaks = np.max(np.abs(a_f), axis=0)
     f_col_use = np.where(np.isfinite(f_col_raw), f_col_raw, f_col_peaks)
     f_col_scale = np.where(
-        np.isfinite(f_col_use) & (f_col_use > 1e-300), f_col_use, col_scale
+        np.isfinite(f_col_use) & (f_col_use > 0.0), f_col_use, col_scale
     )
     cands: List[np.ndarray] = []
 
@@ -1186,7 +1191,7 @@ def _polish_clip_pattern(
             pass
         return None
 
-    if b_norm > 1e-300:
+    if b_norm > 0.0:
         u_ls = _solve_lsq_candidate(
             a_f / f_col_scale[np.newaxis, :],
             b_f / b_norm,
@@ -1202,7 +1207,7 @@ def _polish_clip_pattern(
     skip_qp = False
     if u_ls is not None:
         ls_feas, _ls_viol, ls_fres = _pattern_eval(u_ls)
-        if ls_feas and ls_fres <= 1e-6 * max(r_scale, 1e-300):
+        if ls_feas and ls_fres <= 1e-6 * r_scale:
             skip_qp = True
 
     if not skip_qp and a_f.shape[0] > 1:
@@ -1213,7 +1218,7 @@ def _polish_clip_pattern(
                 b_feq = b_f[nz_f] / r_fsc
             if np.all(np.isfinite(b_feq)):
                 b_feq_mag = _finite_vec_mag(b_feq)
-                if b_feq_mag > 1e-300:
+                if b_feq_mag > 0.0:
                     u_ls_eq = _solve_lsq_candidate(
                         a_feq, b_feq / b_feq_mag, c_fsc, b_feq_mag
                     )
@@ -1230,7 +1235,7 @@ def _polish_clip_pattern(
                                 cur_fres,
                             ):
                                 u_ls = u_ls_eq
-                        if eq_feas and eq_fres <= 1e-6 * max(r_scale, 1e-300):
+                        if eq_feas and eq_fres <= 1e-6 * r_scale:
                             skip_qp = True
 
     # 2) Unit-conditioned residual-shift convex QP honoring all pattern clipping
@@ -1319,7 +1324,7 @@ def _polish_clip_pattern(
                     a_d = a_qeq
                     r0_d = r0_qeq / f_qscale
                 else:
-                    f_scale = max(r0_norm, viol_scale, r_scale, 1e-300)
+                    f_scale = _pos_scale(r0_norm, viol_scale, r_scale)
                     c_base = col_scale if viol_scale > 0.0 else f_col_scale
                     with np.errstate(over="ignore", divide="ignore"):
                         du_scale = f_scale / c_base
@@ -1354,7 +1359,7 @@ def _polish_clip_pattern(
                     s_rem = complementarity_tol - _exact_dot(
                         constraint_slack, u_anchor, 0.0
                     )
-                    c_sc = max(_finite_vec_mag(s_d), abs(s_rem), 1e-300)
+                    c_sc = _pos_scale(_finite_vec_mag(s_d), abs(s_rem))
                     cons.append(
                         {
                             "type": "ineq",
@@ -1370,7 +1375,7 @@ def _polish_clip_pattern(
                         a_row_d = row_i * du_scale
                     if not np.all(np.isfinite(a_row_d)):
                         return None
-                    sc_i = max(_finite_vec_mag(a_row_d), abs(rem_i), 1e-300)
+                    sc_i = _pos_scale(_finite_vec_mag(a_row_d), abs(rem_i))
                     cons.append(
                         {
                             "type": "ineq",
@@ -1386,7 +1391,7 @@ def _polish_clip_pattern(
                         a_row_d = -row_i * du_scale
                     if not np.all(np.isfinite(a_row_d)):
                         return None
-                    sc_i = max(_finite_vec_mag(a_row_d), abs(rem_i), 1e-300)
+                    sc_i = _pos_scale(_finite_vec_mag(a_row_d), abs(rem_i))
                     cons.append(
                         {
                             "type": "ineq",
@@ -1445,7 +1450,7 @@ def _polish_clip_pattern(
                     break
                 cands.append(u_qp)
                 qp_feas, _qp_viol, qp_fres = _pattern_eval(u_qp)
-                if qp_feas and qp_fres <= 1e-6 * max(r_scale, 1e-300):
+                if qp_feas and qp_fres <= 1e-6 * r_scale:
                     qp_hit_tol = True
                     break
                 if qp_feas and qp_fres < 0.5 * prev_fres:
@@ -1467,7 +1472,7 @@ def _polish_clip_pattern(
                             break
                         cands.append(u_qpe)
                         qpe_feas, _qpe_viol, qpe_fres = _pattern_eval(u_qpe)
-                        if qpe_feas and qpe_fres <= 1e-6 * max(r_scale, 1e-300):
+                        if qpe_feas and qpe_fres <= 1e-6 * r_scale:
                             break
                         if qpe_feas and qpe_fres < 0.5 * eq_prev:
                             eq_anchor = u_qpe
@@ -1548,8 +1553,8 @@ def _milp_bound_projected_candidates(
             r_scale = a_mid + 0.5 * (b_mid - a_mid)
     else:
         g_norm_tmp = _finite_vec_mag(grad)
-        r_scale = g_norm_tmp if g_norm_tmp > 1e-300 else 1.0
-    r_scale = max(r_scale, 1e-300)
+        r_scale = _pos_scale(g_norm_tmp)
+    r_scale = _pos_scale(r_scale)
 
     with np.errstate(over="ignore"):
         lo_s = lo_diff / r_scale
@@ -1825,11 +1830,10 @@ def _milp_bound_projected_candidates(
             and np.any(slack_s > 0.0)
         ):
             comp_rem = float(complementarity_tol) - float(comp_anchor)
-            c_sc = max(
+            c_sc = _pos_scale(
                 float(complementarity_tol),
                 abs(comp_rem),
                 _finite_vec_mag(slack_s),
-                1e-300,
             )
             comp_entries: List[Tuple[int, float]] = []
             for j in range(m):
@@ -2449,10 +2453,9 @@ def _fit_nonnegative_kkt_witness(
                                 over="ignore", under="ignore", divide="ignore", invalid="ignore"
                             ):
                                 v_start[pos_slack] *= complementarity_tol / s_dot
-                        c_scale = max(
+                        c_scale = _pos_scale(
                             float(complementarity_tol),
                             _finite_vec_mag(s_qp),
-                            1e-300,
                         )
                         s_qp_norm = s_qp / c_scale
                         comp_rhs_norm = float(complementarity_tol) / c_scale
@@ -2528,7 +2531,7 @@ def _fit_nonnegative_kkt_witness(
             return u_sol, s_sol, c_sol
 
         nnls_col_scale = _finite_col_scales(a_mat)
-        nnls_g_scale = grad_mag_all if grad_mag_all > 1e-300 else 1.0
+        nnls_g_scale = _pos_scale(grad_mag_all)
         u_sol, s_sol, c_sol = _run_fit_system(
             a_mat / nnls_col_scale[np.newaxis, :],
             -grad / nnls_g_scale,
@@ -2548,7 +2551,7 @@ def _fit_nonnegative_kkt_witness(
                     b_eq = -grad[nz_rows] / r_sc_eq
                 if np.all(np.isfinite(b_eq)):
                     b_eq_mag = _finite_vec_mag(b_eq)
-                    b_eq_scale = b_eq_mag if b_eq_mag > 1e-300 else 1.0
+                    b_eq_scale = _pos_scale(b_eq_mag)
                     u_eq, s_eq, c_eq = _run_fit_system(
                         a_eq, b_eq / b_eq_scale, c_sc_eq, b_eq_scale
                     )
@@ -2582,7 +2585,7 @@ def _fit_nonnegative_kkt_witness(
             lo_diff = lo_raw if scale_r == 1.0 else lo_raw * scale_r
             hi_diff = hi_raw if scale_r == 1.0 else hi_raw * scale_r
         grad_norm_val = _finite_vec_mag(grad)
-        g_scale = grad_norm_val if grad_norm_val > 1e-300 else 1.0
+        g_scale = _pos_scale(grad_norm_val)
         row_scale = _finite_col_scales(active_constraint_matrix)
         with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
             v_scale = g_scale / row_scale
@@ -2632,10 +2635,9 @@ def _fit_nonnegative_kkt_witness(
                             over="ignore", under="ignore", divide="ignore", invalid="ignore"
                         ):
                             v_start[pos_c_slack] *= complementarity_tol / s_dot
-                    c_scale = max(
+                    c_scale = _pos_scale(
                         float(complementarity_tol),
                         _finite_vec_mag(slack_scaled),
-                        1e-300,
                     )
                     slack_norm = slack_scaled / c_scale
                     comp_proj_rhs = float(complementarity_tol) / c_scale
@@ -2737,7 +2739,7 @@ def _fit_nonnegative_kkt_witness(
                 a_sub = a_scaled[np.ix_(interior_pol, free_pol)]
                 b_sub = -g_scaled[interior_pol]
                 b_norm = _finite_vec_mag(b_sub)
-                if b_norm <= 1e-300:
+                if b_norm <= 0.0:
                     v_next = np.zeros(n_active, dtype=float)
                     if _proj_obj(v_next) < _proj_obj(v_pol):
                         v_pol = v_next
@@ -2793,10 +2795,9 @@ def _fit_nonnegative_kkt_witness(
                                     over="ignore", under="ignore", divide="ignore", invalid="ignore"
                                 ):
                                     w_init = w_init * (complementarity_tol / s_w)
-                            c_pol_scale = max(
+                            c_pol_scale = _pos_scale(
                                 float(complementarity_tol),
                                 _finite_vec_mag(s_sub),
-                                1e-300,
                             )
                             s_sub_norm = s_sub / c_pol_scale
                             comp_pol_rhs = float(complementarity_tol) / c_pol_scale
@@ -2923,7 +2924,7 @@ def _fit_nonnegative_kkt_witness(
             pol_r_scale = (
                 float(stat_tol_phys)
                 if (stat_tol_phys is not None and stat_tol_phys > 0.0)
-                else max(_finite_vec_mag(grad) * 1e-6, 1e-300)
+                else _pos_scale(_finite_vec_mag(grad) * 1e-6, _finite_vec_mag(grad))
             )
 
             def _is_certified_pair(s_val: float, c_val: float) -> bool:
