@@ -44,6 +44,11 @@ class AdaptiveALMTests(unittest.TestCase):
         scales = fourier_sobolev_scales(names, power=2.0, non_fourier_scale=7.0)
         np.testing.assert_allclose(scales, [1.0, 9.0 ** -1, 4.0 ** -1, 7.0, 16.0 ** -1])
         np.testing.assert_allclose(fourier_sobolev_scales(["xc(100)"], min_scale=0.5), [0.5])
+        huge_mode = "xc(" + "1" + "0" * 309 + ")"
+        np.testing.assert_allclose(fourier_sobolev_scales([huge_mode], power=0.0), [1.0])
+        np.testing.assert_allclose(
+            fourier_sobolev_scales([huge_mode], power=2.0, min_scale=1e-6), [1e-6]
+        )
         for bad in (
             lambda: fourier_sobolev_scales(["xc(1)"], power=-1.0),
             lambda: fourier_sobolev_scales(["xc(1)"], min_scale=0.0),

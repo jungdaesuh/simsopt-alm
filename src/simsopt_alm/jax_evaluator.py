@@ -126,14 +126,20 @@ def _require_real_float(name: str, value) -> float:
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{name} must be a finite real number; got {value!r}")
     if isinstance(value, Real):
-        result = float(value)
+        try:
+            result = float(value)
+        except OverflowError as exc:
+            raise ValueError(f"{name} must be finite; got {value!r}") from exc
     elif np.ndim(value) == 0:
         scalar = np.asarray(value)
         if scalar.dtype.kind not in ("i", "u", "f"):
             raise ValueError(
                 f"{name} must be a finite real number; got {value!r}"
             )
-        result = float(scalar)
+        try:
+            result = float(scalar)
+        except OverflowError as exc:
+            raise ValueError(f"{name} must be finite; got {value!r}") from exc
     else:
         raise ValueError(f"{name} must be a finite real number; got {value!r}")
     if not np.isfinite(result):

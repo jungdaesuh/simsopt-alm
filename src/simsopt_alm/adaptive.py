@@ -79,7 +79,10 @@ def _is_strict_int(item) -> bool:
 def _finite(name: str, value) -> float:
     if not _is_real_scalar(value):
         raise ValueError(f"{name} must be a finite real number")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be finite") from exc
     if not np.isfinite(number):
         raise ValueError(f"{name} must be finite")
     return number
@@ -185,13 +188,23 @@ def fourier_sobolev_scales(
         if match is None:
             scales[index] = non_fourier_value
             continue
-        mode = int(match.group(2))
-        if mode == 0:
+        digits = match.group(2).lstrip("0")
+        if not digits or power_value == 0.0:
             scales[index] = 1.0
+        elif len(digits) > 309:
+            scales[index] = min_scale_value
         else:
-            scales[index] = max(
-                min_scale_value, float(mode) ** (-power_value)
-            )
+            try:
+                mode_f = float(int(digits))
+            except OverflowError:
+                scales[index] = min_scale_value
+            else:
+                with np.errstate(over="ignore", under="ignore"):
+                    raw_scale = mode_f ** (-power_value)
+                scales[index] = max(
+                    min_scale_value,
+                    raw_scale if np.isfinite(raw_scale) else 0.0,
+                )
     return scales
 
 
@@ -1038,7 +1051,10 @@ def _validate_constraint_margins(
             raise ValueError(
                 "constraint_margins must be a real number, not bool/string/complex"
             )
-        scalar = float(item)
+        try:
+            scalar = float(item)
+        except OverflowError as exc:
+            raise ValueError("constraint_margins must be finite") from exc
         if not np.isfinite(scalar):
             raise ValueError("constraint_margins must be finite")
         if scalar < 0.0:
@@ -1055,7 +1071,10 @@ def _validate_constraint_margins(
             raise ValueError(
                 "constraint_margins must contain real numbers, not bool/string/complex"
             )
-    margins = np.array([float(item) for item in raw], dtype=float)
+    try:
+        margins = np.array([float(item) for item in raw], dtype=float)
+    except OverflowError as exc:
+        raise ValueError("constraint_margins must be finite") from exc
     if not np.all(np.isfinite(margins)):
         raise ValueError("constraint_margins must be finite")
     if np.any(margins < 0.0):
@@ -1468,7 +1487,10 @@ def _bound_endpoint(name: str, value, default: float) -> float:
         return default
     if not _is_real_scalar(value):
         raise ValueError(f"{name} must be a real number or None")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be finite or +/-inf") from exc
     if np.isnan(number):
         raise ValueError(f"{name} must not contain NaN")
     return number

@@ -281,6 +281,11 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
                     [1.0], cv, cg, x=[1e308], base_bounds=[(-1e308, 1e308)]
                 )
                 self.assertTrue(np.isfinite(w_bnd_hi.stationarity_norm))
+            # Even-length 1e308 bound median in MILP fallback must not overflow reduce.
+            w_med = nonnegative_kkt_witness(
+                [1.0] * 4, [0.0], [[1.0] * 4], x=[0.0] * 4, base_bounds=[(-1e308, 1e308)] * 4
+            )
+            self.assertAlmostEqual(w_med.stationarity_norm, 2.0, places=12)
             r_bnd_hi = minimize_boxed_sqp(
                 [1e308], [], lambda x: ALMPhysics(1.0, [1e-308], [], []),
                 SQPSettings(max_outer_steps=1, max_physics_evals=2),

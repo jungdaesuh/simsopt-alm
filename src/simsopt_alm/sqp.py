@@ -75,7 +75,10 @@ _TINY = 1e-14
 def _finite_float(name: str, value) -> float:
     if not _is_real_scalar(value):
         raise ValueError(f"{name} must be a finite real number")
-    value_f = float(value)
+    try:
+        value_f = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be finite") from exc
     if not np.isfinite(value_f):
         raise ValueError(f"{name} must be finite")
     return value_f
@@ -1684,7 +1687,14 @@ def _milp_bound_projected_candidates(
     if stationarity_tol is not None and stationarity_tol > 0.0:
         r_scale = float(stationarity_tol)
     elif fin_b.size > 0:
-        r_scale = float(np.median(fin_b))
+        sorted_b = np.sort(fin_b)
+        mid = sorted_b.size // 2
+        if sorted_b.size % 2 == 1:
+            r_scale = float(sorted_b[mid])
+        else:
+            a_mid = float(sorted_b[mid - 1])
+            b_mid = float(sorted_b[mid])
+            r_scale = a_mid + 0.5 * (b_mid - a_mid)
     else:
         g_norm_tmp = _finite_vec_mag(grad)
         r_scale = g_norm_tmp if g_norm_tmp > 1e-300 else 1.0

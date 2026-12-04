@@ -90,7 +90,7 @@ def _require_finite_scalar(name: str, value) -> float:
         raise ValueError(f"{name} must be a real finite number; got {value!r}")
     try:
         scalar = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{name} must be a real finite number; got {value!r}") from exc
     if not np.isfinite(scalar):
         raise ValueError(f"{name} must be finite; got {value!r}")
