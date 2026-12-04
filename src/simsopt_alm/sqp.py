@@ -2117,7 +2117,7 @@ def _fit_nonnegative_kkt_witness(
             multipliers, _stationarity(grad.copy()), 0.0
         )
 
-    # OP-03: when complementarity_tol is supplied without stationarity_tol,
+    # When complementarity_tol is supplied without stationarity_tol,
     # complementarity caps must never prune minimum-stationarity candidates.
     # Solve the unconstrained minimum-stationarity witness first, then try to
     # reduce complementarity without worsening stationarity_norm.

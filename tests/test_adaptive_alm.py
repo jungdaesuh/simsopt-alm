@@ -262,7 +262,7 @@ class AdaptiveALMTests(unittest.TestCase):
             self.assertEqual(col_n[0], np.inf)
             self.assertEqual(col_n[1], np.inf)
 
-            # Scaled-coordinate overflow at trial step (ce726c6 #1 sibling).
+            # Scaled-coordinate overflow at trial step stops cleanly.
             def arctan_phys(x):
                 t = x[0] / 1e300
                 return ALMPhysics(2.0 - np.arctan(t), [-1e-300 / (1.0 + t * t)], [], [])
@@ -278,7 +278,7 @@ class AdaptiveALMTests(unittest.TestCase):
             )
             self.assertTrue(np.all(np.isfinite(r_ov.x)))
 
-            # Initial margined constraint overflow (ce726c6 #3).
+            # Initial margined constraint overflow rejected cleanly.
             p_huge = lambda x: ALMPhysics(1.0, [0.0], [1e308], [[0.0]])
             with self.assertRaises(ValueError):
                 minimize_adaptive_alm(

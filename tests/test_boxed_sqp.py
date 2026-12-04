@@ -216,7 +216,7 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter("error", RuntimeWarning)
 
-            # Codex ce726c6 #1: trial coordinate scaling overflow stops cleanly.
+            # Trial coordinate scaling overflow stops cleanly.
             def arctan_phys(x):
                 t = x[0] / 1e300
                 return ALMPhysics(2.0 - np.arctan(t), [-1e-300 / (1.0 + t * t)], [], [])
@@ -237,7 +237,7 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
             )
             self.assertTrue(np.all(np.isfinite(r1.x)))
 
-            # Codex ce726c6 #3: near-DBL_MAX constraint + margin rejected cleanly.
+            # Near-DBL_MAX constraint + margin rejected cleanly.
             p_huge = lambda x: ALMPhysics(1.0, [0.0], [1e308], [[0.0]])
             with self.assertRaises(ValueError):
                 minimize_boxed_sqp(
@@ -265,7 +265,7 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
                 stationarity_tol=1e-6, complementarity_tol=1e-6,
             )
             self.assertLessEqual(w_lo.stationarity_norm, 1e-6)
-            # MILP fallback candidate rescaling overflow (f9d4a2d finding) must not warn.
+            # MILP fallback candidate rescaling overflow must not warn.
             w_milp_ov = nonnegative_kkt_witness(
                 [0.0, -1e305, 0.0, 0.0],
                 [0.0, 0.0],
