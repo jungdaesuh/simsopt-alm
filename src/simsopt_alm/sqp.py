@@ -635,7 +635,13 @@ def _iterative_refine_free_rows(
         comp_try = _exact_dot(constraint_slack, u_try, 0.0)
         ok_try = complementarity_tol is None or comp_try <= complementarity_tol
         s_try = _score_stat(u_try)
-        if preserve_stationarity:
+        fin_try = bool(np.isfinite(s_try) and np.isfinite(comp_try))
+        fin_best = bool(np.isfinite(best_s) and np.isfinite(best_comp))
+        if fin_try != fin_best:
+            improved = fin_try
+        elif not fin_try:
+            improved = False
+        elif preserve_stationarity:
             improved = (s_try < best_s) or (
                 s_try == best_s
                 and (
@@ -1388,7 +1394,7 @@ def _iterative_refine_free_rows(
         # Handles arbitrary zero-padding, disjoint blocks (e.g. kron(I_k, A)),
         # prime pairs, multi-column coprime tuples, and coupled back-substitution
         # without any integer step cap.
-        if best_s > 1e-15 and a_f.shape[0] > 0 and m > 0:
+        if best_s > 0.0 and a_f.shape[0] > 0 and m > 0:
             def _igcd(a_val: int, b_val: int) -> int:
                 a_cur = abs(a_val)
                 b_cur = abs(b_val)
@@ -1486,6 +1492,8 @@ def _iterative_refine_free_rows(
                 coeffs_acc = [0] * mc_1
                 coeffs_acc[nz_c[0]] = 1 if row_int[nz_c[0]] > 0 else -1
                 for q in nz_c[1:]:
+                    if g_acc == 1:
+                        break
                     g_new, x_g, y_g = _iegcd(g_acc, row_int[q])
                     coeffs_acc = [c_v * x_g for c_v in coeffs_acc]
                     coeffs_acc[q] += y_g
@@ -1513,12 +1521,19 @@ def _iterative_refine_free_rows(
                             x_sol[p0] += step_l * (-row_int[q])
                 if not all(xv >= 0 for xv in x_sol):
                     return None
-                # Pairwise nonnegative reduction shrinks coordinates well below 53 bits.
+                # Pairwise nonnegative reduction on active nonzero support
+                # shrinks coordinates well below 53 bits in O(support^2).
                 for _ in range(3):
                     reduced = False
-                    for pq in pos_c:
+                    act_pos = [pq for pq in pos_c if x_sol[pq] > 0]
+                    act_neg = [nq for nq in neg_c if x_sol[nq] > 0]
+                    for pq in act_pos:
+                        if x_sol[pq] <= 0:
+                            continue
                         ap = row_int[pq]
-                        for nq in neg_c:
+                        for nq in act_neg:
+                            if x_sol[nq] <= 0 or x_sol[pq] <= 0:
+                                continue
                             an = -row_int[nq]
                             g_pn = _igcd(ap, an)
                             dp = an // g_pn
@@ -1576,28 +1591,153 @@ def _iterative_refine_free_rows(
                     comps.append((comp_r, comp_c))
                 return comps
 
+            def _dedup_component(
+                comp_rows: List[int], comp_cols: List[int]
+            ) -> Optional[Tuple[List[int], List[int]]]:
+                """Collapse duplicate/2-adic-equivalent columns and collinear rows."""
+                if not comp_rows or not comp_cols:
+                    return None
+                # 1. Deduplicate columns that are identical up to a positive
+                # power-of-2 factor, keeping the lowest-slack representative.
+                col_reps: Dict[Tuple[Tuple[int, int, int], ...], int] = {}
+                for j in comp_cols:
+                    entries: List[Tuple[int, int, int]] = []
+                    base_e2: Optional[int] = None
+                    for ri in comp_rows:
+                        v = float(a_f[ri, j])
+                        if v == 0.0:
+                            continue
+                        vn, vd = v.as_integer_ratio()
+                        tz = (vn & -vn).bit_length() - 1
+                        odd_v = vn >> tz
+                        e2 = tz - (vd.bit_length() - 1)
+                        if base_e2 is None:
+                            base_e2 = e2
+                        entries.append((ri, odd_v, e2 - base_e2))
+                    if not entries:
+                        continue
+                    key_c = tuple(entries)
+                    prev_j = col_reps.get(key_c)
+                    if prev_j is None or (
+                        float(constraint_slack[j]),
+                        0 if best_u[j] > 0.0 else 1,
+                        j,
+                    ) < (
+                        float(constraint_slack[prev_j]),
+                        0 if best_u[prev_j] > 0.0 else 1,
+                        prev_j,
+                    ):
+                        col_reps[key_c] = j
+                dedup_cols = sorted(
+                    col_reps.values(),
+                    key=lambda j: (0 if best_u[j] > 0.0 else 1, j),
+                )
+                if not dedup_cols:
+                    return None
+                # 2. Deduplicate collinear rows (exact scalar multiples of A_row)
+                # via exact integer-ratio GCD normalization.
+                row_seen: Dict[Tuple[Tuple[int, int], ...], Tuple[int, int, int]] = {}
+                dedup_rows: List[int] = []
+                for ri in comp_rows:
+                    e_r_min: Optional[int] = None
+                    e_r_max: Optional[int] = None
+                    r_ratios: List[Tuple[int, int, int]] = []
+                    for pos_c_i, j in enumerate(dedup_cols):
+                        v = float(a_f[ri, j])
+                        if v == 0.0:
+                            continue
+                        vn, vd = v.as_integer_ratio()
+                        tz = (vn & -vn).bit_length() - 1
+                        e2 = tz - (vd.bit_length() - 1)
+                        e_r_min = e2 if e_r_min is None else min(e_r_min, e2)
+                        e_r_max = e2 if e_r_max is None else max(e_r_max, e2)
+                        r_ratios.append((pos_c_i, vn, vd))
+                    if not r_ratios or e_r_min is None or e_r_max is None:
+                        continue
+                    bn, bd = float(-g_f[ri]).as_integer_ratio()
+                    if bn != 0:
+                        tz = (bn & -bn).bit_length() - 1
+                        e2 = tz - (bd.bit_length() - 1)
+                        e_r_min = min(e_r_min, e2)
+                        e_r_max = max(e_r_max, e2)
+                    if (e_r_max - e_r_min) > 2200:
+                        dedup_rows.append(ri)
+                        continue
+                    a_r_int: List[Tuple[int, int]] = []
+                    g_a = 0
+                    sign_a = 1
+                    for pos_c_i, vn, vd in r_ratios:
+                        sh = -(vd.bit_length() - 1) - e_r_min
+                        iv = vn << sh if sh >= 0 else vn >> (-sh)
+                        if not a_r_int and iv < 0:
+                            sign_a = -1
+                        iv_s = sign_a * iv
+                        a_r_int.append((pos_c_i, iv_s))
+                        g_a = _igcd(g_a, iv_s)
+                    if g_a == 0:
+                        continue
+                    key_a = tuple((pos_c_i, iv_s // g_a) for pos_c_i, iv_s in a_r_int)
+                    if bn == 0:
+                        b_norm = (0, 1)
+                    else:
+                        sh_b = -(bd.bit_length() - 1) - e_r_min
+                        ib = sign_a * (bn << sh_b if sh_b >= 0 else bn >> (-sh_b))
+                        b_norm = _q_norm(ib, g_a)
+                    prev_r = row_seen.get(key_a)
+                    if prev_r is None:
+                        row_seen[key_a] = (ri, b_norm[0], b_norm[1])
+                        dedup_rows.append(ri)
+                    elif prev_r[1] != b_norm[0] or prev_r[2] != b_norm[1]:
+                        return None
+                if not dedup_rows:
+                    return None
+                return dedup_rows, dedup_cols
+
             def _solve_exact_component(
                 comp_rows: List[int], comp_cols: List[int]
             ) -> Optional[np.ndarray]:
                 """Return best exact-candidate local vector u_loc (len comp_cols) for one component."""
-                nf_s = len(comp_rows)
-                mc_s = len(comp_cols)
-                if nf_s == 0 or mc_s == 0 or nf_s > 12 or mc_s > 24:
+                dedup = _dedup_component(comp_rows, comp_cols)
+                if dedup is None:
                     return None
-                a_loc = a_f[np.ix_(comp_rows, comp_cols)]
-                g_loc = g_f[comp_rows]
-                s_loc = constraint_slack[comp_cols]
-                u_init_loc = best_u[comp_cols].copy()
-                r_init_loc = _exact_linear_residual(g_loc, a_loc, u_init_loc)
+                red_rows, red_cols = dedup
+                nf_s = len(red_rows)
+                mc_s = len(red_cols)
+                if nf_s == 0 or mc_s == 0:
+                    return None
+                if nf_s == 1:
+                    if mc_s > 256:
+                        return None
+                elif nf_s > 32 or mc_s > 64:
+                    return None
+                col_pos_map = {j: idx for idx, j in enumerate(comp_cols)}
+                red_to_comp = [col_pos_map[j] for j in red_cols]
+                a_loc = a_f[np.ix_(red_rows, red_cols)]
+                g_loc = g_f[red_rows]
+                s_loc = constraint_slack[red_cols]
+                r_init_loc = _exact_linear_residual(
+                    g_loc, a_f[np.ix_(red_rows, comp_cols)], best_u[comp_cols]
+                )
                 best_loc_s = (
                     float(np.max(np.abs(r_init_loc)))
                     if np.all(np.isfinite(r_init_loc))
                     else np.inf
                 )
                 if best_loc_s == 0.0:
-                    return u_init_loc
+                    return best_u[comp_cols].copy()
                 best_loc_u: Optional[np.ndarray] = None
-                best_loc_c = float(np.sum(s_loc * u_init_loc))
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    best_loc_c = float(np.sum(constraint_slack[comp_cols] * best_u[comp_cols]))
+                if not np.isfinite(best_loc_c):
+                    best_loc_c = np.inf
+
+                def _scatter_red(u_red: Optional[np.ndarray]) -> Optional[np.ndarray]:
+                    if u_red is None:
+                        return None
+                    u_full = np.zeros(len(comp_cols), dtype=float)
+                    for q_r, pos_c_i in enumerate(red_to_comp):
+                        u_full[pos_c_i] = float(u_red[q_r])
+                    return u_full
 
                 def _consider_loc(u_cand: np.ndarray) -> None:
                     nonlocal best_loc_u, best_loc_s, best_loc_c
@@ -1674,7 +1814,7 @@ def _iterative_refine_free_rows(
                         if mc_ok:
                             _consider_loc(u_mc)
                             if best_loc_s == 0.0:
-                                return best_loc_u
+                                return _scatter_red(best_loc_u)
 
                 # Exact rational Gauss-Jordan RREF on [A_int | b_int].
                 mat_q: List[List[Tuple[int, int]]] = [
@@ -1711,16 +1851,16 @@ def _iterative_refine_free_rows(
                             max(abs(cn).bit_length(), cd.bit_length()) > 4096
                             for cn, cd in new_row
                         ):
-                            return best_loc_u
+                            return _scatter_red(best_loc_u)
                         mat_q[r_other] = new_row
                     piv_cols.append(col_q)
                     r_cur += 1
 
                 for r_rem in range(r_cur, nf_s):
                     if mat_q[r_rem][mc_s][0] != 0:
-                        return best_loc_u
+                        return _scatter_red(best_loc_u)
                 if not piv_cols:
-                    return best_loc_u
+                    return _scatter_red(best_loc_u)
                 piv_set = set(piv_cols)
                 free_cols = [q for q in range(mc_s) if q not in piv_set]
                 rank_r = len(piv_cols)
@@ -1738,12 +1878,12 @@ def _iterative_refine_free_rows(
                     if bas_ok:
                         _consider_loc(u_bas)
                         if best_loc_s == 0.0:
-                            return best_loc_u
+                            return _scatter_red(best_loc_u)
 
                 # 1-free-variable exact rational ray + CRT dyadic congruence.
                 for fq in free_cols:
                     if best_loc_s == 0.0:
-                        return best_loc_u
+                        return _scatter_red(best_loc_u)
                     c_vec = [mat_q[i][mc_s] for i in range(rank_r)]
                     d_vec = [(-mat_q[i][fq][0], mat_q[i][fq][1]) for i in range(rank_r)]
                     t_lo: Tuple[int, int] = (0, 1)
@@ -1790,11 +1930,11 @@ def _iterative_refine_free_rows(
 
                     _eval_ray_t(t_lo[0], t_lo[1])
                     if best_loc_s == 0.0:
-                        return best_loc_u
+                        return _scatter_red(best_loc_u)
                     if t_hi is not None and (t_hi[0] * t_lo[1] != t_lo[0] * t_hi[1]):
                         _eval_ray_t(t_hi[0], t_hi[1])
                         if best_loc_s == 0.0:
-                            return best_loc_u
+                            return _scatter_red(best_loc_u)
 
                     e_candidates: List[int] = [0]
                     c_max_f = 0.0
@@ -1816,7 +1956,7 @@ def _iterative_refine_free_rows(
 
                     for e_t in e_candidates:
                         if best_loc_s == 0.0:
-                            return best_loc_u
+                            return _scatter_red(best_loc_u)
                         shift_neg = -e_t
                         t_scale_den = 1 << shift_neg
                         k_lo_i = _ceil_div(t_lo[0] << shift_neg, t_lo[1])
@@ -1863,7 +2003,7 @@ def _iterative_refine_free_rows(
                         if k_hi_i is None or k_star <= k_hi_i:
                             _eval_ray_t(k_star, t_scale_den)
                             if best_loc_s == 0.0:
-                                return best_loc_u
+                                return _scatter_red(best_loc_u)
 
                 # Multi-free-variable sequential row substitution (handles
                 # coupled triangular/multi-free components where >= 2 free
@@ -1943,7 +2083,7 @@ def _iterative_refine_free_rows(
                         if seq_ok:
                             _consider_loc(u_seq)
 
-                return best_loc_u
+                return _scatter_red(best_loc_u)
 
             def _try_exact_components(cols_elig: List[int]) -> None:
                 if best_s == 0.0 or not cols_elig:
@@ -1985,7 +2125,7 @@ def _iterative_refine_free_rows(
             # Global small-dyadic cone MILP fallback per connected component when
             # local ULP refinement and exact 1-ray/sequential rational solvers
             # leave a residual (e.g. non-power-of-2 huge scales 1e50..1e300).
-            if best_s > 1e-15:
+            if best_s > 0.0:
                 milp_cols = (
                     zero_slack_cols
                     if (complementarity_tol is not None and complementarity_tol <= 0.0)
@@ -1995,15 +2135,21 @@ def _iterative_refine_free_rows(
                 if comps_m:
                     u_m_comb = best_u.copy()
                     any_m_changed = False
-                    for comp_r, comp_c in comps_m:
+                    for orig_comp_r, orig_comp_c in comps_m:
+                        dedup_m = _dedup_component(orig_comp_r, orig_comp_c)
+                        if dedup_m is None:
+                            continue
+                        comp_r, comp_c = dedup_m
                         nf_c = len(comp_r)
                         mc_c = len(comp_c)
-                        if not (1 <= nf_c <= 8 and 1 <= mc_c <= 16):
+                        if not (1 <= nf_c <= 12 and 1 <= mc_c <= 24):
                             continue
                         a_c = a_f[np.ix_(comp_r, comp_c)]
                         g_c_vec = g_f[comp_r]
-                        r_c_cur = _exact_linear_residual(g_c_vec, a_c, best_u[comp_c])
-                        if np.all(np.isfinite(r_c_cur)) and float(np.max(np.abs(r_c_cur))) <= 1e-15:
+                        r_c_cur = _exact_linear_residual(
+                            g_c_vec, a_f[np.ix_(comp_r, orig_comp_c)], best_u[orig_comp_c]
+                        )
+                        if np.all(np.isfinite(r_c_cur)) and float(np.max(np.abs(r_c_cur))) <= 0.0:
                             continue
                         g_peak = float(np.max(np.abs(g_c_vec)))
                         if not (np.isfinite(g_peak) and g_peak > 0.0):
@@ -2142,6 +2288,7 @@ def _iterative_refine_free_rows(
                                                 best_cm_s = sc_cand
                                                 best_cm_u = u_cand_c
                         if best_cm_u is not None:
+                            u_m_comb[orig_comp_c] = 0.0
                             u_m_comb[comp_c] = best_cm_u
                             any_m_changed = True
                     if any_m_changed:
@@ -3444,9 +3591,25 @@ def _fit_nonnegative_kkt_witness(
         fit_lam = np.maximum(
             0.0, np.asarray(fit_lam, dtype=float).reshape(-1)
         )
+        lam_act = fit_lam[:n_active].copy()
+        stat, comp = _metrics(lam_act)
+        if not (np.isfinite(stat) and np.isfinite(comp)):
+            cand_list: List[np.ndarray] = [np.zeros(n_active, dtype=float)]
+            pos_sl = constraint_slack > 0.0
+            n_pos_sl = int(np.sum(pos_sl))
+            if n_pos_sl > 0:
+                clamped = lam_act.copy()
+                with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                    cap_val = (0.5 * float(np.finfo(float).max) / float(n_pos_sl)) / constraint_slack[pos_sl]
+                cap_val = np.where(np.isfinite(cap_val) & (cap_val > 0.0), cap_val, 0.0)
+                clamped[pos_sl] = np.minimum(clamped[pos_sl], cap_val)
+                cand_list.append(clamped)
+            for cand_lam in cand_list:
+                cs, cc = _metrics(cand_lam)
+                if _is_better_metrics(cs, cc, stat, comp):
+                    lam_act, stat, comp = cand_lam, cs, cc
         full = np.zeros(count, dtype=float)
-        full[active_idx_arr] = fit_lam[:n_active]
-        stat, comp = _metrics(fit_lam)
+        full[active_idx_arr] = lam_act
         return _build_witness(full, stat, comp)
 
     if checked_bounds is None:
@@ -3475,6 +3638,12 @@ def _fit_nonnegative_kkt_witness(
     def _is_better_metrics(
         cand_s: float, cand_c: float, cur_s: float, cur_c: float
     ) -> bool:
+        cand_fin = bool(np.isfinite(cand_s) and np.isfinite(cand_c))
+        cur_fin = bool(np.isfinite(cur_s) and np.isfinite(cur_c))
+        if cand_fin != cur_fin:
+            return cand_fin
+        if not cand_fin:
+            return False
         if stationarity_tol is None:
             if cand_s != cur_s:
                 return cand_s < cur_s

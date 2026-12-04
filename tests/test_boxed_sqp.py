@@ -381,12 +381,23 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
                 (np.kron(np.eye(3), a3), -np.ones(3)),
                 (np.kron(np.eye(3), a3) @ np.array([[1.0, 1.0, 0.0], [1.0, 2.0, 1.0], [0.0, 1.0, 2.0]]).T, -(np.array([[1.0, 1.0, 0.0], [1.0, 2.0, 1.0], [0.0, 1.0, 2.0]]) @ np.ones(3))),
                 (np.hstack([a3, 2.0 * a3]), np.array([-1.0, -2.0])),
+                (np.tile([[10007.0], [-10009.0]], (1, 13)), -np.ones(13)),
+                (np.vstack([a3, np.full((22, 1), 1022117.0)]), -np.ones(1)),
             ):
                 w_c = nonnegative_kkt_witness(
                     s100 * g_c, np.zeros(mat_c.shape[0]), s100 * mat_c,
                     stationarity_tol=1e-6, complementarity_tol=1e-6,
                 )
                 self.assertLessEqual(w_c.stationarity_norm, 1e-6)
+            # Tight tol=1e-32 at unit scale and extreme slack*u overflow guard.
+            w_t32 = nonnegative_kkt_witness(
+                [-1.0], np.zeros(3), a3,
+                stationarity_tol=1e-32, complementarity_tol=1e-32,
+            )
+            self.assertLessEqual(w_t32.stationarity_norm, 1e-32)
+            w_sl_ov = nonnegative_kkt_witness([-1e308], [-1e5], [[300.0]], active_tol=1e6)
+            self.assertTrue(np.isfinite(w_sl_ov.stationarity_norm))
+            self.assertTrue(np.isfinite(w_sl_ov.complementarity_gap))
 
     def test_settings_inputs_and_result_dataclass_validation(self) -> None:
         for kwargs in (
