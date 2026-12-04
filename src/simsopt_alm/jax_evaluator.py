@@ -62,6 +62,25 @@ _FLUX_DEFINITIONS = {
 }
 
 
+_MAX_SAFE_INT = (1 << 31) - 1
+
+
+def _is_real_dtype(dt) -> bool:
+    try:
+        dtype = np.dtype(dt)
+    except (TypeError, ValueError):
+        return False
+    if dtype.kind in ("f", "i", "u"):
+        return True
+    if (
+        dtype.kind == "V"
+        and dtype.fields is None
+        and np.can_cast(dtype, np.float64, casting="safe")
+    ):
+        return True
+    return False
+
+
 def _is_real_scalar(item) -> bool:
     if isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
         return False
@@ -70,7 +89,21 @@ def _is_real_scalar(item) -> bool:
     if hasattr(item, "ndim") and hasattr(item, "dtype"):
         try:
             if item.ndim == 0:
-                return np.dtype(item.dtype).kind in ("f", "i", "u")
+                return _is_real_dtype(item.dtype)
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
+def _is_strict_int(item) -> bool:
+    if isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        return False
+    if isinstance(item, (Integral, np.integer)):
+        return True
+    if hasattr(item, "ndim") and hasattr(item, "dtype"):
+        try:
+            if item.ndim == 0:
+                return np.dtype(item.dtype).kind in ("i", "u")
         except (TypeError, ValueError):
             return False
     return False
@@ -118,7 +151,7 @@ def _require_real_array(name: str, value) -> np.ndarray:
             )
         except OverflowError as exc:
             raise ValueError(f"{name} must be finite") from exc
-    elif raw.dtype.kind in ("i", "u", "f"):
+    elif _is_real_dtype(raw.dtype):
         array = raw.astype(float, copy=False)
     else:
         raise ValueError(
@@ -131,25 +164,12 @@ def _require_real_array(name: str, value) -> np.ndarray:
 
 def _require_real_float(name: str, value) -> float:
     """Return a finite real float, rejecting bools, complexes and strings."""
-    if isinstance(value, (bool, np.bool_)):
+    if not _is_real_scalar(value):
         raise ValueError(f"{name} must be a finite real number; got {value!r}")
-    if isinstance(value, Real):
-        try:
-            result = float(value)
-        except OverflowError as exc:
-            raise ValueError(f"{name} must be finite; got {value!r}") from exc
-    elif np.ndim(value) == 0:
-        scalar = np.asarray(value)
-        if scalar.dtype.kind not in ("i", "u", "f"):
-            raise ValueError(
-                f"{name} must be a finite real number; got {value!r}"
-            )
-        try:
-            result = float(scalar)
-        except OverflowError as exc:
-            raise ValueError(f"{name} must be finite; got {value!r}") from exc
-    else:
-        raise ValueError(f"{name} must be a finite real number; got {value!r}")
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be finite; got {value!r}") from exc
     if not np.isfinite(result):
         raise ValueError(f"{name} must be finite; got {value!r}")
     return result
@@ -173,14 +193,13 @@ def _require_temperature(name: str, value) -> float:
 def _require_count(
     name: str, value, lower: int, upper: Optional[int]
 ) -> int:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+    if not _is_strict_int(value):
         raise ValueError(f"{name} must be an integer; got {value!r}")
     count = int(value)
-    if upper is None:
-        _require_real_float(name, count)
-    if count < lower or (upper is not None and count > upper):
+    eff_upper = _MAX_SAFE_INT if upper is None else upper
+    if count < lower or count > eff_upper:
         bound_desc = (
-            f"[{lower}, {upper}]" if upper is not None else f">= {lower}"
+            f"[{lower}, {eff_upper}]" if upper is not None else f"[{lower}, {eff_upper}]"
         )
         raise ValueError(f"{name} must lie in {bound_desc}; got {value!r}")
     return count

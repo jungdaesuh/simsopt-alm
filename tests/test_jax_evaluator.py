@@ -253,9 +253,10 @@ class Stage2JAXEvaluatorTests(unittest.TestCase):
         np.testing.assert_allclose(spec_hi.surface_unitnormal, [[[1.0, 0.0, 0.0]]])
         with self.assertRaisesRegex(ValueError, "unit length"):
             replace(spec_hi, surface_unitnormal=np.array([[[1e200, 0.0, 0.0]]]))
-        # JAX array bounds and scalars are accepted cleanly; JAX bools are rejected.
+        # JAX array bounds (including bfloat16) and int32 indices are accepted cleanly.
         w_jax = nonnegative_kkt_witness(
-            jnp.array([1.0]), jnp.array([]), (), x=jnp.array([0.0]), base_bounds=jnp.array([[-1.0, 1.0]])
+            jnp.array([1.0]), jnp.array([]), (), x=jnp.array([0.0]),
+            base_bounds=jnp.array([[-1.0, 1.0]], dtype=jnp.bfloat16),
         )
         self.assertAlmostEqual(w_jax.stationarity_norm, 1.0, places=12)
 

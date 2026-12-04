@@ -60,8 +60,25 @@ __all__ = [
     "minimize_adaptive_alm",
 ]
 
-_FOURIER_DOF = re.compile(r"^(?:.*:)?([xyz][cs])\((\d+)\)$", re.IGNORECASE)
+_FOURIER_DOF = re.compile(r"^(?:.*:)?([xyz][cs])\(([0-9]+)\)$", re.IGNORECASE)
 _MAX_FINITE_SCALE = 1.0e300
+_MAX_SAFE_INT = (1 << 31) - 1
+
+
+def _is_real_dtype(dt) -> bool:
+    try:
+        dtype = np.dtype(dt)
+    except (TypeError, ValueError):
+        return False
+    if dtype.kind in ("f", "i", "u"):
+        return True
+    if (
+        dtype.kind == "V"
+        and dtype.fields is None
+        and np.can_cast(dtype, np.float64, casting="safe")
+    ):
+        return True
+    return False
 
 
 def _is_real_scalar(item) -> bool:
@@ -72,7 +89,7 @@ def _is_real_scalar(item) -> bool:
     if hasattr(item, "ndim") and hasattr(item, "dtype"):
         try:
             if item.ndim == 0:
-                return np.dtype(item.dtype).kind in ("f", "i", "u")
+                return _is_real_dtype(item.dtype)
         except (TypeError, ValueError):
             return False
     return False
@@ -81,7 +98,15 @@ def _is_real_scalar(item) -> bool:
 def _is_strict_int(item) -> bool:
     if isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
         return False
-    return isinstance(item, (Integral, np.integer))
+    if isinstance(item, (Integral, np.integer)):
+        return True
+    if hasattr(item, "ndim") and hasattr(item, "dtype"):
+        try:
+            if item.ndim == 0:
+                return np.dtype(item.dtype).kind in ("i", "u")
+        except (TypeError, ValueError):
+            return False
+    return False
 
 
 def _finite(name: str, value) -> float:
@@ -106,8 +131,10 @@ def _positive(name: str, value) -> float:
 def _integer(name: str, value) -> int:
     if not _is_strict_int(value):
         raise ValueError(f"{name} must be an integer")
-    _finite(name, value)
-    return int(value)
+    number = int(value)
+    if number < -_MAX_SAFE_INT or number > _MAX_SAFE_INT:
+        raise ValueError(f"{name} must lie in [{-_MAX_SAFE_INT}, {_MAX_SAFE_INT}]")
+    return number
 
 
 def _positive_integer(name: str, value) -> int:
@@ -144,7 +171,7 @@ def _real_array(
             arr = np.array([float(item) for item in flat], dtype=float).reshape(raw.shape)
         except OverflowError as exc:
             raise ValueError(f"{name} must be finite") from exc
-    elif raw.dtype.kind in ("f", "i", "u"):
+    elif _is_real_dtype(raw.dtype):
         arr = np.array(raw, dtype=float, copy=True)
     else:
         raise ValueError(f"{name} must be a real numeric array")
@@ -1048,7 +1075,10 @@ def _validate_constraint_margins(
     if isinstance(constraint_margins, (str, bytes, bool, np.bool_, Mapping, set, frozenset)):
         raise ValueError("constraint_margins must be scalar or a numeric vector")
     if isinstance(constraint_margins, np.ndarray):
-        if constraint_margins.dtype.kind not in ("f", "i", "u", "O"):
+        if not (
+            _is_real_dtype(constraint_margins.dtype)
+            or constraint_margins.dtype.kind == "O"
+        ):
             raise ValueError(
                 "constraint_margins must be scalar or a real numeric vector"
             )
@@ -1529,7 +1559,7 @@ def _normalize_base_bounds(base_bounds, n_dof: int):
                     raise ValueError(
                         f"{side_name} must be a real numeric bound"
                     ) from exc
-            if arr.dtype.kind not in ("f", "i", "u", "O"):
+            if not (_is_real_dtype(arr.dtype) or arr.dtype.kind == "O"):
                 raise ValueError(f"{side_name} must be a real numeric bound")
             if arr.ndim == 0:
                 return [arr.item()] * n_dof

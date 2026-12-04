@@ -108,6 +108,22 @@ def require_smoothing_temperature(temperature) -> float:
     return value
 
 
+def _is_real_dtype(dt) -> bool:
+    try:
+        dtype = np.dtype(dt)
+    except (TypeError, ValueError):
+        return False
+    if dtype.kind in ("f", "i", "u"):
+        return True
+    if (
+        dtype.kind == "V"
+        and dtype.fields is None
+        and np.can_cast(dtype, np.float64, casting="safe")
+    ):
+        return True
+    return False
+
+
 def _is_real_scalar(item) -> bool:
     if isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
         return False
@@ -116,7 +132,21 @@ def _is_real_scalar(item) -> bool:
     if hasattr(item, "ndim") and hasattr(item, "dtype"):
         try:
             if item.ndim == 0:
-                return np.dtype(item.dtype).kind in ("f", "i", "u")
+                return _is_real_dtype(item.dtype)
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
+def _is_strict_int(item) -> bool:
+    if isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        return False
+    if isinstance(item, (Integral, np.integer)):
+        return True
+    if hasattr(item, "ndim") and hasattr(item, "dtype"):
+        try:
+            if item.ndim == 0:
+                return np.dtype(item.dtype).kind in ("i", "u")
         except (TypeError, ValueError):
             return False
     return False
@@ -152,7 +182,7 @@ def _require_real_float_array(name: str, values) -> np.ndarray:
             return np.array([float(item) for item in flat], dtype=float).reshape(raw.shape)
         except OverflowError as exc:
             raise ValueError(f"{name} must be finite") from exc
-    if raw.dtype.kind in ("f", "i", "u"):
+    if _is_real_dtype(raw.dtype):
         return np.asarray(raw, dtype=float)
     raise ValueError(f"{name} must be a real numeric array")
 
@@ -229,10 +259,8 @@ def soft_min_pair_distance(point_sets, set_pairs, temperature: float, *, pair_we
             raise ValueError(f"set_pairs[{index}] must be a (left, right) pair")
         left_idx, right_idx = pair_items
         if (
-            isinstance(left_idx, (bool, np.bool_))
-            or isinstance(right_idx, (bool, np.bool_))
-            or not isinstance(left_idx, Integral)
-            or not isinstance(right_idx, Integral)
+            not _is_strict_int(left_idx)
+            or not _is_strict_int(right_idx)
             or not (0 <= int(left_idx) < n_sets and 0 <= int(right_idx) < n_sets)
         ):
             raise ValueError(f"set_pairs[{index}] indices out of range for {n_sets} point sets")
@@ -520,7 +548,7 @@ def _symmetry_reduced_pairs(curve_count, num_basecurves):
     generator-image pair, so only those ``B (B - 1) / 2 + B (N - B)`` pairs are
     visited. Returns ``(set_pairs, pair_weights, B, M)``.
     """
-    if isinstance(num_basecurves, bool) or not isinstance(num_basecurves, Integral):
+    if not _is_strict_int(num_basecurves):
         raise ValueError(
             f"num_basecurves must be an integer; got {num_basecurves!r}"
         )

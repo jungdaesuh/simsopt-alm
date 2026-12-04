@@ -53,6 +53,9 @@ class AdaptiveALMTests(unittest.TestCase):
         np.testing.assert_allclose(
             fourier_sobolev_scales([huge_mode], power=2.0, min_scale=1e-6), [1e-6]
         )
+        np.testing.assert_allclose(
+            fourier_sobolev_scales(["xc(\u0660)", "xc(" + "\u0660" * 20 + ")"]), [1.0, 1.0]
+        )
         for bad in (
             lambda: fourier_sobolev_scales(["xc(1)"], power=-1.0),
             lambda: fourier_sobolev_scales(["xc(1)"], min_scale=0.0),
@@ -307,6 +310,7 @@ class AdaptiveALMTests(unittest.TestCase):
             {"relative_penalty_min": 3.0, "relative_penalty_max": 2.0},
             {"dynamic_reference": 1},
             {"max_physics_evals": float("nan")},
+            {"maxls": 2**63},
         ):
             with self.assertRaises(ValueError):
                 AdaptiveALMSettings(**kwargs)

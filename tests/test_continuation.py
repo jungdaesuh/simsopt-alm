@@ -234,6 +234,7 @@ def test_continuation_domain_and_type_validation():
         lambda: anneal_temperature_schedule(1.0, 2.0, 2),
         lambda: anneal_temperature_schedule(True, 0.5, 2),
         lambda: anneal_temperature_schedule(1.0, 0.5, 0),
+        lambda: anneal_temperature_schedule(1.0, 1.0, 2**63),
         lambda: arclength_variation_value_and_grad(np.zeros((2, 3))),
         lambda: arclength_variation_value_and_grad(np.ones((1, 3))),
         lambda: replace(stage, fourier_order=-1),

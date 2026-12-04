@@ -80,16 +80,49 @@ __all__ = [
 ]
 
 
-def _require_count(value, name, minimum=0):
-    """An integer at least ``minimum``, with booleans excluded."""
-    if not isinstance(value, Integral) or isinstance(value, bool) or value < minimum:
+_MAX_SAFE_INT = (1 << 31) - 1
+_MAX_SCHEDULE_STAGES = 1_000_000
+
+
+def _is_real_dtype(dt) -> bool:
+    try:
+        dtype = np.dtype(dt)
+    except (TypeError, ValueError):
+        return False
+    if dtype.kind in ("f", "i", "u"):
+        return True
+    if (
+        dtype.kind == "V"
+        and dtype.fields is None
+        and np.can_cast(dtype, np.float64, casting="safe")
+    ):
+        return True
+    return False
+
+
+def _is_strict_int(item) -> bool:
+    if isinstance(item, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        return False
+    if isinstance(item, (Integral, np.integer)):
+        return True
+    if hasattr(item, "ndim") and hasattr(item, "dtype"):
+        try:
+            if item.ndim == 0:
+                return np.dtype(item.dtype).kind in ("i", "u")
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
+def _require_count(value, name, minimum=0, maximum=_MAX_SAFE_INT):
+    """An integer in ``[minimum, maximum]``, with booleans excluded."""
+    if not _is_strict_int(value):
         raise ValueError(f"{name} must be an integer >= {minimum}; got {value!r}")
     out = int(value)
-    try:
-        if not np.isfinite(float(out)):
-            raise ValueError(f"{name} must be finite; got {value!r}")
-    except OverflowError as exc:
-        raise ValueError(f"{name} must be finite; got {value!r}") from exc
+    if out < minimum or (maximum is not None and out > maximum):
+        raise ValueError(
+            f"{name} must be an integer in [{minimum}, {maximum}]; got {value!r}"
+        )
     return out
 
 
@@ -101,7 +134,7 @@ def _is_real_scalar(value) -> bool:
     if hasattr(value, "ndim") and hasattr(value, "dtype"):
         try:
             if value.ndim == 0:
-                return np.dtype(value.dtype).kind in ("f", "i", "u")
+                return _is_real_dtype(value.dtype)
         except (TypeError, ValueError):
             return False
     return False
@@ -151,7 +184,7 @@ def _require_finite_array(values, name, ndim=None):
             array = np.array([float(item) for item in flat], dtype=float).reshape(
                 raw.shape
             )
-        elif raw.dtype.kind in ("f", "i", "u"):
+        elif _is_real_dtype(raw.dtype):
             array = np.array(raw, dtype=float, copy=True)
         else:
             raise ValueError
@@ -412,7 +445,9 @@ def anneal_temperature_schedule(
             f"t_end must not exceed t_start; got t_start={t_start!r}, "
             f"t_end={t_end!r}"
         )
-    stages = _require_count(num_stages, "num_stages", minimum=1)
+    stages = _require_count(
+        num_stages, "num_stages", minimum=1, maximum=_MAX_SCHEDULE_STAGES
+    )
     if stages == 1:
         return (start,)
     if start == end:

@@ -84,11 +84,15 @@ def _finite_float(name: str, value) -> float:
     return value_f
 
 
+_MAX_SAFE_INT = (1 << 31) - 1
+
+
 def _finite_int(name: str, value, minimum: Optional[int] = None) -> int:
     if not _is_strict_int(value):
         raise ValueError(f"{name} must be an integer")
     value_i = int(value)
-    _finite_float(name, value_i)
+    if value_i < -_MAX_SAFE_INT or value_i > _MAX_SAFE_INT:
+        raise ValueError(f"{name} must lie in [{-_MAX_SAFE_INT}, {_MAX_SAFE_INT}]")
     if minimum is not None and value_i < minimum:
         raise ValueError(f"{name} must be >= {minimum}")
     return value_i

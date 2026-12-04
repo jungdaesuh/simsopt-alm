@@ -302,6 +302,7 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
             {"max_physics_evals": 0},
             {"merit_penalty": -1.0},
             {"max_objective_drift": -1.0},
+            {"slsqp_maxiter_per_step": 2**63},
         ):
             with self.assertRaises(ValueError):
                 SQPSettings(**kwargs)
