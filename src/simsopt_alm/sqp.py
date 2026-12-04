@@ -979,6 +979,248 @@ def _iterative_refine_free_rows(
             return best_s < prev_s_f
 
         k_lat_cap = 4096.0
+
+        def _run_lattice_milp(
+            u_anchor: np.ndarray,
+            r_anchor: np.ndarray,
+            nz_idx: np.ndarray,
+            u_up: np.ndarray,
+            u_dn: np.ndarray,
+            zz_idx: np.ndarray,
+            z_sc_vec: np.ndarray,
+            az_m: np.ndarray,
+            *,
+            fine_integral: bool,
+        ) -> bool:
+            kn_cnt = int(nz_idx.size)
+            kz_cnt = int(zz_idx.size)
+            nf_cnt = int(a_f.shape[0])
+            if kn_cnt == 0 or nf_cnt == 0:
+                return False
+            u_max_v = np.maximum(u_up, u_dn)
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                ap_m = a_f[:, nz_idx] * u_up[np.newaxis, :]
+                an_m = -a_f[:, nz_idx] * u_dn[np.newaxis, :]
+                max_d = k_lat_cap * (np.abs(a_f[:, nz_idx]) @ u_max_v)
+            if not (
+                np.all(np.isfinite(ap_m))
+                and np.all(np.isfinite(an_m))
+                and np.all(np.isfinite(max_d))
+            ):
+                return False
+            if kz_cnt == 0 and not np.any(
+                (np.abs(r_anchor) > 0.0) & (max_d >= 0.05 * np.abs(r_anchor))
+            ):
+                return False
+            z_off = 2 * kn_cnt
+            e_off = z_off + 2 * kz_cnt
+            n_vars = e_off + 2 * nf_cnt
+            c_lat = np.zeros(n_vars, dtype=float)
+            int_lat = np.zeros(n_vars, dtype=int)
+            int_lat[: 2 * kn_cnt] = 1
+            if fine_integral and kz_cnt > 0:
+                int_lat[z_off:e_off] = 1
+            lb_lat = np.zeros(n_vars, dtype=float)
+            ub_lat = np.full(n_vars, np.inf, dtype=float)
+            ub_lat[:kn_cnt] = k_lat_cap
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                kn_cap = np.floor(u_anchor[nz_idx] / np.where(u_dn > 0.0, u_dn, np.inf))
+            kn_cap = np.where(
+                np.isfinite(kn_cap) & (kn_cap > 0.0),
+                np.minimum(k_lat_cap, kn_cap),
+                0.0,
+            )
+            ub_lat[kn_cnt : 2 * kn_cnt] = kn_cap
+            if kz_cnt > 0:
+                fine_cap = k_lat_cap if fine_integral else 1e6
+                ub_lat[z_off : z_off + kz_cnt] = fine_cap
+                with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                    z_dn_raw = u_anchor[zz_idx] / z_sc_vec
+                    if fine_integral:
+                        z_dn_raw = np.floor(z_dn_raw)
+                z_dn_cap = np.where(
+                    np.isfinite(z_dn_raw) & (z_dn_raw > 0.0),
+                    np.minimum(fine_cap, z_dn_raw),
+                    0.0,
+                )
+                ub_lat[z_off + kz_cnt : e_off] = z_dn_cap
+            c_lat[:e_off] = 1e-9
+            rsc_vec = np.maximum(
+                np.abs(r_anchor),
+                np.maximum(
+                    np.max(np.abs(ap_m), axis=1),
+                    np.max(np.abs(an_m), axis=1),
+                ),
+            )
+            if kz_cnt > 0:
+                rsc_vec = np.maximum(rsc_vec, np.max(np.abs(az_m), axis=1))
+            rsc_vec = np.where(rsc_vec > 1e-300, rsc_vec, 1.0)
+            rsc_peak = float(np.max(rsc_vec))
+            rows_l: List[int] = []
+            cols_l: List[int] = []
+            vals_l: List[float] = []
+            clb_l: List[float] = []
+            cub_l: List[float] = []
+            r_lid = 0
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                for i in range(nf_cnt):
+                    rsc_i = float(rsc_vec[i])
+                    for j in range(kn_cnt):
+                        v_p = float(ap_m[i, j] / rsc_i)
+                        if v_p != 0.0:
+                            rows_l.append(r_lid)
+                            cols_l.append(j)
+                            vals_l.append(v_p)
+                        v_n = float(an_m[i, j] / rsc_i)
+                        if v_n != 0.0 and ub_lat[kn_cnt + j] > 0.0:
+                            rows_l.append(r_lid)
+                            cols_l.append(kn_cnt + j)
+                            vals_l.append(v_n)
+                    for q in range(kz_cnt):
+                        v_z = float(az_m[i, q] / rsc_i)
+                        if v_z != 0.0:
+                            rows_l.append(r_lid)
+                            cols_l.append(z_off + q)
+                            vals_l.append(v_z)
+                            if ub_lat[z_off + kz_cnt + q] > 0.0:
+                                rows_l.append(r_lid)
+                                cols_l.append(z_off + kz_cnt + q)
+                                vals_l.append(-v_z)
+                    rows_l.append(r_lid)
+                    cols_l.append(e_off + i)
+                    vals_l.append(-1.0)
+                    rows_l.append(r_lid)
+                    cols_l.append(e_off + nf_cnt + i)
+                    vals_l.append(1.0)
+                    rhs_i = float(-r_anchor[i] / rsc_i)
+                    clb_l.append(rhs_i)
+                    cub_l.append(rhs_i)
+                    w_i = rsc_i / rsc_peak if rsc_peak > 0.0 else 1.0
+                    c_lat[e_off + i] = w_i
+                    c_lat[e_off + nf_cnt + i] = w_i
+                    r_lid += 1
+            if (
+                complementarity_tol is not None
+                and best_ok
+                and (
+                    np.any(constraint_slack[nz_idx] > 0.0)
+                    or (kz_cnt > 0 and np.any(constraint_slack[zz_idx] > 0.0))
+                )
+            ):
+                s_nz = constraint_slack[nz_idx]
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    s_up = s_nz * u_up
+                    s_dn = -s_nz * u_dn
+                    s_zz = (
+                        constraint_slack[zz_idx] * z_sc_vec
+                        if kz_cnt > 0
+                        else np.zeros(0, dtype=float)
+                    )
+                    comp_anchor = float(np.sum(constraint_slack * u_anchor))
+                comp_rem = float(complementarity_tol) - comp_anchor
+                if (
+                    np.isfinite(comp_rem)
+                    and np.all(np.isfinite(s_up))
+                    and np.all(np.isfinite(s_dn))
+                    and np.all(np.isfinite(s_zz))
+                ):
+                    c_sc_l = max(
+                        abs(comp_rem),
+                        _finite_vec_mag(s_up),
+                        _finite_vec_mag(s_dn),
+                        _finite_vec_mag(s_zz),
+                        1e-300,
+                    )
+                else:
+                    c_sc_l = np.inf
+                if np.isfinite(c_sc_l):
+                    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                        for j in range(kn_cnt):
+                            if s_up[j] != 0.0:
+                                rows_l.append(r_lid)
+                                cols_l.append(j)
+                                vals_l.append(float(s_up[j] / c_sc_l))
+                            if s_dn[j] != 0.0 and ub_lat[kn_cnt + j] > 0.0:
+                                rows_l.append(r_lid)
+                                cols_l.append(kn_cnt + j)
+                                vals_l.append(float(s_dn[j] / c_sc_l))
+                        for q in range(kz_cnt):
+                            if s_zz[q] != 0.0:
+                                rows_l.append(r_lid)
+                                cols_l.append(z_off + q)
+                                vals_l.append(float(s_zz[q] / c_sc_l))
+                                if ub_lat[z_off + kz_cnt + q] > 0.0:
+                                    rows_l.append(r_lid)
+                                    cols_l.append(z_off + kz_cnt + q)
+                                    vals_l.append(float(-s_zz[q] / c_sc_l))
+                        clb_l.append(-np.inf)
+                        cub_l.append(float(comp_rem / c_sc_l))
+                    r_lid += 1
+            if (
+                not np.all(np.isfinite(vals_l))
+                or not np.all(np.isfinite(cub_l))
+                or np.any(np.isnan(clb_l))
+                or not np.all(np.isfinite(c_lat))
+            ):
+                return False
+            try:
+                lat_res = milp(
+                    c=c_lat,
+                    integrality=int_lat,
+                    bounds=Bounds(lb_lat, ub_lat),
+                    constraints=LinearConstraint(
+                        csc_matrix((vals_l, (rows_l, cols_l)), shape=(r_lid, n_vars)),
+                        clb_l,
+                        cub_l,
+                    ),
+                    options={"time_limit": 0.1, "mip_rel_gap": 1e-9},
+                )
+            except (RuntimeError, ValueError):
+                return False
+            if not (lat_res.success and lat_res.x is not None):
+                return False
+            k_p_sol = np.maximum(0, np.round(lat_res.x[:kn_cnt]).astype(int))
+            k_n_sol = np.maximum(0, np.round(lat_res.x[kn_cnt : 2 * kn_cnt]).astype(int))
+            if kz_cnt > 0:
+                if fine_integral:
+                    w_z_net = (
+                        np.maximum(0, np.round(lat_res.x[z_off : z_off + kz_cnt]).astype(int))
+                        - np.maximum(0, np.round(lat_res.x[z_off + kz_cnt : e_off]).astype(int))
+                    ).astype(float)
+                else:
+                    w_z_net = (
+                        np.maximum(0.0, np.asarray(lat_res.x[z_off : z_off + kz_cnt], dtype=float))
+                        - np.maximum(0.0, np.asarray(lat_res.x[z_off + kz_cnt : e_off], dtype=float))
+                    )
+            else:
+                w_z_net = np.zeros(0, dtype=float)
+            if not np.any(k_p_sol != 0) and not np.any(k_n_sol != 0) and not np.any(w_z_net != 0.0):
+                return False
+            u_lat = u_anchor.copy()
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                for pos, j in enumerate(nz_idx):
+                    kp = int(k_p_sol[pos])
+                    kn = int(k_n_sol[pos])
+                    if kp == 0 and kn == 0:
+                        continue
+                    val_j = float(u_lat[j]) + float(kp) * float(u_up[pos]) - float(kn) * float(u_dn[pos])
+                    if not np.isfinite(val_j):
+                        return False
+                    u_lat[j] = max(0.0, val_j)
+                if kz_cnt > 0:
+                    du_z = w_z_net * z_sc_vec
+                    if not np.all(np.isfinite(du_z)):
+                        return False
+                    for q, j in enumerate(zz_idx):
+                        if du_z[q] != 0.0:
+                            val_j = float(u_lat[j]) + float(du_z[q])
+                            if not np.isfinite(val_j):
+                                return False
+                            u_lat[j] = max(0.0, val_j)
+            prev_s_lat = best_s
+            _consider(u_lat)
+            return best_s < prev_s_lat
+
         for _ in range(6):
             if best_s == 0.0 or a_f.shape[0] == 0:
                 break
@@ -988,6 +1230,25 @@ def _iterative_refine_free_rows(
             r_peak_abs = float(np.max(np.abs(r_free)))
             if not (np.isfinite(r_peak_abs) and r_peak_abs > 0.0):
                 break
+            col_ulp_up = np.zeros(m, dtype=float)
+            col_ulp_dn = np.zeros(m, dtype=float)
+            col_u_contrib = np.zeros(m, dtype=float)
+            max_u_contrib = 0.0
+            for j in range(m):
+                uj = float(best_u[j])
+                c_j = float(col_scale[j])
+                if uj > 0.0 and np.isfinite(c_j) and c_j > 1e-300 and np.any(a_f[:, j] != 0.0):
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        u_up = _safe_nextafter(uj, np.inf) - uj
+                        u_dn = uj - _safe_nextafter(uj, -np.inf)
+                        u_c = max(u_up, u_dn) * c_j
+                    if np.isfinite(u_up) and np.isfinite(u_dn) and np.isfinite(u_c):
+                        col_ulp_up[j] = float(u_up)
+                        col_ulp_dn[j] = float(u_dn)
+                        col_u_contrib[j] = float(u_c)
+                        if u_c > max_u_contrib:
+                            max_u_contrib = float(u_c)
+            coarse_thresh = 1e-6 * max(r_peak_abs, max_u_contrib)
             coarse_list: List[int] = []
             ulp_up_list: List[float] = []
             ulp_dn_list: List[float] = []
@@ -1006,23 +1267,12 @@ def _iterative_refine_free_rows(
                 if not (np.isfinite(c_j) and c_j > 1e-300):
                     continue
                 uj = float(best_u[j])
-                if uj > 0.0:
-                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                        u_up = _safe_nextafter(uj, np.inf) - uj
-                        u_dn = uj - _safe_nextafter(uj, -np.inf)
-                        u_max = max(u_up, u_dn)
-                        u_contrib = u_max * c_j
-                    if (
-                        np.isfinite(u_up)
-                        and np.isfinite(u_dn)
-                        and np.isfinite(u_contrib)
-                        and u_contrib > 1e-6 * r_peak_abs
-                    ):
-                        coarse_list.append(j)
-                        ulp_up_list.append(float(u_up))
-                        ulp_dn_list.append(float(u_dn))
-                        continue
-                elif comp_tight and constraint_slack[j] > 0.0:
+                if uj > 0.0 and col_u_contrib[j] > coarse_thresh:
+                    coarse_list.append(j)
+                    ulp_up_list.append(float(col_ulp_up[j]))
+                    ulp_dn_list.append(float(col_ulp_dn[j]))
+                    continue
+                if uj == 0.0 and comp_tight and constraint_slack[j] > 0.0:
                     continue
                 with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
                     z_sc = r_peak_abs / c_j
@@ -1051,233 +1301,224 @@ def _iterative_refine_free_rows(
                     k_z = 0
             else:
                 az_mat = np.zeros((a_f.shape[0], 0), dtype=float)
+            ulp_up = np.asarray(ulp_up_list, dtype=float)
+            ulp_dn = np.asarray(ulp_dn_list, dtype=float)
+
             improved_iter = False
+            # Stage 1: Exact power-of-2 dyadic-integer MILP so entering fine
+            # columns land on exact float64 values without rounding tails at
+            # huge scales (e.g. 2**100..1e300).
+            if k_n > 0 and k_z > 0:
+                u_dyad = best_u.copy()
+                zeroed_any = False
+                for j in zz:
+                    uj = float(u_dyad[j])
+                    if uj > 0.0:
+                        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                            contrib_j = uj * float(col_scale[j])
+                        if np.isfinite(contrib_j) and contrib_j <= 1024.0 * max_u_contrib:
+                            u_dyad[j] = 0.0
+                            zeroed_any = True
+                if zeroed_any:
+                    prev_s_z = best_s
+                    _consider(u_dyad)
+                    if best_s == 0.0:
+                        break
+                    if best_s < prev_s_z:
+                        improved_iter = True
+                r_dyad = _exact_linear_residual(g_f, a_f, u_dyad) if zeroed_any else r_free
+                if np.all(np.isfinite(r_dyad)):
+                    r_dyad_peak = float(np.max(np.abs(r_dyad)))
+                    if np.isfinite(r_dyad_peak) and r_dyad_peak > 0.0:
+                        z_steps = np.zeros(k_z, dtype=float)
+                        dyad_ok = True
+                        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                            for q, j in enumerate(zz):
+                                z_sc_q = r_dyad_peak / float(col_scale[j])
+                                if not (np.isfinite(z_sc_q) and z_sc_q > 0.0):
+                                    dyad_ok = False
+                                    break
+                                _, exp_q = np.frexp(z_sc_q)
+                                exp_step = min(1023, max(-1022, int(exp_q) - 2))
+                                z_steps[q] = float(np.ldexp(1.0, exp_step))
+                            az_dyad = a_f[:, zz] * z_steps[np.newaxis, :] if dyad_ok else np.zeros((a_f.shape[0], 0), dtype=float)
+                        if dyad_ok and np.all(np.isfinite(az_dyad)):
+                            if _run_lattice_milp(
+                                u_dyad,
+                                r_dyad,
+                                nz,
+                                ulp_up,
+                                ulp_dn,
+                                zz,
+                                z_steps,
+                                az_dyad,
+                                fine_integral=True,
+                            ):
+                                improved_iter = True
+                                if best_s == 0.0:
+                                    break
+                                continue
+
+            # Stage 2: Continuous fine LP + mixed coarse-integer/fine-continuous MILP.
             if k_z > 0 and _solve_fine_lp(r_free, zz, z_scales, az_mat):
                 improved_iter = True
                 if best_s == 0.0:
                     break
                 continue
-            if k_n == 0:
-                break
-            ulp_up = np.asarray(ulp_up_list, dtype=float)
-            ulp_dn = np.asarray(ulp_dn_list, dtype=float)
-            ulp_max = np.maximum(ulp_up, ulp_dn)
-            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                ap_mat = a_f[:, nz] * ulp_up[np.newaxis, :]
-                an_mat = -a_f[:, nz] * ulp_dn[np.newaxis, :]
-                max_delta = k_lat_cap * (np.abs(a_f[:, nz]) @ ulp_max)
-            if not (
-                np.all(np.isfinite(ap_mat))
-                and np.all(np.isfinite(an_mat))
-                and np.all(np.isfinite(max_delta))
+            if k_n > 0 and _run_lattice_milp(
+                best_u,
+                r_free,
+                nz,
+                ulp_up,
+                ulp_dn,
+                zz,
+                z_scales,
+                az_mat,
+                fine_integral=False,
             ):
-                break
-            if k_z == 0 and not np.any(
-                (np.abs(r_free) > 0.0) & (max_delta >= 0.05 * np.abs(r_free))
-            ):
-                break
-            n_f = int(a_f.shape[0])
-            z_off = 2 * k_n
-            e_off = z_off + 2 * k_z
-            n_vars = e_off + 2 * n_f
-            c_lat = np.zeros(n_vars, dtype=float)
-            int_lat = np.zeros(n_vars, dtype=int)
-            int_lat[: 2 * k_n] = 1
-            lb_lat = np.zeros(n_vars, dtype=float)
-            ub_lat = np.full(n_vars, np.inf, dtype=float)
-            ub_lat[:k_n] = k_lat_cap
-            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
-                kn_cap = np.floor(best_u[nz] / np.where(ulp_dn > 0.0, ulp_dn, np.inf))
-            kn_cap = np.where(np.isfinite(kn_cap) & (kn_cap > 0.0), np.minimum(k_lat_cap, kn_cap), 0.0)
-            ub_lat[k_n : 2 * k_n] = kn_cap
-            if k_z > 0:
-                ub_lat[z_off : z_off + k_z] = 1e6
-                with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
-                    z_dn_cap = best_u[zz] / z_scales
-                z_dn_cap = np.where(
-                    np.isfinite(z_dn_cap) & (z_dn_cap > 0.0),
-                    np.minimum(1e6, z_dn_cap),
-                    0.0,
-                )
-                ub_lat[z_off + k_z : e_off] = z_dn_cap
-            c_lat[:e_off] = 1e-9
-            rsc_vec = np.maximum(
-                np.abs(r_free),
-                np.maximum(
-                    np.max(np.abs(ap_mat), axis=1),
-                    np.max(np.abs(an_mat), axis=1),
-                ),
-            )
-            if k_z > 0:
-                rsc_vec = np.maximum(rsc_vec, np.max(np.abs(az_mat), axis=1))
-            rsc_vec = np.where(rsc_vec > 1e-300, rsc_vec, 1.0)
-            rsc_peak = float(np.max(rsc_vec))
-            rows_l: List[int] = []
-            cols_l: List[int] = []
-            vals_l: List[float] = []
-            clb_l: List[float] = []
-            cub_l: List[float] = []
-            r_lid = 0
-            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
-                for i in range(n_f):
-                    rsc_i = float(rsc_vec[i])
-                    for j in range(k_n):
-                        v_p = float(ap_mat[i, j] / rsc_i)
-                        if v_p != 0.0:
-                            rows_l.append(r_lid)
-                            cols_l.append(j)
-                            vals_l.append(v_p)
-                        v_n = float(an_mat[i, j] / rsc_i)
-                        if v_n != 0.0 and ub_lat[k_n + j] > 0.0:
-                            rows_l.append(r_lid)
-                            cols_l.append(k_n + j)
-                            vals_l.append(v_n)
-                    for q in range(k_z):
-                        v_z = float(az_mat[i, q] / rsc_i)
-                        if v_z != 0.0:
-                            rows_l.append(r_lid)
-                            cols_l.append(z_off + q)
-                            vals_l.append(v_z)
-                            if ub_lat[z_off + k_z + q] > 0.0:
-                                rows_l.append(r_lid)
-                                cols_l.append(z_off + k_z + q)
-                                vals_l.append(-v_z)
-                    rows_l.append(r_lid)
-                    cols_l.append(e_off + i)
-                    vals_l.append(-1.0)
-                    rows_l.append(r_lid)
-                    cols_l.append(e_off + n_f + i)
-                    vals_l.append(1.0)
-                    rhs_i = float(-r_free[i] / rsc_i)
-                    clb_l.append(rhs_i)
-                    cub_l.append(rhs_i)
-                    w_i = rsc_i / rsc_peak if rsc_peak > 0.0 else 1.0
-                    c_lat[e_off + i] = w_i
-                    c_lat[e_off + n_f + i] = w_i
-                    r_lid += 1
-            if (
-                complementarity_tol is not None
-                and best_ok
-                and (
-                    np.any(constraint_slack[nz] > 0.0)
-                    or (k_z > 0 and np.any(constraint_slack[zz] > 0.0))
-                )
-            ):
-                s_nz = constraint_slack[nz]
-                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                    s_up = s_nz * ulp_up
-                    s_dn = -s_nz * ulp_dn
-                    s_zz = (
-                        constraint_slack[zz] * z_scales
-                        if k_z > 0
-                        else np.zeros(0, dtype=float)
-                    )
-                comp_rem = float(complementarity_tol) - float(best_comp)
-                if (
-                    np.all(np.isfinite(s_up))
-                    and np.all(np.isfinite(s_dn))
-                    and np.all(np.isfinite(s_zz))
-                ):
-                    c_sc_l = max(
-                        abs(comp_rem),
-                        _finite_vec_mag(s_up),
-                        _finite_vec_mag(s_dn),
-                        _finite_vec_mag(s_zz),
-                        1e-300,
-                    )
-                else:
-                    c_sc_l = np.inf
-                if np.isfinite(c_sc_l):
-                    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
-                        for j in range(k_n):
-                            if s_up[j] != 0.0:
-                                rows_l.append(r_lid)
-                                cols_l.append(j)
-                                vals_l.append(float(s_up[j] / c_sc_l))
-                            if s_dn[j] != 0.0 and ub_lat[k_n + j] > 0.0:
-                                rows_l.append(r_lid)
-                                cols_l.append(k_n + j)
-                                vals_l.append(float(s_dn[j] / c_sc_l))
-                        for q in range(k_z):
-                            if s_zz[q] != 0.0:
-                                rows_l.append(r_lid)
-                                cols_l.append(z_off + q)
-                                vals_l.append(float(s_zz[q] / c_sc_l))
-                                if ub_lat[z_off + k_z + q] > 0.0:
-                                    rows_l.append(r_lid)
-                                    cols_l.append(z_off + k_z + q)
-                                    vals_l.append(float(-s_zz[q] / c_sc_l))
-                        clb_l.append(-np.inf)
-                        cub_l.append(float(comp_rem / c_sc_l))
-                    r_lid += 1
-            if (
-                not np.all(np.isfinite(vals_l))
-                or not np.all(np.isfinite(cub_l))
-                or np.any(np.isnan(clb_l))
-                or not np.all(np.isfinite(c_lat))
-            ):
-                break
-            try:
-                lat_res = milp(
-                    c=c_lat,
-                    integrality=int_lat,
-                    bounds=Bounds(lb_lat, ub_lat),
-                    constraints=LinearConstraint(
-                        csc_matrix((vals_l, (rows_l, cols_l)), shape=(r_lid, n_vars)),
-                        clb_l,
-                        cub_l,
-                    ),
-                    options={"time_limit": 0.1, "mip_rel_gap": 1e-9},
-                )
-            except (RuntimeError, ValueError):
-                break
-            if not (lat_res.success and lat_res.x is not None):
-                break
-            k_p_sol = np.maximum(0, np.round(lat_res.x[:k_n]).astype(int))
-            k_n_sol = np.maximum(0, np.round(lat_res.x[k_n : 2 * k_n]).astype(int))
-            w_z_net = (
-                np.maximum(0.0, np.asarray(lat_res.x[z_off : z_off + k_z], dtype=float))
-                - np.maximum(0.0, np.asarray(lat_res.x[z_off + k_z : e_off], dtype=float))
-                if k_z > 0
-                else np.zeros(0, dtype=float)
-            )
-            if not np.any(k_p_sol != 0) and not np.any(k_n_sol != 0) and not np.any(w_z_net != 0.0):
-                break
-            u_lat = best_u.copy()
-            lat_ok = True
-            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                for pos, j in enumerate(nz):
-                    kp = int(k_p_sol[pos])
-                    kn = int(k_n_sol[pos])
-                    if kp == 0 and kn == 0:
-                        continue
-                    val_j = float(u_lat[j]) + float(kp) * float(ulp_up[pos]) - float(kn) * float(ulp_dn[pos])
-                    if not np.isfinite(val_j):
-                        lat_ok = False
-                        break
-                    u_lat[j] = max(0.0, val_j)
-            if not lat_ok:
-                break
-            if k_z > 0:
-                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-                    du_z = w_z_net * z_scales
-                if not np.all(np.isfinite(du_z)):
-                    break
-                for q, j in enumerate(zz):
-                    if du_z[q] != 0.0:
-                        val_j = float(u_lat[j]) + float(du_z[q])
-                        if not np.isfinite(val_j):
-                            lat_ok = False
-                            break
-                        u_lat[j] = max(0.0, val_j)
-                if not lat_ok:
-                    break
-            prev_s_lat = best_s
-            _consider(u_lat)
-            if best_s < prev_s_lat:
                 improved_iter = True
+                if best_s == 0.0:
+                    break
+                continue
             if not improved_iter:
                 break
+
+        # Global small-dyadic cone MILP fallback when local ULP refinement
+        # cannot bridge a large distance to an exact float64 solution (e.g.
+        # non-power-of-2 huge scales such as 1e50..1e300 with coprime mantissas).
+        if best_s > 1e-15 and 1 <= a_f.shape[0] <= 8 and 1 <= m <= 16:
+            g_peak = float(np.max(np.abs(g_f)))
+            if np.isfinite(g_peak) and g_peak > 0.0:
+                for shift_bits in (0, -1, -2):
+                    if best_s == 0.0:
+                        break
+                    elig_list: List[int] = []
+                    step_list: List[float] = []
+                    for j in range(m):
+                        if not np.any(a_f[:, j] != 0.0):
+                            continue
+                        c_j = float(col_scale[j])
+                        if not (np.isfinite(c_j) and c_j > 1e-300):
+                            continue
+                        if (
+                            complementarity_tol is not None
+                            and complementarity_tol <= 0.0
+                            and constraint_slack[j] > 0.0
+                        ):
+                            continue
+                        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                            u_ref = max(float(best_u[j]), g_peak / c_j)
+                        if not (np.isfinite(u_ref) and u_ref > 0.0):
+                            continue
+                        _, exp_j = np.frexp(u_ref)
+                        exp_s = min(1023, max(-1022, int(exp_j) + shift_bits))
+                        st_j = float(np.ldexp(1.0, exp_s))
+                        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                            a_col_st = a_f[:, j] * st_j
+                        if np.isfinite(st_j) and st_j > 0.0 and np.all(np.isfinite(a_col_st)):
+                            elig_list.append(j)
+                            step_list.append(st_j)
+                    if not elig_list:
+                        continue
+                    elig = np.asarray(elig_list, dtype=int)
+                    st_vec = np.asarray(step_list, dtype=float)
+                    k_e = int(elig.size)
+                    n_f = int(a_f.shape[0])
+                    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                        a_st = a_f[:, elig] * st_vec[np.newaxis, :]
+                    if not np.all(np.isfinite(a_st)):
+                        continue
+                    n_v = k_e + 2 * n_f
+                    c_g = np.zeros(n_v, dtype=float)
+                    c_g[:k_e] = 1e-5
+                    int_g = np.zeros(n_v, dtype=int)
+                    int_g[:k_e] = 1
+                    lb_g = np.zeros(n_v, dtype=float)
+                    ub_g = np.full(n_v, np.inf, dtype=float)
+                    ub_g[:k_e] = 64.0
+                    rsc_g = np.maximum(np.abs(g_f), np.max(np.abs(a_st), axis=1))
+                    rsc_g = np.where(rsc_g > 1e-300, rsc_g, 1.0)
+                    rsc_g_peak = float(np.max(rsc_g))
+                    r_g: List[int] = []
+                    c_gi: List[int] = []
+                    v_g: List[float] = []
+                    clb_g: List[float] = []
+                    cub_g: List[float] = []
+                    rid_g = 0
+                    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                        for i in range(n_f):
+                            rsc_i = float(rsc_g[i])
+                            for q in range(k_e):
+                                vq = float(a_st[i, q] / rsc_i)
+                                if vq != 0.0:
+                                    r_g.append(rid_g)
+                                    c_gi.append(q)
+                                    v_g.append(vq)
+                            r_g.append(rid_g)
+                            c_gi.append(k_e + i)
+                            v_g.append(-1.0)
+                            r_g.append(rid_g)
+                            c_gi.append(k_e + n_f + i)
+                            v_g.append(1.0)
+                            rhs_i = float(-g_f[i] / rsc_i)
+                            clb_g.append(rhs_i)
+                            cub_g.append(rhs_i)
+                            w_i = rsc_i / rsc_g_peak if rsc_g_peak > 0.0 else 1.0
+                            c_g[k_e + i] = w_i
+                            c_g[k_e + n_f + i] = w_i
+                            rid_g += 1
+                    if (
+                        complementarity_tol is not None
+                        and np.any(constraint_slack[elig] > 0.0)
+                    ):
+                        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                            s_eg = constraint_slack[elig] * st_vec
+                        if np.all(np.isfinite(s_eg)):
+                            c_sc_g = max(
+                                abs(float(complementarity_tol)),
+                                _finite_vec_mag(s_eg),
+                                1e-300,
+                            )
+                        else:
+                            c_sc_g = np.inf
+                        if np.isfinite(c_sc_g):
+                            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                                for q in range(k_e):
+                                    if s_eg[q] != 0.0:
+                                        r_g.append(rid_g)
+                                        c_gi.append(q)
+                                        v_g.append(float(s_eg[q] / c_sc_g))
+                                clb_g.append(-np.inf)
+                                cub_g.append(float(complementarity_tol) / c_sc_g)
+                            rid_g += 1
+                    if (
+                        np.all(np.isfinite(v_g))
+                        and np.all(np.isfinite(cub_g))
+                        and not np.any(np.isnan(clb_g))
+                        and np.all(np.isfinite(c_g))
+                    ):
+                        try:
+                            g_res = milp(
+                                c=c_g,
+                                integrality=int_g,
+                                bounds=Bounds(lb_g, ub_g),
+                                constraints=LinearConstraint(
+                                    csc_matrix((v_g, (r_g, c_gi)), shape=(rid_g, n_v)),
+                                    clb_g,
+                                    cub_g,
+                                ),
+                                options={"time_limit": 0.1, "mip_rel_gap": 1e-11},
+                            )
+                        except (RuntimeError, ValueError):
+                            g_res = None
+                        if g_res is not None and g_res.success and g_res.x is not None:
+                            k_g_sol = np.maximum(0, np.round(g_res.x[:k_e]).astype(int))
+                            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                                u_vals = k_g_sol.astype(float) * st_vec
+                            if np.all(np.isfinite(u_vals)):
+                                u_glob = np.zeros(m, dtype=float)
+                                u_glob[elig] = u_vals
+                                _consider(u_glob)
     return best_u
 
 

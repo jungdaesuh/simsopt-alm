@@ -2252,6 +2252,7 @@ def minimize_adaptive_alm(
         outer_topo_fn_ok = _run_topological_check(
             topological_check_fn, x_phys
         )[0]
+        prev_start_penalty = (penalty_physical, relative_penalty)
         if settings.adaptive_penalty:
             _refresh_adaptive_penalty(reference)
         else:
@@ -2296,6 +2297,14 @@ def minimize_adaptive_alm(
             margins,
             topological_indices,
         )
+        if not _measure_is_finite(start_measure):
+            penalty_physical, relative_penalty = prev_start_penalty
+            termination_reason = "penalty_cap_reached"
+            message = (
+                "penalty refresh would overflow float64 augmented "
+                "Lagrangian diagnostics; retaining the last finite state"
+            )
+            break
         start_measure["x_phys"] = x_phys
         start_measure["topological_fn_ok"] = outer_topo_fn_ok
         if _is_kkt_converged(start_measure, reference):
@@ -2690,6 +2699,7 @@ def minimize_adaptive_alm(
                 )
             else:
                 gate = True
+            prev_multipliers = np.array(multipliers, dtype=float, copy=True)
             if gate:
                 updated = np.array(multipliers, dtype=float, copy=True)
                 with np.errstate(over="ignore", under="ignore", invalid="ignore"):
@@ -2714,8 +2724,20 @@ def minimize_adaptive_alm(
                 updated[non_topological_indices] = clipped_updated
                 if topological_indices.size > 0:
                     updated[topological_indices] = 0.0
-                dual_updated = bool(np.any(updated != multipliers))
-                multipliers = updated
+                dual_check = _measure(
+                    trial_physics,
+                    x_trial,
+                    updated,
+                    penalty_physical,
+                    physical_bounds,
+                    margins,
+                    topological_indices,
+                )
+                if _measure_is_finite(dual_check):
+                    dual_updated = bool(np.any(updated != multipliers))
+                    multipliers = updated
+        else:
+            prev_multipliers = np.array(multipliers, dtype=float, copy=True)
 
         with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
             rec_pen_scaled = float(penalty_physical / reference)
@@ -2793,6 +2815,7 @@ def minimize_adaptive_alm(
             break
 
         prev_penalty_state = (penalty_physical, relative_penalty)
+        penalty_cap_blocked = False
         if shifted_violation <= settings.relax_feasibility_tol:
             if settings.adaptive_penalty:
                 with np.errstate(over="ignore", under="ignore"):
@@ -2848,13 +2871,6 @@ def minimize_adaptive_alm(
                     relative_penalty = float(np.finfo(float).tiny)
                 else:
                     relative_penalty = min(rel_raw, settings.relative_penalty_max)
-            if penalty_cap_blocked:
-                termination_reason = "penalty_cap_reached"
-                message = (
-                    "the physical penalty reached relative_penalty_max before "
-                    "convergence"
-                )
-                break
         next_state_measure = _measure(
             trial_physics,
             x_trial,
@@ -2866,10 +2882,28 @@ def minimize_adaptive_alm(
         )
         if not _measure_is_finite(next_state_measure):
             penalty_physical, relative_penalty = prev_penalty_state
+            rollback_measure = _measure(
+                trial_physics,
+                x_trial,
+                multipliers,
+                penalty_physical,
+                physical_bounds,
+                margins,
+                topological_indices,
+            )
+            if not _measure_is_finite(rollback_measure):
+                multipliers = prev_multipliers
             termination_reason = "penalty_cap_reached"
             message = (
                 "penalty or dual update would overflow float64 augmented "
                 "Lagrangian diagnostics; retaining the last finite state"
+            )
+            break
+        if penalty_cap_blocked:
+            termination_reason = "penalty_cap_reached"
+            message = (
+                "the physical penalty reached relative_penalty_max before "
+                "convergence"
             )
             break
 

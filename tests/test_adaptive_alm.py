@@ -304,6 +304,17 @@ class AdaptiveALMTests(unittest.TestCase):
                 base_bounds=[(-1e308, 1e308)],
             )
             self.assertTrue(np.all(np.isfinite(r_bnd_hi.x)))
+            # Dual/penalty update overflow must roll back cleanly to finite diagnostics.
+            c_lim = np.finfo(float).max / 1e300
+            r_rb = minimize_adaptive_alm(
+                [0.0],
+                ["c"],
+                lambda x: ALMPhysics(1e300, [0.0], [c_lim - x[0] ** 2], [[-2.0 * x[0]]]),
+                AdaptiveALMSettings(max_outer_iterations=1),
+            )
+            self.assertTrue(np.isfinite(r_rb.stationarity_norm))
+            self.assertTrue(np.isfinite(r_rb.complementarity_gap))
+            self.assertTrue(np.all(np.isfinite(r_rb.multipliers)))
 
     def test_settings_inputs_and_result_dataclass_validation(self):
         for kwargs in (

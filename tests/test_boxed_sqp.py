@@ -314,6 +314,31 @@ class BoxedSQPAndWitnessTests(unittest.TestCase):
             )
             self.assertEqual(r_zero_enter.termination_reason, "converged")
             self.assertLessEqual(r_zero_enter.kkt_witness.stationarity_norm, 1e-6)
+            # Huge-scale 2**100 and non-power-of-2 1e100 exact optima must converge.
+            s100 = 2.0 ** 100
+            w100 = nonnegative_kkt_witness(
+                [-s100], [0.0, 0.0], [[3.0 * s100], [-5.0 * s100]],
+                stationarity_tol=1e-6, complementarity_tol=1e-6,
+            )
+            self.assertLessEqual(w100.stationarity_norm, 1e-6)
+            r100 = minimize_boxed_sqp(
+                [0.0],
+                ("a", "b"),
+                lambda x: ALMPhysics(
+                    float(-s100 * x[0]), [-s100],
+                    [3.0 * s100 * x[0], -5.0 * s100 * x[0]],
+                    [[3.0 * s100], [-5.0 * s100]],
+                ),
+                SQPSettings(stationarity_tol=1e-6, feasibility_tol=1e-6),
+            )
+            self.assertEqual(r100.termination_reason, "converged")
+            self.assertTrue(r100.success)
+            g_dec = -(2.0 * 3e100 - 5e100)
+            w_dec = nonnegative_kkt_witness(
+                [g_dec], [0.0, 0.0], [[3e100], [-5e100]],
+                stationarity_tol=1e-6, complementarity_tol=1e-6,
+            )
+            self.assertLessEqual(w_dec.stationarity_norm, 1e-6)
 
     def test_settings_inputs_and_result_dataclass_validation(self) -> None:
         for kwargs in (
