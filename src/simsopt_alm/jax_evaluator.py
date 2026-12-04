@@ -335,7 +335,12 @@ class Stage2JAXSpec:
             raise ValueError(
                 f"length_weight must be finite and nonnegative; got {self.length_weight!r}"
             )
-        definition = _FLUX_DEFINITIONS.get(str(self.flux_definition))
+        if not isinstance(self.flux_definition, str):
+            raise ValueError(
+                "flux_definition must be 'quadratic_flux', 'normalized' or "
+                f"'local'; got {self.flux_definition!r}"
+            )
+        definition = _FLUX_DEFINITIONS.get(self.flux_definition)
         if definition is None:
             raise ValueError(
                 "flux_definition must be 'quadratic_flux', 'normalized' or "
@@ -458,12 +463,12 @@ class Stage2JAXSpec:
 def _curve_order(curve, dof_size: int) -> int:
     order = getattr(curve, "order", None)
     if order is not None:
-        return int(order)
+        return _require_count("curve.order", order, 1, 32)
     if dof_size % 3:
         raise ValueError(
             f"curve dof count {dof_size} is not divisible by three"
         )
-    return (dof_size // 3 - 1) // 2
+    return _require_count("curve.order", (dof_size // 3 - 1) // 2, 1, 32)
 
 
 def _current_value(current) -> float:
@@ -624,7 +629,10 @@ def stage2_spec_from_simsopt(
             )
         seen_curve_dofs.add(storage_key)
         curve_dofs_refs.append(storage)
-    dof_sizes = {int(np.size(np.asarray(curve.x))) for curve in base_curves}
+    curve_dofs = [
+        _require_finite("curve dofs", curve.x).reshape(-1) for curve in base_curves
+    ]
+    dof_sizes = {int(arr.size) for arr in curve_dofs}
     if len(dof_sizes) != 1:
         raise ValueError("every base curve must have the same number of dofs")
     dof_size = dof_sizes.pop()
@@ -655,7 +663,7 @@ def stage2_spec_from_simsopt(
                 f"base_curves[{index}] has fixed DOFs; Stage2JAXSpec requires all CurveXYZFourier DOFs free"
             )
         full_x = getattr(curve, "full_x", None)
-        if full_x is not None and int(np.size(np.asarray(full_x))) != dof_size:
+        if full_x is not None and int(_require_finite(f"base_curves[{index}].full_x", full_x).size) != dof_size:
             raise ValueError(
                 f"base_curves[{index}] full_x size does not match free dof count {dof_size}"
             )
@@ -668,7 +676,10 @@ def stage2_spec_from_simsopt(
     for curve in base_curves:
         points = getattr(curve, "quadpoints", None)
         if points is None:
-            points = np.linspace(0.0, 1.0, int(np.asarray(curve.gamma()).shape[0]), endpoint=False)
+            gamma_q = _require_finite("curve gamma", curve.gamma())
+            if gamma_q.ndim != 2 or gamma_q.shape[0] == 0:
+                raise ValueError("curve.gamma() must have shape (n_quad, 3)")
+            points = np.linspace(0.0, 1.0, int(gamma_q.shape[0]), endpoint=False)
         points = _require_finite("curve quadpoints", points).reshape(-1)
         if quadpoints is None:
             quadpoints = points
@@ -706,9 +717,6 @@ def stage2_spec_from_simsopt(
     else:
         with np.errstate(over="ignore", under="ignore"):
             unitnormal = normal / normal_norm[:, :, None]
-    curve_dofs = [
-        _require_finite("curve dofs", curve.x).reshape(-1) for curve in base_curves
-    ]
     modes = np.arange(1, order + 1, dtype=float)
     angles = 2.0 * np.pi * quadpoints[:, None] * modes[None, :]
     sines = np.sin(angles)

@@ -162,6 +162,22 @@ class KKTWitness:
             raise ValueError(
                 "KKTWitness.active_indices must be an ordered sequence of integers"
             )
+        raw_a_dtype = getattr(self.active_indices, "dtype", None)
+        if raw_a_dtype is not None:
+            try:
+                np_a_dt = np.dtype(raw_a_dtype)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "KKTWitness.active_indices must be an ordered sequence of integers"
+                ) from exc
+            if getattr(self.active_indices, "ndim", None) != 1:
+                raise ValueError(
+                    "KKTWitness.active_indices must be one-dimensional"
+                )
+            if np_a_dt.kind not in ("i", "u", "O"):
+                raise ValueError(
+                    "KKTWitness.active_indices must be an ordered sequence of integers"
+                )
         try:
             raw_active = list(self.active_indices)
         except TypeError as exc:

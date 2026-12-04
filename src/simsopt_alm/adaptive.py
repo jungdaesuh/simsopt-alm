@@ -229,6 +229,14 @@ def fourier_sobolev_scales(
     non_fourier_value = _positive("non_fourier_scale", non_fourier_scale)
     if isinstance(dof_names, (str, bytes, Mapping, set, frozenset)):
         raise ValueError("dof_names must be a sequence of strings")
+    raw_d_dtype = getattr(dof_names, "dtype", None)
+    if raw_d_dtype is not None:
+        try:
+            np_d_dt = np.dtype(raw_d_dtype)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("dof_names must be a sequence of strings") from exc
+        if getattr(dof_names, "ndim", None) != 1 or np_d_dt.kind not in ("U", "O"):
+            raise ValueError("dof_names must be a sequence of strings")
     try:
         names = list(dof_names)
     except TypeError as exc:
@@ -1067,6 +1075,14 @@ def _validate_constraint_names(constraint_names) -> Tuple[str, ...]:
     """Validate a sequence of at most 500 constraint-name strings."""
     if isinstance(constraint_names, (str, bytes, Mapping, set, frozenset)):
         raise ValueError("constraint_names must be a sequence of strings")
+    raw_n_dtype = getattr(constraint_names, "dtype", None)
+    if raw_n_dtype is not None:
+        try:
+            np_n_dt = np.dtype(raw_n_dtype)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("constraint_names must be a sequence of strings") from exc
+        if getattr(constraint_names, "ndim", None) != 1 or np_n_dt.kind not in ("U", "O"):
+            raise ValueError("constraint_names must be a sequence of strings")
     try:
         raw_names = list(constraint_names)
     except TypeError as exc:
@@ -1157,12 +1173,19 @@ def _validate_topological_constraint_indices(
         raise ValueError(
             "topological_constraint_indices must be a sequence of integers"
         )
-    if isinstance(topological_constraint_indices, np.ndarray):
-        if topological_constraint_indices.ndim != 1:
+    raw_t_dtype = getattr(topological_constraint_indices, "dtype", None)
+    if raw_t_dtype is not None:
+        try:
+            np_t_dt = np.dtype(raw_t_dtype)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "topological_constraint_indices must contain integers"
+            ) from exc
+        if getattr(topological_constraint_indices, "ndim", None) != 1:
             raise ValueError(
                 "topological_constraint_indices must be one-dimensional"
             )
-        if topological_constraint_indices.dtype.kind not in ("i", "u", "O"):
+        if np_t_dt.kind not in ("i", "u", "O"):
             raise ValueError(
                 "topological_constraint_indices must contain integers"
             )

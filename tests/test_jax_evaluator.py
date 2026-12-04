@@ -22,14 +22,20 @@ from simsopt.geo import (
 )
 from simsopt.objectives import SquaredFlux
 
-from simsopt_alm import cached_alm_evaluator, signed_constraints
+from simsopt_alm import ALMPhysics, cached_alm_evaluator, signed_constraints
+from simsopt_alm.adaptive import fourier_sobolev_scales, minimize_adaptive_alm
 from simsopt_alm.jax_evaluator import (
     Stage2JAXEvaluator,
     Stage2JAXSpec,
     stage2_spec_from_simsopt,
 )
 from simsopt_alm.continuation import prolongate_fourier_dofs
-from simsopt_alm.sqp import KKTWitness, nonnegative_kkt_witness
+from simsopt_alm.sqp import (
+    KKTWitness,
+    minimize_alm_sqp_hybrid,
+    minimize_boxed_sqp,
+    nonnegative_kkt_witness,
+)
 
 QA_INPUT = Path(simsopt_alm.__file__).parent / "data" / "input.LandremanPaul2021_QA"
 
@@ -263,15 +269,31 @@ class Stage2JAXEvaluatorTests(unittest.TestCase):
         self.assertAlmostEqual(w_jax.stationarity_norm, 1.0, places=12)
         for bad_dt in (jnp.bool_, jnp.complex64):
             bad_empty = jnp.empty((0,), dtype=bad_dt)
+            dummy_phys = lambda x: ALMPhysics(0.0, [0.0], [-1.0], [[0.0]])
             for bad_fn in (
                 lambda b=bad_empty: nonnegative_kkt_witness([0.0], b, []),
                 lambda b=bad_empty: nonnegative_kkt_witness([0.0], [], jnp.empty((0, 1), dtype=b.dtype)),
                 lambda b=bad_empty: nonnegative_kkt_witness([], [], [], x=[], base_bounds=jnp.empty((0, 2), dtype=b.dtype)),
                 lambda b=bad_empty: KKTWitness(b, 0.0, 0.0, 0.0, ()),
+                lambda b=bad_empty: KKTWitness([0.0], 0.0, 0.0, 0.0, b),
+                lambda b=bad_empty: minimize_adaptive_alm([0.0], ["t"], dummy_phys, topological_constraint_indices=b),
+                lambda b=bad_empty: minimize_boxed_sqp([0.0], ["t"], dummy_phys, topological_constraint_indices=b),
+                lambda b=bad_empty: minimize_alm_sqp_hybrid([0.0], ["t"], dummy_phys, topological_constraint_indices=b),
+                lambda b=bad_empty: minimize_adaptive_alm([0.0], b, dummy_phys),
+                lambda b=bad_empty: fourier_sobolev_scales(b),
                 lambda b=bad_empty: prolongate_fourier_dofs(b, n_curves=0, src_order=0, dst_order=0),
             ):
                 with self.assertRaises(ValueError):
                     bad_fn()
+        for bad_order in (True, 1.9, np.inf):
+            bad_curve = SimpleNamespace(
+                order=bad_order,
+                x=[0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                quadpoints=curve.quadpoints,
+                gamma=curve.gamma,
+            )
+            with self.assertRaises(ValueError):
+                stage2_spec_from_simsopt([bad_curve], [current], surface)
 
         # Invalid specs, controls, curves, currents, and collections fail cleanly.
         jit_before = ev.jit_compile_count
