@@ -32,6 +32,7 @@ from scipy.optimize import (
 )
 from scipy.sparse import csc_matrix
 
+from .errors import UnusableEvaluation
 from ._src.problem.physics import ALMPhysics
 from ._src.public_api import set_module
 from .adaptive import (
@@ -48,6 +49,7 @@ from .adaptive import (
     _is_strict_int,
     _normalize_base_bounds,
     _real_array,
+    _result_surrogate_values,
     _run_topological_check,
     _safe_bound_projected_gradient,
     _safe_col_norms,
@@ -55,6 +57,7 @@ from .adaptive import (
     _validate_constraint_margins as _validate_margins,
     _validate_constraint_names,
     _validate_topological_constraint_indices,
+    _warn_if_reference_at_floor,
     minimize_adaptive_alm,
 )
 
@@ -205,7 +208,12 @@ class _InternalWitness:
 @set_module("simsopt_alm.sqp")
 @dataclass(frozen=True)
 class SQPSettings:
-    """Trust-box, SLSQP, merit, budget and certification controls."""
+    """Trust-box, SLSQP, merit, budget and certification controls.
+
+    With ``dynamic_objective_scale`` enabled, ``objective_scale_floor`` is the
+    minimum objective magnitude used to scale the merit penalty. Set it to the
+    objective's natural scale when the objective starts at or can reach zero.
+    """
 
     max_outer_steps: int = 20
     slsqp_maxiter_per_step: int = 25
@@ -388,7 +396,23 @@ class SQPOuterRecord:
 @set_module("simsopt_alm.sqp")
 @dataclass(frozen=True)
 class SQPResult:
-    """Outcome of :func:`minimize_boxed_sqp`."""
+    """Outcome of :func:`minimize_boxed_sqp`, including the returned surrogate rows.
+
+    As in ``ALMResult.max_violation``, ``max_violation`` reports the maximum
+    hard violation before margins and equals ``hard_max_violation``. For
+    ``success``, this maximum must be at most ``feasibility_tol``. On each
+    non-topological row, the smooth, surrogate and hard signed values plus the
+    row's margin must each meet that tolerance in the evaluator's constraint
+    units. When the channels differ, the raw smooth violation
+    ``max(constraint_values[i], 0)`` can exceed ``max_violation`` within that
+    tolerance. It can exceed the tolerance on an unsuccessful solve or on a
+    topological row, where the solver requires a nonpositive hard signed value.
+
+    ``rejected_evaluations`` counts unusable physics calls and
+    ``last_rejection_message`` gives the most recent diagnostic.
+    ``termination_reason`` is ``"all_trials_rejected"`` when no trial point in
+    the run was usable.
+    """
 
     x: np.ndarray
     success: bool
@@ -412,6 +436,9 @@ class SQPResult:
     history: Tuple[SQPOuterRecord, ...]
     last_x: np.ndarray
     last_objective: float
+    rejected_evaluations: int = 0
+    last_rejection_message: Optional[str] = None
+    surrogate_constraint_values: Optional[np.ndarray] = None
 
     def __post_init__(self) -> None:
         x_arr = _real_array("SQPResult.x", self.x, expected_ndim=1)
@@ -496,6 +523,9 @@ class SQPResult:
             object.__setattr__(self, name, owned)
         object.__setattr__(self, "constraint_names", names)
         object.__setattr__(self, "history", history_tuple)
+        object.__setattr__(self, "surrogate_constraint_values", _result_surrogate_values(
+            self.constraint_values, self.surrogate_constraint_values
+        ))
         object.__setattr__(
             self, "objective", _finite_float("SQPResult.objective", self.objective)
         )
@@ -3200,10 +3230,6 @@ class _BudgetExhausted(Exception):
     """The hard physics-evaluation budget would be exceeded."""
 
 
-class _NonFinitePhysics(Exception):
-    """An evaluation returned a non-finite objective or constraint."""
-
-
 def _validate_base_bounds(base_bounds, dimension: int):
     if base_bounds is None:
         return (
@@ -3387,9 +3413,9 @@ def _physics_arrays(physics, dimension: int, count: int) -> Dict[str, object]:
             checked_extras[key] = arr
 
     if bool(nf_flag):
-        raise _NonFinitePhysics("evaluate_physics flagged a non-finite evaluation")
+        raise UnusableEvaluation("evaluate_physics flagged a non-finite evaluation")
     if not bool(step_ok):
-        raise _NonFinitePhysics("evaluate_physics flagged a failed search step")
+        raise UnusableEvaluation("evaluate_physics flagged a failed search step")
     hard_values, hard_violation_values, _ = _hard_channels(physics)
     surrogate_values = checked_extras.get(
         "surrogate_signed_constraint_values", values
@@ -3404,7 +3430,7 @@ def _physics_arrays(physics, dimension: int, count: int) -> Dict[str, object]:
         and all(np.all(np.isfinite(arr)) for arr in checked_extras.values())
     )
     if not finite:
-        raise _NonFinitePhysics("evaluation is not finite")
+        raise UnusableEvaluation("evaluation is not finite")
     hard_max_violation = _max_violation(hard_violation_values)
     return {
         "objective": objective,
@@ -3447,8 +3473,14 @@ def minimize_boxed_sqp(
 
     ``evaluate_physics(x) -> ALMPhysics`` deduplicates consecutive calls at the
     same physical point (e.g. SLSQP's separate objective, gradient, constraint
-    and Jacobian callbacks); revisiting an earlier point after intervening
-    evaluations re-evaluates it and counts toward ``max_physics_evals``.
+    and Jacobian callbacks) and reuses the cached certified center after a
+    rejected round without re-evaluating it or charging ``max_physics_evals``;
+    other revisits after intervening evaluations are re-evaluated and count
+    toward ``max_physics_evals``.
+    Evaluator exceptions propagate at the initial point. On trials, evaluator
+    ``UnusableEvaluation``, ``FloatingPointError`` and ``RuntimeError`` reject
+    the point. A plain evaluator ``ValueError`` and errors in the schema of
+    returned physics propagate at every point.
     Topological rows never enter the SLSQP QP; they and
     ``topological_check_fn`` gate acceptance and incumbent certification.
     ``inner_callback`` receives a private physical-coordinate copy of each
@@ -3460,6 +3492,9 @@ def minimize_boxed_sqp(
     enabled, or raw physical units when disabled); problems whose gradient scale
     places the effective tolerance below one float64 ULP should be rescaled or
     configured with a scale-matched ``stationarity_tol``.
+    Dynamic objective scaling also scales the merit penalty in objective units.
+    When the objective starts at or can reach zero, set ``objective_scale_floor``
+    to the objective's natural scale so the merit penalty retains its weight.
     """
 
     if settings is None:
@@ -3506,7 +3541,7 @@ def minimize_boxed_sqp(
     if on_outer_step is not None and not callable(on_outer_step):
         raise TypeError("on_outer_step must be callable")
     if inner_callback is not None and not callable(inner_callback):
-        raise ValueError("inner_callback must be callable or None")
+        raise TypeError("inner_callback must be callable or None")
 
     x0_projected = np.clip(x0_array, base_lo, base_hi)
     with np.errstate(over="ignore", under="ignore", divide="ignore"):
@@ -3573,7 +3608,9 @@ def minimize_boxed_sqp(
         "last_error": None,
         "current_lo": None,
         "current_hi": None,
-        "strict_exceptions": True,
+        "rejected_evaluations": 0,
+        "last_rejection_message": None,
+        "had_usable_trial": False,
     }
     best_margined = {
         "x": None,
@@ -3589,7 +3626,11 @@ def minimize_boxed_sqp(
     }
     drift_limit = [np.inf]
 
-    def _consider_best(x_phys: np.ndarray, physics: ALMPhysics, entry: dict) -> None:
+    # A budget interruption can strand an improvement inside SLSQP. Keep those
+    # candidates separate from the accepted-step incumbents of completed rounds.
+    budget_incumbents = (best_margined.copy(), best_physical.copy())
+
+    def _consider_best(x_phys, physics, entry, margined, physical):
         if not entry["topological_ok"] or entry["objective"] > drift_limit[0]:
             return
         solver_smooth, solver_hard, phys_smooth, phys_hard = _solver_violations(
@@ -3597,20 +3638,20 @@ def minimize_boxed_sqp(
         )
         if (
             max(solver_hard, solver_smooth) <= settings.feasibility_tol
-            and entry["objective"] < best_margined["objective"]
+            and entry["objective"] < margined["objective"]
         ):
-            best_margined["x"] = x_phys.copy()
-            best_margined["objective"] = float(entry["objective"])
-            best_margined["physics"] = physics
-            best_margined["entry"] = entry
+            margined["x"] = x_phys.copy()
+            margined["objective"] = float(entry["objective"])
+            margined["physics"] = physics
+            margined["entry"] = entry
         if (
             phys_hard <= settings.feasibility_tol
-            and entry["objective"] < best_physical["objective"]
+            and entry["objective"] < physical["objective"]
         ):
-            best_physical["x"] = x_phys.copy()
-            best_physical["objective"] = float(entry["objective"])
-            best_physical["physics"] = physics
-            best_physical["entry"] = entry
+            physical["x"] = x_phys.copy()
+            physical["objective"] = float(entry["objective"])
+            physical["physics"] = physics
+            physical["entry"] = entry
 
     def _topology_status(x_phys: np.ndarray, hard_values: np.ndarray):
         ok = True
@@ -3631,20 +3672,31 @@ def minimize_boxed_sqp(
                 )
         return ok, "; ".join(reason for reason in reasons if reason)
 
-    def _evaluate_at_z(z_value):
+    def _reject_evaluation(key, z_eval, exc):
+        message = f"{type(exc).__name__}: {exc}"
+        state["rejected_evaluations"] += 1
+        state["last_rejection_message"] = message
+        state["last_key"] = key
+        state["last_z"] = z_eval.copy()
+        state["last_physics"] = None
+        state["last_entry"] = None
+        state["last_error"] = message
+        return UnusableEvaluation(message)
+
+    def _evaluate_at_z(z_value, *, initial=False):
         z_array = np.asarray(z_value, dtype=float).reshape(-1)
         if z_array.size != dimension:
             raise ValueError("SLSQP passed a point with the wrong dimension")
         if not np.all(np.isfinite(z_array)):
-            raise _NonFinitePhysics("SLSQP passed a non-finite point")
+            raise UnusableEvaluation("SLSQP passed a non-finite point")
         z_eval = np.clip(z_array, state["current_lo"], state["current_hi"])
         x_phys = _to_physical(z_eval)
         if not np.all(np.isfinite(x_phys)):
-            raise _NonFinitePhysics("trial point overflowed physical coordinates")
+            raise UnusableEvaluation("trial point overflowed physical coordinates")
         key = (dimension, x_phys.tobytes())
         if state["last_key"] == key:
             if state["last_error"] is not None:
-                raise _NonFinitePhysics(state["last_error"])
+                raise UnusableEvaluation(state["last_error"])
             return z_eval, state["last_physics"]
 
         budget = settings.max_physics_evals
@@ -3653,24 +3705,16 @@ def minimize_boxed_sqp(
         state["n_evals"] += 1
         try:
             physics = evaluate_physics(x_phys.copy())
-        except (ValueError, FloatingPointError, RuntimeError) as exc:
-            if state["strict_exceptions"]:
+        except (UnusableEvaluation, FloatingPointError, RuntimeError) as exc:
+            if initial:
                 raise
-            state["last_key"] = key
-            state["last_z"] = z_eval.copy()
-            state["last_physics"] = None
-            state["last_entry"] = None
-            state["last_error"] = str(exc)
-            raise _NonFinitePhysics(str(exc)) from exc
+            raise _reject_evaluation(key, z_eval, exc) from exc
         try:
             arrays = _physics_arrays(physics, dimension, count)
-        except _NonFinitePhysics as exc:
-            state["last_key"] = key
-            state["last_z"] = z_eval.copy()
-            state["last_physics"] = None
-            state["last_entry"] = None
-            state["last_error"] = str(exc)
-            raise
+        except UnusableEvaluation as exc:
+            if initial:
+                raise UnusableEvaluation(f"non-finite ALMPhysics at the initial point: {exc}") from exc
+            raise _reject_evaluation(key, z_eval, exc) from exc
         hard_values = np.asarray(arrays["hard_values"], dtype=float)
         topological_ok, topological_reason = _topology_status(
             x_phys, hard_values
@@ -3679,11 +3723,15 @@ def minimize_boxed_sqp(
         entry["topological_ok"] = bool(topological_ok)
         entry["topological_reason"] = topological_reason
 
+        if budget is not None:
+            _consider_best(x_phys, physics, entry, *budget_incumbents)
         state["last_key"] = key
         state["last_z"] = z_eval.copy()
         state["last_physics"] = physics
         state["last_entry"] = entry
         state["last_error"] = None
+        if not np.array_equal(z_eval, z0):
+            state["had_usable_trial"] = True
         return z_eval, physics
 
     # Evaluate and certify the (box-projected) initial point.
@@ -3694,11 +3742,7 @@ def minimize_boxed_sqp(
         state["current_hi"] = np.maximum(
             np.minimum(base_hi_z, z0 + (settings.global_step_box or np.inf)), z0
         )
-    try:
-        _, initial_physics = _evaluate_at_z(z0)
-    except _NonFinitePhysics as exc:
-        raise ValueError("non-finite ALMPhysics at the initial point: %s" % exc)
-    state["strict_exceptions"] = False
+    _, initial_physics = _evaluate_at_z(z0, initial=True)
     initial_entry = state["last_entry"]
     init_solver_smooth, init_solver_hard, _, _ = _solver_violations(initial_entry)
     if not (np.isfinite(init_solver_smooth) and np.isfinite(init_solver_hard)):
@@ -3706,6 +3750,11 @@ def minimize_boxed_sqp(
             "margined constraint values overflowed float64 at the initial point"
         )
     initial_objective = float(initial_entry["objective"])
+    if settings.dynamic_objective_scale:
+        _warn_if_reference_at_floor(
+            initial_objective, settings.objective_scale_floor, SQPSettings.objective_scale_floor,
+            "SQPSettings.objective_scale_floor",
+        )
     initial_reference = (
         max(abs(initial_objective), float(settings.objective_scale_floor))
         if settings.dynamic_objective_scale
@@ -3719,7 +3768,7 @@ def minimize_boxed_sqp(
             drift_limit[0] = initial_objective + abs(initial_objective) * float(
                 settings.max_objective_drift
             )
-    _consider_best(_to_physical(z0), initial_physics, initial_entry)
+    _consider_best(_to_physical(z0), initial_physics, initial_entry, best_margined, best_physical)
 
     z_current = z0.copy()
     current_physics = initial_physics
@@ -3951,7 +4000,7 @@ def minimize_boxed_sqp(
             with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                 val = float(physics.base_value) * objective_factor
             if not np.isfinite(val):
-                raise _NonFinitePhysics("scaled objective overflowed")
+                raise UnusableEvaluation("scaled objective overflowed")
             return val
 
         def _objective_jac(z_value):
@@ -3963,7 +4012,7 @@ def minimize_boxed_sqp(
                     * objective_factor
                 )
             if not np.all(np.isfinite(jac_val)):
-                raise _NonFinitePhysics("scaled objective gradient overflowed")
+                raise UnusableEvaluation("scaled objective gradient overflowed")
             return jac_val
 
         if smooth_indices:
@@ -3978,7 +4027,7 @@ def minimize_boxed_sqp(
                         + smooth_margin
                     )
                 if not np.all(np.isfinite(c_val)):
-                    raise _NonFinitePhysics("margined constraint value overflowed")
+                    raise UnusableEvaluation("margined constraint value overflowed")
                 return c_val
 
             def _constraint_jac(z_value):
@@ -3993,7 +4042,7 @@ def minimize_boxed_sqp(
                 with np.errstate(over="ignore", under="ignore", invalid="ignore"):
                     jac_c = -(rows * scales[np.newaxis, :])
                 if not np.all(np.isfinite(jac_c)):
-                    raise _NonFinitePhysics("scaled constraint Jacobian overflowed")
+                    raise UnusableEvaluation("scaled constraint Jacobian overflowed")
                 return jac_c
 
             constraints = (
@@ -4037,7 +4086,7 @@ def minimize_boxed_sqp(
             total_nit += nit
             try:
                 candidate_z, candidate_physics = _evaluate_at_z(slsqp_result.x)
-            except _NonFinitePhysics as exc:
+            except UnusableEvaluation as exc:
                 reason = "non-finite candidate: %s" % exc
             else:
                 with np.errstate(over="ignore", under="ignore"):
@@ -4121,6 +4170,7 @@ def minimize_boxed_sqp(
                         accepted = True
                         reason = "accepted"
         except _BudgetExhausted as exc:
+            best_margined, best_physical = budget_incumbents
             reason = str(exc)
             rejected_steps += 1
             record = SQPOuterRecord(
@@ -4153,7 +4203,7 @@ def minimize_boxed_sqp(
             termination_reason = "physics_budget_exhausted"
             termination_message = reason
             break
-        except _NonFinitePhysics as exc:
+        except UnusableEvaluation as exc:
             reason = "non-finite trial evaluation: %s" % exc
 
         if candidate_entry is not None:
@@ -4221,7 +4271,7 @@ def minimize_boxed_sqp(
             accepted_x_phys = _to_physical(z_current)
             if inner_callback is not None:
                 inner_callback(np.array(accepted_x_phys, dtype=float, copy=True))
-            _consider_best(accepted_x_phys, current_physics, current_entry)
+            _consider_best(accepted_x_phys, current_physics, current_entry, best_margined, best_physical)
             accepted_steps += 1
             if step_norm <= 1e-10 * max(1.0, _safe_l2_norm(z_current)):
                 small_step_count += 1
@@ -4287,6 +4337,12 @@ def minimize_boxed_sqp(
                 )
                 break
         else:
+            # The next trust box starts at the same certified center.
+            state["last_key"] = (dimension, current_x_phys.tobytes())
+            state["last_z"] = z_current.copy()
+            state["last_physics"] = current_physics
+            state["last_entry"] = current_entry
+            state["last_error"] = None
             rejected_steps += 1
             trust_radius = used_radius * float(settings.trust_radius_shrink)
             if trust_radius < float(settings.trust_radius_min):
@@ -4316,6 +4372,10 @@ def minimize_boxed_sqp(
     if not termination_reason:
         termination_reason = "max_outer_steps"
         termination_message = "maximum number of trust-box rounds reached"
+
+    if state["rejected_evaluations"] and not state["had_usable_trial"]:
+        termination_reason = "all_trials_rejected"
+        termination_message = state["last_rejection_message"]
 
     last_x = _to_physical(last_accepted_z)
     last_objective = float(last_accepted_entry["objective"])
@@ -4429,6 +4489,9 @@ def minimize_boxed_sqp(
         history=tuple(history),
         last_x=last_x,
         last_objective=last_objective,
+        surrogate_constraint_values=returned_entry["surrogate_values"],
+        rejected_evaluations=state["rejected_evaluations"],
+        last_rejection_message=state["last_rejection_message"],
     )
 
 
@@ -4541,7 +4604,7 @@ def minimize_alm_sqp_hybrid(
     if topological_check_fn is not None and not callable(topological_check_fn):
         raise TypeError("topological_check_fn must be callable")
     if inner_callback is not None and not callable(inner_callback):
-        raise ValueError("inner_callback must be callable or None")
+        raise TypeError("inner_callback must be callable or None")
 
     fraction = _finite_float("alm_eval_fraction", alm_eval_fraction)
     if not 0.0 < fraction <= 1.0:
@@ -4567,29 +4630,6 @@ def minimize_alm_sqp_hybrid(
         if alm_cfg.max_physics_evals is not None:
             alm_budget = min(alm_budget, int(alm_cfg.max_physics_evals))
         alm_cfg = replace(alm_cfg, max_physics_evals=alm_budget)
-
-    surrogate_by_x: Dict[bytes, Optional[np.ndarray]] = {}
-
-    def _x_cache_key(x_val: np.ndarray) -> bytes:
-        return (np.asarray(x_val, dtype=float).reshape(-1) + 0.0).tobytes()
-
-    def _tracked_physics(x_val: np.ndarray) -> ALMPhysics:
-        x_key = _x_cache_key(x_val)
-        phys = evaluate_physics(x_val)
-        if isinstance(phys, ALMPhysics):
-            if "surrogate_signed_constraint_values" in phys.extras:
-                try:
-                    surr_arr = np.asarray(
-                        phys.extras["surrogate_signed_constraint_values"],
-                        dtype=float,
-                    ).reshape(-1)
-                    if surr_arr.size == count and np.all(np.isfinite(surr_arr)):
-                        surrogate_by_x[x_key] = surr_arr.copy()
-                except (TypeError, ValueError):
-                    pass
-            else:
-                surrogate_by_x[x_key] = None
-        return phys
 
     if not callable(evaluate_physics):
         raise TypeError("evaluate_physics must be callable")
@@ -4620,7 +4660,7 @@ def minimize_alm_sqp_hybrid(
     alm_res = minimize_adaptive_alm(
         x0_array,
         names,
-        _tracked_physics,
+        evaluate_physics,
         alm_cfg,
         variable_scales=scales_arr,
         base_bounds=normalized_bounds,
@@ -4636,12 +4676,7 @@ def minimize_alm_sqp_hybrid(
     alm_smooth_values = np.asarray(
         alm_res.constraint_values, dtype=float
     ).reshape(-1)
-    alm_tracked_surr = surrogate_by_x.get(_x_cache_key(alm_res.x))
-    alm_surrogate_values = (
-        alm_smooth_values
-        if alm_tracked_surr is None
-        else alm_tracked_surr
-    )
+    alm_surrogate_values = alm_res.surrogate_constraint_values
     alm_multipliers = np.asarray(
         alm_res.multipliers, dtype=float
     ).reshape(-1)
@@ -4802,7 +4837,7 @@ def minimize_alm_sqp_hybrid(
     sqp_res = minimize_boxed_sqp(
         np.array(alm_res.x, dtype=float, copy=True),
         names,
-        _tracked_physics,
+        evaluate_physics,
         sqp_cfg,
         variable_scales=scales_arr,
         base_bounds=normalized_bounds,
@@ -4815,12 +4850,7 @@ def minimize_alm_sqp_hybrid(
     sqp_hard_values = np.asarray(
         sqp_res.hard_constraint_values, dtype=float
     ).reshape(-1)
-    sqp_tracked_surr = surrogate_by_x.get(_x_cache_key(sqp_res.x))
-    sqp_surrogate_values = (
-        np.asarray(sqp_res.constraint_values, dtype=float).reshape(-1)
-        if sqp_tracked_surr is None
-        else sqp_tracked_surr
-    )
+    sqp_surrogate_values = sqp_res.surrogate_constraint_values
     sqp_eff_viol = max(
         _candidate_margined_violation(
             sqp_res.constraint_values,

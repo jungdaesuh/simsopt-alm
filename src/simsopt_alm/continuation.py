@@ -54,7 +54,8 @@ degenerate tangents) raises ``ValueError`` naming the offending value.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field, fields
 from numbers import Integral, Real
 from types import MappingProxyType
 from typing import Callable, Mapping, Optional, Sequence, Tuple
@@ -70,6 +71,7 @@ __all__ = [
     "ContinuationResult",
     "ContinuationStage",
     "StageResult",
+    "StageBudgetExceeded",
     "anneal_temperature_schedule",
     "arclength_variation_curve_objective",
     "arclength_variation_value_and_grad",
@@ -602,9 +604,38 @@ def _require_finite_float(value, name, minimum=None):
     return number
 
 
+class _StageMetadata(Mapping):
+    """A read-only mapping that can be reconstructed by pickle and deepcopy."""
+
+    def __init__(self, entries):
+        self._entries = MappingProxyType(dict(entries))
+
+    def __getitem__(self, key):
+        return self._entries[key]
+
+    def __iter__(self):
+        return iter(self._entries)
+
+    def __len__(self):
+        return len(self._entries)
+
+    def __deepcopy__(self, memo):
+        # asdict deep-copies mapping leaves; the stage constructor freezes its copy.
+        return deepcopy(dict(self._entries), memo)
+
+    def __reduce__(self):
+        return type(self), (dict(self._entries),)
+
+
+class _ContinuationRecord:
+    def __reduce__(self):
+        # Re-run the constructors so restored NumPy arrays are also read-only.
+        return type(self), tuple(getattr(self, item.name) for item in fields(self))
+
+
 @set_module("simsopt_alm.continuation")
 @dataclass(frozen=True)
-class ContinuationStage:
+class ContinuationStage(_ContinuationRecord):
     """One continuation stage: a Fourier order and a smoothing temperature.
 
     ``quadpoints`` (if given) is the coarse quadrature count the stage should
@@ -644,12 +675,12 @@ class ContinuationStage:
         for key in metadata:
             if not isinstance(key, str):
                 raise ValueError(f"metadata keys must be str; got {key!r}")
-        object.__setattr__(self, "metadata", MappingProxyType(metadata))
+        object.__setattr__(self, "metadata", _StageMetadata(metadata))
 
 
 @set_module("simsopt_alm.continuation")
 @dataclass(frozen=True)
-class StageResult:
+class StageResult(_ContinuationRecord):
     """Outcome of one :class:`ContinuationStage`, with provenance.
 
     ``x`` and ``multipliers`` are stored as read-only float arrays;
@@ -702,7 +733,7 @@ class StageResult:
 
 @set_module("simsopt_alm.continuation")
 @dataclass(frozen=True)
-class ContinuationResult:
+class ContinuationResult(_ContinuationRecord):
     """Outcome of :func:`run_continuation`: final state and every stage.
 
     ``x`` is the read-only final coordinates, ``stages`` the completed
@@ -798,6 +829,21 @@ def _coerce_stage_result(raw, stage, elapsed_s):
     )
 
 
+class StageBudgetExceeded(ValueError):
+    """The last of ``stages`` exceeded its assigned ``budget``."""
+
+    def __init__(self, stages, budget):
+        self.stages = tuple(stages)
+        self.budget = budget
+        last = self.stages[-1]
+        super().__init__(
+            f"stage {last.stage.name!r} spent {last.n_evals} evaluations but its budget was {budget}"
+        )
+
+    def __reduce__(self):
+        return type(self), (self.stages, self.budget)
+
+
 @set_module("simsopt_alm.continuation")
 def run_continuation(
     stages: Sequence[ContinuationStage],
@@ -835,13 +881,13 @@ def run_continuation(
     Callback warm starts are read-only float arrays. ``success`` is true only
     when every requested stage ran and the last succeeded.
     Raises ``ValueError`` for no stages, a non-finite warm start,
-    a budget below 1, a stage that overspends its budget, or a malformed
-    ``run_stage`` result.
+    a budget below 1 or a malformed ``run_stage`` result. Overspending raises
+    :class:`StageBudgetExceeded` with every completed stage, including the overrun.
     """
     if not callable(run_stage):
-        raise ValueError("run_stage must be callable")
+        raise TypeError("run_stage must be callable")
     if prolongate_x is not None and not callable(prolongate_x):
-        raise ValueError("prolongate_x must be callable or None")
+        raise TypeError("prolongate_x must be callable or None")
     if not isinstance(stop_on_stage_failure, (bool, np.bool_)):
         raise ValueError("stop_on_stage_failure must be a bool")
     stage_list = tuple(_ordered_iterable("stages", stages))
@@ -898,12 +944,9 @@ def run_continuation(
         raw = run_stage(stage, stage_x0, multipliers, stage_budget)
         elapsed = time.perf_counter() - call_start
         result = _coerce_stage_result(raw, stage, elapsed)
-        if stage_budget is not None and result.n_evals > stage_budget:
-            raise ValueError(
-                f"stage {stage.name!r} spent {result.n_evals} evaluations but its "
-                f"budget was {stage_budget}"
-            )
         results.append(result)
+        if stage_budget is not None and result.n_evals > stage_budget:
+            raise StageBudgetExceeded(results, stage_budget)
         total_evals += result.n_evals
         previous_x = result.x
         previous_stage = stage

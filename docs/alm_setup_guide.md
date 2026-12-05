@@ -394,9 +394,11 @@ complementarity gap uses each row's actual slack
 `search_step_success` (False rejects the trial step and raises `ValueError`
 at an outer iterate; absent means accepted)
 must be a `bool` or `numpy.bool_`: 0, None or any other type raises
-`ValueError`. A non-finite value, or `nonfinite_evaluation=True`, at a trial
-point rejects the trial (the line search backtracks); at an outer iterate
-either raises `ValueError`. Where the dict enters, the solver also takes its
+`ValueError`. A non-finite value, `nonfinite_evaluation=True`, or a raised
+`simsopt_alm.errors.UnusableEvaluation` at a trial point rejects the trial
+(the line search backtracks); at an outer iterate a non-finite value or
+`nonfinite_evaluation=True` raises `ValueError` and `UnusableEvaluation`
+propagates. Where the dict enters, the solver also takes its
 own copy of every array it reads (`grad`, the constraint, feasibility and
 dual-update values, the hybrid quartet, each `constraint_grads` row) and of
 every array, dict, list and tuple under the other keys, nested ones too

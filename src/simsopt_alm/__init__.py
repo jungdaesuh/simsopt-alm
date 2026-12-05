@@ -20,7 +20,9 @@ bound; a value that is not ``||grad||`` is the evaluator's own measure, used
 as given, so it must account for the bounds),
 ``constraint_scales``, ``constraint_activity_tolerances``,
 ``nonfinite_evaluation`` (the point is unusable: a trial point is rejected,
-an outer iterate raises ``ValueError`` as a non-finite value does), and
+an outer iterate raises ``ValueError`` as a non-finite value does; raising
+:class:`simsopt_alm.errors.UnusableEvaluation` rejects a trial point in the
+same way and propagates at an outer iterate), and
 ``search_step_success=False`` (reject the trial step, or raise ``ValueError`` at the outer iterate). With ``base_bounds``,
 x0 is projected onto the box (as L-BFGS-B does), and a ``resume_from`` whose
 x lies outside it raises ``ValueError``.

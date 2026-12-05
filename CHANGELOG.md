@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+- Adaptive ALM and dynamically scaled boxed SQP issue a `UserWarning` when
+  the starting objective magnitude sets the penalty reference to its floor
+  and the floor setting still has its default value.
+  If the objective starts at or can reach zero, set
+  `AdaptiveALMSettings.reference_floor` or `SQPSettings.objective_scale_floor`
+  to the objective's natural scale.
+- Evaluators can raise `simsopt_alm.errors.UnusableEvaluation` at an undefined
+  point. Legacy ALM backtracks on this signal. Adaptive ALM and boxed SQP
+  reject trials on this signal or an evaluator's `RuntimeError` or
+  `FloatingPointError`. Both propagate a plain evaluator `ValueError`, initial
+  evaluator failures and schema errors in returned physics. Both record the
+  rejected call count and last exception type and text, and report
+  `all_trials_rejected` when every trial of an inner solve fails or no trial in
+  the run is usable (adaptive ALM), or when no trial in the run is usable
+  (boxed SQP).
+- Boxed SQP retains evaluated feasible incumbents on budget exhaustion and
+  reuses the certified center after a rejected round. The hybrid reads the
+  surrogate constraint values from each phase's returned point.
+- JAX curvature uses a finite zero subgradient at an inflection. The batched
+  solver exposes `sufficient_decrease_tau` and `relax_feasibility_tol`.
+  Its `penalty_cap` applies to the relative penalty. The `jax` extra installs
+  CPU JAX. Importing the evaluator enables process-wide double precision.
+- Continuation stages and results support pickle, deep copy and
+  `dataclasses.asdict`. A `StageBudgetExceeded` exception retains every
+  completed stage, including the stage that exceeded its budget.
+- Legacy ALM accepts `inner_options=None` for default options. The adaptive,
+  boxed, hybrid and continuation drivers raise `TypeError` for a non-callable
+  evaluator or callback.
+
 ## 0.2.0
 
 - Layout: the implementation moved into `simsopt_alm._src` (one subpackage

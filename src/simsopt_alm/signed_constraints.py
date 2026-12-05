@@ -43,6 +43,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from simsopt._core.derivative import Derivative
+from simsopt_alm.errors import UnusableEvaluation
 
 __all__ = [
     "distance_kernel_stats",
@@ -528,7 +529,7 @@ def _finite_curvature_output(curve, quantity: str, values: np.ndarray) -> np.nda
     """``values`` (simsopt's curvature of ``curve``, or its derivative);
     ``ValueError`` naming the curve if any is nonfinite."""
     if not np.all(np.isfinite(values)):
-        raise ValueError(
+        raise UnusableEvaluation(
             f"simsopt returned a nonfinite {quantity} for curve {curve.name}; the "
             "curvature row takes simsopt's curvature as given"
         )

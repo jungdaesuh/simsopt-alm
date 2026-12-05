@@ -1,8 +1,10 @@
 """Opt-in pure-JAX Stage-2 evaluator: coil physics, signed geometry rows, batching.
 
-This module is not imported by :mod:`simsopt_alm` itself. It depends only on
-NumPy, JAX and the multiplier-free :class:`~simsopt_alm.ALMPhysics` container,
-so it runs in a CUDA-JAX environment where the SIMSOPT C++ extension is absent.
+Install the ``jax`` extra for the CPU evaluator. Importing this module enables
+JAX's process-wide ``jax_enable_x64`` setting. The package root leaves JAX
+unloaded. The evaluator uses NumPy, JAX, :class:`~simsopt_alm.ALMPhysics`
+and :class:`~simsopt_alm.errors.UnusableEvaluation`. It also runs with a
+CUDA-enabled JAX installation without the SIMSOPT C++ extension.
 :func:`stage2_spec_from_simsopt` extracts the static problem from live SIMSOPT
 objects by duck typing (``.gamma()``, ``.x``, ``.quadpoints``, ``.normal()``,
 ``.unitnormal()``, ``.nfp``, ``.stellsym``, ``.current``) without importing
@@ -41,7 +43,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ._src.problem.physics import ALMPhysics
-from .adaptive import _UnusableEvaluation
+from .errors import UnusableEvaluation
 
 jax.config.update("jax_enable_x64", True)
 
@@ -934,6 +936,29 @@ def _weighted_soft_min(distance_blocks, weights, temperature):
     return hard, soft
 
 
+def _curvature_terms(gammadash, gammadashdash):
+    """Return sampled curvature and the arc-length-weighted mean square."""
+    cross = jnp.cross(gammadash, gammadashdash)
+    speed_sq = jnp.sum(gammadash * gammadash, axis=-1)
+    arc_length = jnp.sqrt(speed_sq)
+    # Scale cross by speed_sq before squaring so large-radius curves never
+    # overflow speed_sq**3 while keeping inflection derivatives finite.
+    cross_over_speed_sq = cross / speed_sq[..., None]
+    cross_ratio_sq = jnp.sum(
+        cross_over_speed_sq * cross_over_speed_sq, axis=-1
+    )
+    curvature_sq = cross_ratio_sq / speed_sq
+    # At an inflection use the zero subgradient of the cross-product norm.
+    # Mask the sqrt argument too: reverse-mode AD differentiates both branches.
+    zero = cross_ratio_sq == 0.0
+    cross_norm = jnp.where(zero, 0.0, jnp.sqrt(jnp.where(zero, 1.0, cross_ratio_sq)))
+    curvature = cross_norm / arc_length
+    mean_squared_curvature = jnp.mean(
+        curvature_sq * arc_length, axis=-1
+    ) / jnp.mean(arc_length, axis=-1)
+    return curvature, mean_squared_curvature
+
+
 class Stage2JAXEvaluator:
     """A JIT-compiled Stage-2 evaluator returning :class:`ALMPhysics`.
 
@@ -1159,20 +1184,7 @@ class Stage2JAXEvaluator:
             or spec.msc_threshold is not None
         )
         if need_curv:
-            cross = jnp.cross(gammadash, gammadashdash)
-            speed_sq = jnp.sum(gammadash * gammadash, axis=-1)
-            arc_length = jnp.sqrt(speed_sq)
-            # Scale cross by speed_sq before squaring so large-radius curves never
-            # overflow speed_sq**3 while keeping inflection derivatives finite.
-            cross_over_speed_sq = cross / speed_sq[..., None]
-            cross_ratio_sq = jnp.sum(
-                cross_over_speed_sq * cross_over_speed_sq, axis=-1
-            )
-            curvature_sq = cross_ratio_sq / speed_sq
-            curvature = jnp.sqrt(jnp.maximum(cross_ratio_sq, 0.0)) / arc_length
-            mean_squared_curvature = jnp.mean(
-                curvature_sq * arc_length, axis=-1
-            ) / jnp.mean(arc_length, axis=-1)
+            curvature, mean_squared_curvature = _curvature_terms(gammadash, gammadashdash)
         else:
             curvature = jnp.zeros((spec.n_basecurves, spec.n_quad), dtype=gamma.dtype)
             mean_squared_curvature = jnp.zeros((spec.n_basecurves,), dtype=gamma.dtype)
@@ -1331,7 +1343,7 @@ class Stage2JAXEvaluator:
             and np.all(np.isfinite(constraint_jacobian))
             and np.all(np.isfinite(hard_values))
         ):
-            raise _UnusableEvaluation("the JAX Stage-2 evaluation is not finite at x")
+            raise UnusableEvaluation("the JAX Stage-2 evaluation is not finite at x")
         hard_violation = np.maximum(hard_values, 0.0)
         max_violation = (
             float(np.max(hard_violation)) if hard_violation.size else 0.0
@@ -1388,7 +1400,7 @@ class Stage2JAXEvaluator:
             )
         if not np.all(finite_rows):
             bad_row = int(np.flatnonzero(~finite_rows)[0])
-            raise ValueError(
+            raise UnusableEvaluation(
                 "the JAX Stage-2 batch evaluation is not finite at batch row "
                 f"{bad_row}"
             )
@@ -1496,6 +1508,8 @@ class Stage2JAXEvaluator:
             relative_penalty_max,
             feasibility_tol,
             reference_floor,
+            sufficient_decrease_tau,
+            relax_feasibility_tol,
         ):
             self.jit_compile_count += 1
             multipliers = jnp.zeros(
@@ -1566,13 +1580,13 @@ class Stage2JAXEvaluator:
                     0.0, multipliers + penalty * constraints
                 )
                 poor = (shifted_violation > feasibility_tol) & (
-                    shifted_violation > 0.5 * previous_violation
+                    shifted_violation > sufficient_decrease_tau * previous_violation
                 )
                 relative_penalty = jnp.where(
                     poor,
                     jnp.minimum(relative_penalty * penalty_factor, relative_penalty_max),
                     jnp.where(
-                        shifted_violation <= 1.0e-4,
+                        shifted_violation <= relax_feasibility_tol,
                         jnp.maximum(
                             relative_penalty_min, relative_penalty * penalty_relax
                         ),
@@ -1647,7 +1661,7 @@ class Stage2JAXEvaluator:
         batched = jax.jit(
             jax.vmap(
                 one_start,
-                in_axes=(0, None, None, None, None, None, None, None, None, None),
+                in_axes=(0,) + (None,) * 11,
             ),
             static_argnums=(2, 3),
         )
@@ -1667,11 +1681,19 @@ class Stage2JAXEvaluator:
         feasibility_tol=1.0e-6,
         reference_floor=1.0e-12,
         variable_scales=None,
+        sufficient_decrease_tau=0.5,
+        relax_feasibility_tol=1.0e-4,
     ) -> Dict[str, np.ndarray]:
         """Run a batched, fully on-device adaptive dynamic-scale PHR solve with
         Barzilai-Borwein step sizing and Armijo backtracking from ``(B, n_dof)``
         starts. Returns one NumPy array per result field after a single host
-        transfer at the end."""
+        transfer at the end. ``penalty_cap`` caps the relative penalty; the
+        physical penalty returned for each row also includes its objective reference.
+        ``reference_floor`` sets the minimum objective magnitude used to scale each
+        row's penalty. If the objective starts at or can reach zero, set the
+        floor to the objective's natural scale.
+        ``sufficient_decrease_tau`` sets the required violation reduction and
+        ``relax_feasibility_tol`` the threshold for relaxing the relative penalty."""
         array = _require_real_array("xs0", xs0)
         if array.ndim != 2 or array.shape[1] != self.spec.n_dof:
             raise ValueError(
@@ -1734,6 +1756,12 @@ class Stage2JAXEvaluator:
             raise ValueError(
                 f"reference_floor must be > 0.0; got {reference_floor!r}"
             )
+        sufficient_decrease_tau = _require_real_float("sufficient_decrease_tau", sufficient_decrease_tau)
+        if not 0.0 < sufficient_decrease_tau < 1.0:
+            raise ValueError("sufficient_decrease_tau must lie in (0, 1)")
+        relax_feasibility_tol = _require_real_float("relax_feasibility_tol", relax_feasibility_tol)
+        if relax_feasibility_tol <= 0.0:
+            raise ValueError("relax_feasibility_tol must be positive")
         batched = self._build_batch_step()
         (
             x,
@@ -1757,6 +1785,8 @@ class Stage2JAXEvaluator:
             penalty_cap,
             feasibility_tol,
             reference_floor,
+            sufficient_decrease_tau,
+            relax_feasibility_tol,
         )
         results = {
             "x": np.asarray(x),
@@ -1777,7 +1807,7 @@ class Stage2JAXEvaluator:
             )
         if not np.all(finite_rows):
             bad_row = int(np.flatnonzero(~finite_rows)[0])
-            raise ValueError(
+            raise UnusableEvaluation(
                 "the JAX Stage-2 batched solve produced non-finite results at "
                 f"batch row {bad_row}"
             )

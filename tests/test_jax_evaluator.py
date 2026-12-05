@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -21,6 +22,7 @@ from simsopt.geo.surfacerzfourier import SurfaceRZFourier
 from simsopt.objectives import SquaredFlux
 
 from simsopt_alm import ALMPhysics, cached_alm_evaluator, signed_constraints
+from simsopt_alm.errors import UnusableEvaluation
 from simsopt_alm.adaptive import (
     AdaptiveALMSettings,
     fourier_sobolev_scales,
@@ -29,6 +31,7 @@ from simsopt_alm.adaptive import (
 from simsopt_alm.jax_evaluator import (
     Stage2JAXEvaluator,
     Stage2JAXSpec,
+    _curvature_terms,
     stage2_spec_from_simsopt,
 )
 from simsopt_alm.continuation import (
@@ -186,6 +189,19 @@ class Stage2JAXEvaluatorTests(unittest.TestCase):
         self.assertEqual(p_coinc.extras["hard_signed_constraint_values"][0], 0.1)
         self.assertTrue(np.all(np.isfinite(p_coinc.constraint_grads[0])))
 
+    def test_curvature_at_and_near_an_inflection(self):
+        def curvature(tangent, acceleration):
+            return _curvature_terms(tangent[None, :], acceleration[None, :])[0][0]
+
+        tangent = jnp.array([1., 0., 0.])
+        for lateral in (0., 1.e-7, -1.e-7):
+            acceleration = jnp.array([0.5, lateral, 0.])
+            value, (dt, da) = jax.value_and_grad(curvature, argnums=(0, 1))(tangent, acceleration)
+            self.assertEqual(value, abs(lateral))
+            sign = np.sign(lateral)
+            np.testing.assert_allclose(dt, [-2 * abs(lateral), -0.5 * sign, 0.], atol=1e-16)
+            np.testing.assert_allclose(da, [0., sign, 0.], atol=1e-16)
+
     def test_flux_definitions_and_scaled_current_parity(self):
         surface = _compact_torus_surface(4, 4, r1=0.15)
         curves = create_equally_spaced_curves(2, 1, stellsym=False, R0=1.0, R1=0.4, order=1, numquadpoints=8)
@@ -211,6 +227,35 @@ class Stage2JAXEvaluatorTests(unittest.TestCase):
                 rtol=0.0,
                 atol=1e-11,
             )
+
+    def test_relative_penalty_controls(self):
+        curve = create_equally_spaced_curves(1, 1, False, order=1, numquadpoints=8)[0]
+        spec, start, _ = stage2_spec_from_simsopt(
+            [curve], [Current(1.)], _compact_torus_surface(), total_length_threshold=1.
+        )
+
+        class LinearConstraint(Stage2JAXEvaluator):
+            def _base_objective(self, x):
+                return jnp.asarray(2.)
+
+            def _constraint_values(self, x):
+                return jnp.array([1. - 0.5 * x[0]])
+
+        evaluator = LinearConstraint(spec)
+        def penalty(rounds, **kwargs):
+            return evaluator.solve_batch_adaptive_alm(
+                np.zeros_like(start)[None, :], max_outer=rounds, inner_steps=1, **kwargs
+            )["penalty"][0]
+
+        # With unit coordinates the first descent step reduces g from 1 to .75,
+        # the second (after raising rho) to .25. The physical reference is 2.
+        self.assertEqual(penalty(1, penalty_cap=3.), 6.)
+        self.assertEqual(penalty(1, sufficient_decrease_tau=.8), 2.)
+        self.assertEqual(penalty(2), 8.)
+        self.assertEqual(penalty(2, relax_feasibility_tol=.3), 4.)
+        for kwargs in ({"sufficient_decrease_tau": 1.}, {"relax_feasibility_tol": 0.}):
+            with self.assertRaises(ValueError):
+                penalty(1, **kwargs)
 
     def test_vmap_batch_and_on_device_phr_solver(self):
         surface = _compact_torus_surface(6, 5, r1=0.35)
@@ -249,10 +294,10 @@ class Stage2JAXEvaluatorTests(unittest.TestCase):
         ev = Stage2JAXEvaluator(spec)
         zero_x = x0.copy()
         zero_x[-1] = 0.0
-        with self.assertRaisesRegex(ValueError, "not finite"):
+        with self.assertRaisesRegex(UnusableEvaluation, "not finite"):
             ev(zero_x)
         before_cnt = ev.batch_eval_count
-        with self.assertRaisesRegex(ValueError, "batch row 1"):
+        with self.assertRaisesRegex(UnusableEvaluation, "batch row 1"):
             ev.evaluate_batch(np.stack([x0, zero_x]))
         self.assertEqual(ev.batch_eval_count, before_cnt)
         with self.assertRaisesRegex(ValueError, "non-finite results"):
@@ -355,9 +400,10 @@ class Stage2JAXEvaluatorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ev(zero_x)
         tripped = [0]
+        reject_call = 2
 
         def flaky_jax_eval(x):
-            if tripped[0] == 1:
+            if tripped[0] + 1 == reject_call:
                 tripped[0] += 1
                 return ev(zero_x)
             tripped[0] += 1
@@ -373,10 +419,12 @@ class Stage2JAXEvaluatorTests(unittest.TestCase):
                 max_physics_evals=8,
             ),
         )
-        self.assertGreaterEqual(tripped[0], 2)
-        self.assertTrue(np.all(np.isfinite(alm_rec.x)))
+        self.assertGreater(alm_rec.accepted_steps, 0)
+        self.assertLess(alm_rec.objective, ev(x0).base_value)
+        self.assertIn(alm_rec.termination_reason, ("max_outer_iterations", "converged"))
 
         tripped[0] = 0
+        reject_call = 3  # ALM initial, SQP initial, then the first SQP trial.
         hyb_rec = minimize_alm_sqp_hybrid(
             x0,
             spec.constraint_names(),
@@ -384,13 +432,15 @@ class Stage2JAXEvaluatorTests(unittest.TestCase):
             alm_settings=AdaptiveALMSettings(
                 max_outer_iterations=1,
                 inner_maxiter_per_outer=3,
-                max_physics_evals=6,
+                max_physics_evals=1,
             ),
-            sqp_settings=SQPSettings(max_outer_steps=1, max_physics_evals=2),
+            sqp_settings=SQPSettings(max_outer_steps=4, max_physics_evals=7),
             max_physics_evals=8,
         )
-        self.assertGreaterEqual(tripped[0], 2)
-        self.assertTrue(np.all(np.isfinite(hyb_rec.x)))
+        self.assertEqual(hyb_rec.alm_result.n_physics_evals, 1)
+        self.assertEqual(hyb_rec.sqp_result.rejected_evaluations, 1)
+        self.assertGreater(hyb_rec.sqp_result.n_physics_evals, 2)
+        self.assertIn("not finite", hyb_rec.sqp_result.last_rejection_message)
 
         schema_calls = [0]
 

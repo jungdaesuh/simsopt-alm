@@ -10,7 +10,7 @@ package (import name `simsopt_alm`) that installs beside the simsopt you
 already have, whether a fork, an editable checkout or a PyPI release, and
 changes nothing in it.
 
-- The solver (`simsopt_alm` and its modules) needs only Python >= 3.8, numpy
+- The core solver (`simsopt_alm`) needs only Python >= 3.8, numpy
   and scipy. Importing it loads no simsopt module.
 - `simsopt_alm.signed_constraints` holds smooth signed coil rows (minimum
   coil-coil and coil-surface distance, maximum curvature), conservative over
@@ -37,6 +37,10 @@ git clone https://github.com/jungdaesuh/simsopt-alm.git && pip install -e simsop
 
 Without a simsopt of your own, the `simsopt` extra installs PyPI's:
 `pip install "simsopt-alm[simsopt] @ git+https://github.com/jungdaesuh/simsopt-alm.git"`.
+
+For the CPU Stage-2 evaluator, install the `jax` extra (from a checkout,
+`pip install ".[jax]"`). Importing `simsopt_alm.jax_evaluator` enables
+double precision process-wide through JAX's `jax_enable_x64` setting.
 
 The package originated in the `alm-library` branch of
 <https://github.com/jungdaesuh/simsopt> (as `packages/simsopt-alm/`, and

@@ -57,12 +57,14 @@ def _top_level_import_bindings(tree: ast.Module) -> List[str]:
 ALLOWED_IMPORT_ROOTS = frozenset(
     (
         "__future__",
+        "copy",
         "dataclasses",
         "enum",
         "functools",
         "numbers",
         "pickle",
         "re",
+        "sys",
         "time",
         "types",
         "typing",
@@ -228,7 +230,7 @@ class AlmPublicApiTests(unittest.TestCase):
             [sys.executable, "-c", probe], capture_output=True, text=True, check=False
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        self.assertEqual(completed.stdout.strip(), '["_src", "policy"]')
+        self.assertEqual(completed.stdout.strip(), '["_src", "errors", "policy"]')
 
 
 class AlmModuleOwnershipTests(unittest.TestCase):
