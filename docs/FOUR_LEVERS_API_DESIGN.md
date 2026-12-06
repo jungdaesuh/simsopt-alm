@@ -5,13 +5,13 @@ This document records the architecture, design alternatives, information-hiding 
 ## 1. Risk Tier Classification and Scope
 
 - **Risk Tier:** Tier 3 (new and hardened public opt-in solver and evaluator APIs with numerical, serialization, and cross-module contract surfaces).
-- **Additive Boundary:** The legacy `simsopt_alm.minimize_alm` solver (`src/simsopt_alm/_src/loop/outer.py` and its closure) is untouched and byte-identical to `58e78b0`. All 17 golden trajectories remain bit-identical.
+- **Additive Boundary:** The legacy solver accepts the shared point-rejection signal. All 17 golden trajectories remain bit-identical.
 - **Public Modules & Entry Points:**
   1. `simsopt_alm.adaptive`: `AdaptiveALMSettings`, `AdaptiveALMCheckpoint`, `AdaptiveALMOuterRecord`, `AdaptiveALMResult`, `fourier_sobolev_scales`, `minimize_adaptive_alm`.
   2. `simsopt_alm.sqp`: `SQPSettings`, `KKTWitness`, `SQPOuterRecord`, `SQPResult`, `HybridALMSQPResult`, `nonnegative_kkt_witness`, `minimize_boxed_sqp`, `minimize_alm_sqp_hybrid`.
   3. `simsopt_alm.signed_constraints`: `distance_kernel_stats`, `reset_distance_kernel_stats`, plus optional `num_basecurves` symmetry-orbit reduction in `smooth_min_curve_curve_signed_constraint`.
   4. `simsopt_alm.jax_evaluator`: `Stage2JAXSpec`, `Stage2JAXEvaluator`, `stage2_spec_from_simsopt`.
-  5. `simsopt_alm.continuation`: `ContinuationStage`, `StageResult`, `ContinuationResult`, `anneal_temperature_schedule`, `arclength_variation_curve_objective`, `arclength_variation_value_and_grad`, `prolongate_curve_fourier_coeffs`, `prolongate_fourier_dofs`, `run_continuation`, `transfer_curve_and_current_dofs`.
+  5. `simsopt_alm.continuation`: `ContinuationStage`, `StageResult`, `StageBudgetExceeded`, `ContinuationResult`, `anneal_temperature_schedule`, `arclength_variation_curve_objective`, `arclength_variation_value_and_grad`, `prolongate_curve_fourier_coeffs`, `prolongate_fourier_dofs`, `run_continuation`, `transfer_curve_and_current_dofs`.
 
 ## 2. Named Abstractions and Design-It-Twice Comparisons
 
@@ -21,6 +21,10 @@ This document records the architecture, design alternatives, information-hiding 
   1. *Fixed objective scale with monotonic penalty growth (legacy `minimize_alm`):* Preserves legacy contracts and golden replays, but when stellarator squared flux drops `10^2-10^4x`, fixed physical penalty becomes stiff and stalls late descent.
   2. *Dynamic reference with hard physical penalty floor while infeasible (`infeasible_penalty_floor`, evaluated and rolled back):* Prevented penalty decay when infeasible, but caused a `133x` relative-penalty jump on HSX as flux dropped `26x`, trapping coils in a `3x-7x` higher-flux valley.
   3. *Chosen — Dynamic reference without physical floor, plus directional bad-trial barrier:* Keeps the penalty proportional to the live objective scale (`relative_penalty * reference`), relaxes penalty once constraints are controlled, and replaces the `(1e30, 0)` L-BFGS-B fallback with a finite directional barrier anchored on the accepted iterate so Moré–Thuente line search backtracks smoothly instead of aborting at `nit=1`.
+
+When the objective starts at or can reach zero, set `AdaptiveALMSettings.reference_floor` or, for dynamically scaled boxed SQP, `SQPSettings.objective_scale_floor` to the objective's natural scale. A very small reference can leave the penalty too weak to enforce constraints. When initializing the reference from the starting objective, either solver warns if the floor setting still has its default value and the objective magnitude is at or below it.
+
+Both `AdaptiveALMResult.max_violation` and `SQPResult.max_violation` report the maximum hard violation before margins, consistent with `ALMResult.max_violation`. This equals `hard_max_violation` and must be at most `feasibility_tol` for `success`. On every non-topological row, both solvers also require the smooth, surrogate and hard signed values plus the row's margin to be at most that tolerance in the evaluator's constraint units. If the channels differ, the raw smooth violation `max(constraint_values[i], 0)` can exceed `max_violation` even on success. A raw smooth violation above tolerance implies an unsuccessful solve for a non-topological row. Topological rows require a nonpositive hard signed value.
 
 ### 2.2 Trust-Boxed SQP, Hybrid Handoff, and KKT Witness (`simsopt_alm.sqp`)
 - **Abstraction:** Safeguarded sequential `SLSQP` polish inside scaled trust boxes with filter/merit acceptance, independent physical-unit KKT certification (`nonnegative_kkt_witness`), and two-phase ALM-to-SQP handoff (`minimize_alm_sqp_hybrid`).
@@ -40,7 +44,7 @@ This document records the architecture, design alternatives, information-hiding 
 - **Abstraction:** Zero-SIMSOPT-import JAX float64 evaluator extracted via duck typing (`stage2_spec_from_simsopt`), exposing single-point `ALMPhysics`, batched `evaluate_batch`, and fully on-device `solve_batch_adaptive_alm`.
 - **Compared Approaches:**
   1. *Host-looped SciPy/SIMSOPT multi-start:* Easy to reuse CPU code, but cannot batch across GPU streams or run without the C++ SIMSOPT build.
-  2. *Chosen — Static `Stage2JAXSpec` + `jax.jit`/`jax.vmap` evaluator and `lax.scan` batched PHR:* Achieves machine-precision parity (`~1e-15`) with native SIMSOPT on CPU and CUDA GPUs, validates inputs strictly before JIT compilation, and rejects non-finite batch outputs consistently with `__call__`.
+  2. *Chosen — Static `Stage2JAXSpec` + `jax.jit`/`jax.vmap` evaluator and `lax.scan` batched PHR:* Achieves machine-precision parity (`~1e-15`) with native SIMSOPT on CPU and CUDA GPUs, validates inputs strictly before JIT compilation, and raises `simsopt_alm.errors.UnusableEvaluation` for non-finite scalar and batch outputs.
 
 ### 2.5 Multi-Resolution Continuation (`simsopt_alm.continuation`)
 - **Abstraction:** Budgeted staged continuation (`run_continuation`) that maps lower-order Fourier coil vectors to higher-order stages and enforces cumulative evaluation limits across stages.
@@ -52,6 +56,7 @@ This document records the architecture, design alternatives, information-hiding 
 
 Changing any one module's internal representation does **not** require coordinated edits across sibling modules:
 - **Constraint/margin/topology validation:** Owned by `adaptive.py` (`_validate_constraint_names`, `_validate_constraint_margins`, `_validate_topological_constraint_indices`, `_run_topological_check`, `_hard_channels`) and imported directly by `sqp.py` rather than duplicated. Changing validation rules updates one owner.
+- **Evaluator failures.** Evaluators can raise `simsopt_alm.errors.UnusableEvaluation` (a `ValueError`) for numerical failures specific to a point. Adaptive ALM and boxed SQP reject trials on this signal, `RuntimeError` or `FloatingPointError` from the evaluator, and propagate a plain evaluator `ValueError`, initial evaluator failures and schema errors in returned physics. Their results report the rejected call count and the last exception type and text; `termination_reason` is `all_trials_rejected` when every trial of an inner solve fails or no trial in the run is usable (adaptive ALM), or when no trial in the run is usable (boxed SQP).
 - **Legacy solver isolation:** `_src/loop/outer.py` has zero imports from `adaptive.py`, `sqp.py`, `jax_evaluator.py`, or `continuation.py`.
 - **SIMSOPT isolation in JAX:** `jax_evaluator.py` never imports `simsopt`; duck-typed extraction is isolated in `stage2_spec_from_simsopt`, so GPU environments without SIMSOPT C++ extensions import `Stage2JAXEvaluator` directly from serialized specs.
 - **Distance kernel dispatch:** Sparse vs. dense selection and tile sizes remain private inside `signed_constraints.py`; callers observe only `(signed_value, grad, hard_signed_value)` and read-only copies from `distance_kernel_stats()`.
@@ -59,11 +64,11 @@ Changing any one module's internal representation does **not** require coordinat
 ## 4. API Evolution Gate (Tier 3)
 
 ### 4.1 Observable Behavior Delta
-- **Existing APIs (`minimize_alm`, `ALMSettings`, `ALMResult`, `signed_constraints` default calls):** Zero behavioral change. Legacy solver source is unchanged; unweighted `soft_min_pair_distance` preserves exact prior arithmetic; all 17 golden trajectories replay bit-identically.
+- **Existing APIs:** Unweighted `soft_min_pair_distance` uses the sparse kernel for localized minima (sampled minimum agrees with dense; tail truncation and summation order can change the last digits of the smooth value and gradients). Legacy `minimize_alm` now backtracks on a raised `UnusableEvaluation` at trial points (and `smooth_max_curvature_signed_constraint` raises `UnusableEvaluation` instead of plain `ValueError` on non-finite curvature), and accepts `inner_options=None` for defaults. Boxed SQP propagates a plain evaluator `ValueError` instead of rejecting the trial, and adaptive, boxed, hybrid and continuation drivers raise `TypeError` for non-callable evaluators or callbacks. All 17 legacy solver trajectories replay bit-identically.
 - **Golden metadata (`tests/alm_golden/manifest.json`, `sensitivity.json`, `generate_alm_golden.py`):** Excludes opt-in modules from the legacy-closure provenance hash so adding opt-in modules does not invalidate legacy golden trajectories.
 - **New opt-in APIs:**
   - `adaptive.py` / `sqp.py`: Reject invalid dtypes (`bool`, `np.bool_`, complex, `timedelta64`, string-coerced numbers) in `constraint_names`, `constraint_margins`, `topological_constraint_indices`, and `nonnegative_kkt_witness` tolerances (`active_tol`, `stationarity_tol`, `complementarity_tol`) before invoking `evaluate_physics`; return immutable read-only NumPy arrays; re-certify resumed checkpoint incumbents under active bounds, margins, and topology; preserve KKT-converged iterates during final selection.
-  - `jax_evaluator.py`: `evaluate_batch` and `solve_batch_adaptive_alm` validate all inputs/controls (accepting 0-d real numeric scalars, rejecting bool/complex/strings) before JIT compilation and raise `ValueError` naming the first bad batch row on non-finite outputs (matching `__call__`).
+  - `jax_evaluator.py`: `evaluate_batch` and `solve_batch_adaptive_alm` validate all inputs/controls (accepting 0-d real numeric scalars, rejecting bool/complex/strings) before JIT compilation and raise `UnusableEvaluation` naming the first bad batch row on non-finite outputs (matching `__call__`).
 
 ### 4.2 Caller Inventory
 - **Package exports & tests:**
@@ -73,10 +78,10 @@ Changing any one module's internal representation does **not** require coordinat
   - `tests/test_jax_evaluator.py` -> `simsopt_alm.jax_evaluator`
   - `tests/test_continuation.py` -> `simsopt_alm.continuation`
   - `tests/test_alm.py`, `tests/test_alm_extension_contracts.py`, `tests/test_alm_golden_trajectories.py`, `tests/test_alm_hybrid_rules.py` -> legacy `minimize_alm` and extension-contract invariants
-- **External / legacy consumers:** Existing scripts importing `from simsopt_alm import minimize_alm, ALMSettings, ALMPhysics` are unaffected and require zero code changes.
+- **External / legacy consumers:** Existing scripts importing `from simsopt_alm import minimize_alm, ALMSettings, ALMPhysics` require no API migration; runs that do not raise `UnusableEvaluation` (including all 17 golden trajectories) replay bit-identically, while trial `UnusableEvaluation` signals now trigger backtracking instead of aborting.
 
 ### 4.3 Migration Path (Opt-In Adoption)
-Existing `minimize_alm` callers keep working unchanged. To opt into adaptive PHR ALM with margins and topological gating:
+Existing `minimize_alm` callers keep the same call signature and golden-trajectory behavior. To opt into adaptive PHR ALM with margins and topological gating:
 
 ```python
 from simsopt_alm.adaptive import (

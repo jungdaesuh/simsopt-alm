@@ -24,11 +24,12 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+jax = ["jax[cpu]>=0.4.13"]
 # simsopt_alm.signed_constraints, the examples and the setup skill's coil
 # templates need simsopt; the solver itself does not. Leave this extra out to
 # keep the simsopt you already have (a fork, an editable checkout).
 simsopt = ["simsopt"]
-# What `python -m pytest tests` needs besides the package and simsopt:
+# The full suite uses the simsopt and jax extras in addition to these test tools.
 # threadpoolctl reports the OpenBLAS kernels numpy and SciPy loaded, which
 # gate the bitwise golden replay.
 test = ["pytest", "threadpoolctl"]

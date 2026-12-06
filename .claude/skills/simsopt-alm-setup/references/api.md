@@ -32,6 +32,7 @@ and the help of each module named below.
 | `DefaultContinuationPolicy` | `simsopt_alm.policy` | The default `continuation_policy`; its vetoes give the success guarantees. |
 | `ALMContinuationPolicy` | `simsopt_alm.policy` | Protocol of a custom policy (advanced; keep the default's convergence vetoes). |
 | `ALMProcessBudgetExhausted` | `simsopt_alm` | Raise it from `accepted_callback` to stop with `process_budget_exhausted` (your own budget, e.g. wall clock). |
+| `UnusableEvaluation` | `simsopt_alm.errors` | Raise it from an evaluator at an undefined trial point so the solver rejects the trial and backtracks (propagates at an outer iterate). |
 | `smooth_min_curve_curve_signed_constraint` | `simsopt_alm.signed_constraints` | Row `minimum_distance - min dist(curve_i, curve_j)`, smooth; returns `(signed, grad, hard_signed)`. |
 | `smooth_min_curve_surface_signed_constraint` | `simsopt_alm.signed_constraints` | Row `minimum_distance - min dist(curve_i, surface)`, smooth. |
 | `smooth_max_curvature_signed_constraint` | `simsopt_alm.signed_constraints` | Row `max(kappa) - threshold` for one curve, smooth. |
@@ -101,7 +102,9 @@ at an outer iterate; absent means accepted)
 must be a `bool` or `numpy.bool_`: 0, None or any other type raises
 `ValueError`. A non-finite value, or `nonfinite_evaluation=True`, at a trial
 point rejects the trial (the line search backtracks); at an outer iterate
-either raises `ValueError`. Where the dict enters, the solver also takes its
+either raises `ValueError`. Raising `simsopt_alm.errors.UnusableEvaluation`
+at a trial point rejects the trial in the same way and propagates at an
+outer iterate. Where the dict enters, the solver also takes its
 own copy of every array it reads (`grad`, the constraint, feasibility and
 dual-update values, the hybrid quartet, each `constraint_grads` row) and of
 every array, dict, list and tuple under the other keys, nested ones too

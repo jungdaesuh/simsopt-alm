@@ -20,6 +20,7 @@ from typing import Callable, List, Optional, Tuple
 import numpy as np
 from scipy.optimize import minimize
 
+from ...errors import UnusableEvaluation
 from ..alm_math import (
     _bound_projected_gradient,
     _bound_reduced_stationarity_norm,
@@ -127,19 +128,18 @@ class _ALMInnerAttemptEvaluator:
     attempt_iterations: int = 0
 
     def _fresh_evaluation(self, x) -> dict:
-        return _sanitize_nonfinite_inner_evaluation(
-            _contract_checked_evaluation(
-                self.request.evaluate_problem(
-                    x,
-                    self.request.multipliers,
-                    self.request.penalty_argument,
-                ),
-                x=x,
-                constraint_count=len(self.request.constraint_names_tuple),
-                context="ALM inner trial evaluation",
-            ),
-            fallback_evaluation=self.request.current_eval,
+        try:
+            raw = self.request.evaluate_problem(x, self.request.multipliers, self.request.penalty_argument)
+        except UnusableEvaluation as exc:
+            return _rejected_inner_evaluation(self.request.current_eval, [str(exc)])
+        evaluation = _contract_checked_evaluation(
+            raw, x=x, constraint_count=len(self.request.constraint_names_tuple),
+            context="ALM inner trial evaluation",
         )
+        invalid_fields = _unusable_evaluation_fields(evaluation)
+        if invalid_fields:
+            return _rejected_inner_evaluation(self.request.current_eval, invalid_fields)
+        return evaluation
 
     def evaluation_at(self, x: np.ndarray) -> dict:
         """Sanitized evaluation at ``x``; reuses the last ``fun`` evaluation."""
@@ -276,21 +276,8 @@ def _elevated_rejection_total(reference_total: float) -> float:
         + _ACCEPTANCE_TOTAL_ATOL
     )
 
-def _sanitize_nonfinite_inner_evaluation(
-    evaluation: dict,
-    *,
-    fallback_evaluation: dict,
-) -> dict:
-    """``evaluation`` (the solver's snapshot) when every field the loop
-    reads is finite and the evaluator did not flag it
-    ``nonfinite_evaluation``; otherwise the solver-owned
-    ``fallback_evaluation`` with an elevated total
-    (:func:`_elevated_rejection_total`), flagged ``nonfinite_evaluation``
-    with the unusable fields (:func:`_unusable_evaluation_fields`)."""
-    invalid_fields = _unusable_evaluation_fields(evaluation)
-    if not invalid_fields:
-        return evaluation
-
+def _rejected_inner_evaluation(fallback_evaluation, invalid_fields):
+    """Show the line search a finite uphill value while flagging the trial for rejection."""
     sanitized = dict(fallback_evaluation)
     sanitized["total"] = _elevated_rejection_total(float(fallback_evaluation["total"]))
     sanitized["nonfinite_evaluation"] = True

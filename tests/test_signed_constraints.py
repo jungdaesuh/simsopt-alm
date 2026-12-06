@@ -16,6 +16,7 @@ from simsopt.geo.curveobjectives import CurveCurveDistance
 from simsopt.geo.curvexyzfourier import CurveXYZFourier
 from simsopt.geo.surfacerzfourier import SurfaceRZFourier
 
+from simsopt_alm.errors import UnusableEvaluation
 from simsopt_alm import signed_constraints
 from simsopt_alm.signed_constraints import (
     smooth_max_curvature_signed_constraint,
@@ -901,7 +902,7 @@ class CurvatureBackendTests(unittest.TestCase):
     def test_a_nonfinite_kappa_derivative_raises_naming_the_curve(self):
         # simsopt's kappa is 0 and its derivative nonfinite at radius 1e-80.
         curve = self._small_circle(1.0e-80)
-        with self.assertRaisesRegex(ValueError, f"nonfinite.*{curve.name}"):
+        with self.assertRaisesRegex(UnusableEvaluation, f"nonfinite.*{curve.name}"):
             smooth_max_curvature_signed_constraint(curve, 0.0, 1.0e-100, _JointDofs([curve]))
 
     def test_radius_1e_minus_50_is_still_correct(self):
@@ -1202,7 +1203,7 @@ class SignedConstraintsImportBoundaryTests(unittest.TestCase):
                 modules.add(node.module)
         self.assertEqual(
             modules,
-            {"numbers", "threading", "typing", "numpy", "scipy.spatial", "simsopt._core.derivative"},
+            {"numbers", "threading", "typing", "numpy", "scipy.spatial", "simsopt._core.derivative", "simsopt_alm.errors"},
         )
 
 

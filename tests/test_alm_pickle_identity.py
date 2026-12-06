@@ -271,7 +271,7 @@ class AlmFreshInterpreterUnpickleTests(unittest.TestCase):
             "settings.pkl": "simsopt_alm",
             "snapshot.pkl": "simsopt_alm.checkpoint",
         })
-        self.assertEqual(report["facades"], ["simsopt_alm", "simsopt_alm.checkpoint", "simsopt_alm.policy"])
+        self.assertEqual(report["facades"], ["simsopt_alm", "simsopt_alm.checkpoint", "simsopt_alm.errors", "simsopt_alm.policy"])
 
 
 if __name__ == "__main__":

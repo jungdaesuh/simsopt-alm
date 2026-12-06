@@ -17,6 +17,9 @@ objective downward.  Both switches default to on; set them to off (and use
 ``relative_penalty_init`` / ``relative_penalty_max``) for the fixed-scale
 behaviour.
 
+When the objective starts at or can reach zero, set ``reference_floor`` to
+the objective's natural scale so the physical penalty can enforce constraints.
+
 ``evaluate_physics(x_phys)`` must return :class:`simsopt_alm.ALMPhysics` in
 physical coordinates.  With ``variable_scales`` the solver optimizes
 ``z = x_phys / scale``; this keeps a box ``base_bounds`` as the clean scaled
@@ -33,6 +36,8 @@ carried in a resumed checkpoint.
 from __future__ import annotations
 
 import re
+import sys
+import warnings
 from dataclasses import dataclass
 from numbers import Integral, Real
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -41,6 +46,7 @@ import numpy as np
 from scipy.optimize import Bounds, minimize
 
 from . import ALMPhysics, ALMSettings
+from .errors import UnusableEvaluation
 from ._src.alm_math import (
     _augmented_terms,
     _bound_projected_gradient,
@@ -63,6 +69,27 @@ __all__ = [
 _FOURIER_DOF = re.compile(r"^(?:.*:)?([xyz][cs])\(([0-9]+)\)$", re.IGNORECASE)
 _MAX_FINITE_SCALE = 1.0e300
 _MAX_SAFE_INT = (1 << 31) - 1
+
+
+def _warn_if_reference_at_floor(
+    objective: float, floor: float, default_floor: float, setting: str
+) -> None:
+    magnitude = abs(objective)
+    if floor != default_floor or magnitude > floor:
+        return
+    # Attribute both direct solves and hybrid phase calls to the public caller.
+    frame = sys._getframe(1)
+    stacklevel = 2
+    while frame is not None and frame.f_globals.get("__package__") == __package__:
+        frame = frame.f_back
+        stacklevel += 1
+    warnings.warn(
+        f"Starting objective magnitude {magnitude!r} is at or below the default {setting}={floor!r}. "
+        "The penalty is scaled by this reference, so constraints may go unenforced. "
+        "Set the floor to the objective's natural scale.",
+        UserWarning,
+        stacklevel=stacklevel,
+    )
 
 
 def _is_real_dtype(dt) -> bool:
@@ -207,6 +234,16 @@ def _readonly(array) -> np.ndarray:
     return owned
 
 
+def _result_surrogate_values(constraint_values, surrogate_values):
+    """Return the incumbent's read-only surrogate rows, defaulting to its signed rows."""
+    if surrogate_values is None:
+        return constraint_values
+    values = _real_array("surrogate_constraint_values", surrogate_values, expected_ndim=1)
+    if values.shape != constraint_values.shape:
+        raise ValueError("surrogate_constraint_values must match constraint_names")
+    return _readonly(values)
+
+
 @set_module("simsopt_alm.adaptive")
 def fourier_sobolev_scales(
     dof_names: Sequence[str],
@@ -278,7 +315,12 @@ def fourier_sobolev_scales(
 @set_module("simsopt_alm.adaptive")
 @dataclass(frozen=True)
 class AdaptiveALMSettings:
-    """Finite, range-checked controls for :func:`minimize_adaptive_alm`."""
+    """Finite, range-checked controls for :func:`minimize_adaptive_alm`.
+
+    ``reference_floor`` is the minimum objective magnitude used to scale the
+    penalty. Set it to the objective's natural scale when the objective starts
+    at or can reach zero. A fixed-reference restart reuses the saved reference.
+    """
 
     max_outer_iterations: int = 30
     inner_maxiter_per_outer: int = 50
@@ -730,7 +772,23 @@ class AdaptiveALMCheckpoint:
 @set_module("simsopt_alm.adaptive")
 @dataclass(frozen=True)
 class AdaptiveALMResult:
-    """The final adaptive ALM state, telemetry and resumable checkpoint."""
+    """The returned state, its surrogate constraint rows, and a resumable checkpoint.
+
+    As in ``ALMResult.max_violation``, ``max_violation`` reports the maximum
+    hard violation before margins and equals ``hard_max_violation``. For
+    ``success``, this maximum must be at most ``feasibility_tol``. On each
+    non-topological row, the smooth, surrogate and hard signed values plus the
+    row's margin must each meet that tolerance in the evaluator's constraint
+    units. When the channels differ, the raw smooth violation
+    ``max(constraint_values[i], 0)`` can exceed ``max_violation`` within that
+    tolerance. It can exceed the tolerance on an unsuccessful solve or on a
+    topological row, where the solver requires a nonpositive hard signed value.
+
+    ``rejected_evaluations`` counts unusable physics calls in this invocation;
+    ``last_rejection_message`` gives the most recent diagnostic.
+    ``termination_reason`` is ``"all_trials_rejected"`` when every trial of an
+    inner solve is rejected or no trial in the run was usable.
+    """
 
     x: np.ndarray
     success: bool
@@ -757,6 +815,9 @@ class AdaptiveALMResult:
     checkpoint: AdaptiveALMCheckpoint
     last_x: np.ndarray
     last_objective: float
+    rejected_evaluations: int = 0
+    last_rejection_message: Optional[str] = None
+    surrogate_constraint_values: Optional[np.ndarray] = None
 
     def __post_init__(self) -> None:
         x_arr = _real_array("AdaptiveALMResult.x", self.x, expected_ndim=1)
@@ -848,6 +909,9 @@ class AdaptiveALMResult:
         object.__setattr__(self, "constraint_names", names)
         object.__setattr__(self, "constraint_values", _readonly(c_vals))
         object.__setattr__(self, "hard_constraint_values", _readonly(h_vals))
+        object.__setattr__(self, "surrogate_constraint_values", _result_surrogate_values(
+            self.constraint_values, self.surrogate_constraint_values
+        ))
         object.__setattr__(self, "multipliers", _readonly(mults))
         object.__setattr__(self, "history", history_tuple)
         object.__setattr__(
@@ -888,10 +952,6 @@ class _BudgetExhausted(Exception):
     """Raised inside an inner solve when ``max_physics_evals`` is spent."""
 
 
-class _UnusableEvaluation(ValueError):
-    """Raised when ``evaluate_physics`` returns non-finite data or failure flags."""
-
-
 class _PhysicsCache:
     """Most-recent-physics cache with a hard call budget."""
 
@@ -908,6 +968,9 @@ class _PhysicsCache:
         self._n_constraints = n_constraints
         self._max_evals = max_evals
         self._count = int(initial_evals)
+        self.rejected_evaluations = 0
+        self.had_successful_trial_evaluation = False
+        self.last_rejection_message = None
         self._key = None
         self._physics = None
 
@@ -927,7 +990,12 @@ class _PhysicsCache:
         self._key = key
         self._physics = physics
 
-    def evaluate(self, x_phys: np.ndarray) -> ALMPhysics:
+    def _reject(self, exc: Exception) -> UnusableEvaluation:
+        self.rejected_evaluations += 1
+        self.last_rejection_message = f"{type(exc).__name__}: {exc}"
+        return UnusableEvaluation(self.last_rejection_message)
+
+    def evaluate(self, x_phys: np.ndarray, *, trial: bool = False) -> ALMPhysics:
         x_array = np.asarray(x_phys, dtype=float)
         key = (x_array.shape, x_array.tobytes())
         if self._physics is not None and key == self._key:
@@ -935,12 +1003,22 @@ class _PhysicsCache:
         if self._max_evals is not None and self._count >= self._max_evals:
             raise _BudgetExhausted()
         self._count += 1
-        physics = self._evaluate_physics(np.array(x_array, copy=True))
-        validated = _validate_physics(
-            physics, self._n_dof, self._n_constraints
-        )
+        try:
+            physics = self._evaluate_physics(np.array(x_array, copy=True))
+        except (UnusableEvaluation, RuntimeError, FloatingPointError) as exc:
+            if not trial:
+                raise
+            raise self._reject(exc) from exc
+        try:
+            validated = _validate_physics(physics, self._n_dof, self._n_constraints)
+        except UnusableEvaluation as exc:
+            if not trial:
+                raise
+            raise self._reject(exc) from exc
         self._physics = validated
         self._key = key
+        if trial:
+            self.had_successful_trial_evaluation = True
         return self._physics
 
 
@@ -1029,28 +1107,28 @@ def _validate_physics(
 
     # Schema is valid; now reject unusable/non-finite physics evaluations.
     if not np.isfinite(base_value):
-        raise _UnusableEvaluation("evaluate_physics returned a non-finite objective")
+        raise UnusableEvaluation("evaluate_physics returned a non-finite objective")
     if not np.all(np.isfinite(base_grad)):
-        raise _UnusableEvaluation(
+        raise UnusableEvaluation(
             "evaluate_physics returned a non-finite base gradient"
         )
     if not np.all(np.isfinite(constraint_values)):
-        raise _UnusableEvaluation(
+        raise UnusableEvaluation(
             "evaluate_physics returned non-finite constraint values"
         )
     for index, grad_array in enumerate(grad_arrays):
         if not np.all(np.isfinite(grad_array)):
-            raise _UnusableEvaluation(
+            raise UnusableEvaluation(
                 "evaluate_physics returned a non-finite constraint gradient "
                 f"at row {index}"
             )
     if bool(nf_flag):
-        raise _UnusableEvaluation("evaluate_physics flagged a non-finite evaluation")
+        raise UnusableEvaluation("evaluate_physics flagged a non-finite evaluation")
     if not bool(step_ok):
-        raise _UnusableEvaluation("evaluate_physics flagged a failed search step")
+        raise UnusableEvaluation("evaluate_physics flagged a failed search step")
     for key, values in extra_arrays:
         if not np.all(np.isfinite(values)):
-            raise _UnusableEvaluation(
+            raise UnusableEvaluation(
                 f"evaluate_physics extras[{key!r}] must be finite"
             )
     return physics
@@ -1780,6 +1858,11 @@ def minimize_adaptive_alm(
     ``x_phys``; the most recent result is reused across the outer boundary and
     the first inner evaluation.
 
+    On a resumed incumbent, an inner trial or its certification, evaluator
+    ``UnusableEvaluation``, ``RuntimeError`` and ``FloatingPointError`` reject
+    the point. A plain evaluator ``ValueError`` and errors in the schema of
+    returned physics propagate.
+
     ``max_physics_evals`` caps unique physics calls, including those recorded
     in ``resume_from``.  A budget stop returns the best certified hard-feasible
     incumbent (when one exists) rather than the last trial point.
@@ -1788,15 +1871,15 @@ def minimize_adaptive_alm(
     if not isinstance(settings, AdaptiveALMSettings):
         raise ValueError("settings must be an AdaptiveALMSettings instance")
     if not callable(evaluate_physics):
-        raise ValueError("evaluate_physics must be callable")
+        raise TypeError("evaluate_physics must be callable")
     if on_outer_step is not None and not callable(on_outer_step):
-        raise ValueError("on_outer_step must be callable or None")
+        raise TypeError("on_outer_step must be callable or None")
     if accepted_callback is not None and not callable(accepted_callback):
-        raise ValueError("accepted_callback must be callable or None")
+        raise TypeError("accepted_callback must be callable or None")
     if inner_callback is not None and not callable(inner_callback):
-        raise ValueError("inner_callback must be callable or None")
+        raise TypeError("inner_callback must be callable or None")
     if topological_check_fn is not None and not callable(topological_check_fn):
-        raise ValueError("topological_check_fn must be callable or None")
+        raise TypeError("topological_check_fn must be callable or None")
 
     x0_array = _real_array("x0", x0)
     if x0_array.ndim != 1 or x0_array.size == 0:
@@ -1964,6 +2047,11 @@ def minimize_adaptive_alm(
     first_physics = cache.evaluate(x_phys)
     first_cache_key = cache.last_key
     first_objective = float(first_physics.base_value)
+    if fixed_reference is None or settings.dynamic_reference:
+        _warn_if_reference_at_floor(
+            first_objective, settings.reference_floor, AdaptiveALMSettings.reference_floor,
+            "AdaptiveALMSettings.reference_floor",
+        )
     if fixed_reference is None:
         fixed_reference = max(abs(first_objective), settings.reference_floor)
 
@@ -2283,13 +2371,8 @@ def minimize_adaptive_alm(
         and not np.array_equal(resumed_candidate_x, x_phys)
     ):
         try:
-            resumed_candidate_physics = cache.evaluate(resumed_candidate_x)
-        except (
-            _BudgetExhausted,
-            _UnusableEvaluation,
-            RuntimeError,
-            FloatingPointError,
-        ):
+            resumed_candidate_physics = cache.evaluate(resumed_candidate_x, trial=True)
+        except (_BudgetExhausted, UnusableEvaluation):
             resumed_candidate_physics = None
         if resumed_candidate_physics is not None:
             (
@@ -2516,8 +2599,11 @@ def minimize_adaptive_alm(
                     inner_best[5],
                 )
 
+        rejections_at_start = cache.rejected_evaluations
+        had_usable_trial = False
+
         def objective_and_gradient(z_value):
-            nonlocal last_valid_key, last_valid_eval
+            nonlocal last_valid_key, last_valid_eval, had_usable_trial
             x_trial_phys = _to_physical(z_value)
             if not np.all(np.isfinite(x_trial_phys)):
                 return _bad_trial_barrier(
@@ -2531,10 +2617,8 @@ def minimize_adaptive_alm(
                         z_value, z_anchor, f_anchor, grad_anchor
                     )
             try:
-                physics = cache.evaluate(x_trial_phys)
-            except _BudgetExhausted:
-                raise
-            except (_UnusableEvaluation, RuntimeError, FloatingPointError):
+                physics = cache.evaluate(x_trial_phys, trial=True)
+            except UnusableEvaluation:
                 return _bad_trial_barrier(
                     z_value, z_anchor, f_anchor, grad_anchor
                 )
@@ -2554,6 +2638,8 @@ def minimize_adaptive_alm(
                 return _bad_trial_barrier(
                     z_value, z_anchor, f_anchor, grad_anchor
                 )
+            if not np.array_equal(x_trial_phys, x_phys):
+                had_usable_trial = True
             z_copy = np.array(z_value, dtype=float, copy=True)
             last_valid_key = (z_copy.shape, z_copy.tobytes())
             last_valid_eval = (
@@ -2601,6 +2687,10 @@ def minimize_adaptive_alm(
                 inner_best[5],
             )
             total_inner_iterations += int(inner_cb_iters[0])
+            if cache.rejected_evaluations > rejections_at_start and not had_usable_trial:
+                termination_reason = "all_trials_rejected"
+                message = cache.last_rejection_message
+                break
             budget_exhausted = True
             termination_reason = "physics_budget_exhausted"
             message = (
@@ -2629,6 +2719,10 @@ def minimize_adaptive_alm(
         inner_nfev = int(getattr(inner_result, "nfev", 0) or 0)
         total_inner_iterations += inner_nit
 
+        if cache.rejected_evaluations > rejections_at_start and not had_usable_trial:
+            termination_reason = "all_trials_rejected"
+            message = cache.last_rejection_message
+            break
         z_trial = np.asarray(inner_result.x, dtype=float)
         if z_trial.shape != (n_dof,) or not np.all(np.isfinite(z_trial)):
             inner_failed = True
@@ -2642,7 +2736,7 @@ def minimize_adaptive_alm(
                 inner_message = "L-BFGS-B iterate overflowed physical coordinates"
             else:
                 try:
-                    trial_physics = cache.evaluate(x_trial)
+                    trial_physics = cache.evaluate(x_trial, trial=True)
                 except _BudgetExhausted:
                     budget_exhausted = True
                     termination_reason = "physics_budget_exhausted"
@@ -2651,7 +2745,7 @@ def minimize_adaptive_alm(
                         "returning the best certified hard-feasible incumbent"
                     )
                     break
-                except (_UnusableEvaluation, RuntimeError, FloatingPointError):
+                except UnusableEvaluation:
                     inner_failed = True
                     inner_status = "nonfinite"
                     inner_message = "non-finite physics at the inner iterate"
@@ -2999,6 +3093,11 @@ def minimize_adaptive_alm(
             termination_reason = "converged"
             message = "KKT tolerances met at the resumed iterate"
 
+    # Incumbent and final-iterate certification can be the only trial calls.
+    if cache.rejected_evaluations and not cache.had_successful_trial_evaluation:
+        termination_reason = "all_trials_rejected"
+        message = cache.last_rejection_message
+
     # Restore a certified hard-feasible incumbent when the last iterate is
     # infeasible or strictly worse than an incumbent seen earlier.
     restored = False
@@ -3120,4 +3219,7 @@ def minimize_adaptive_alm(
         checkpoint=checkpoint_result,
         last_x=last_x,
         last_objective=float(last_objective),
+        surrogate_constraint_values=result_physics.extras.get("surrogate_signed_constraint_values"),
+        rejected_evaluations=cache.rejected_evaluations,
+        last_rejection_message=cache.last_rejection_message,
     )

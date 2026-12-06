@@ -1458,7 +1458,7 @@ def minimize_alm(
     constraint_names: Sequence[str],
     evaluate_problem: ALMEvaluator,
     settings: ALMSettings,
-    inner_options: dict,
+    inner_options: Optional[dict],
     inner_callback: Optional[Callable[[np.ndarray], None]] = None,
     accepted_callback: Optional[Callable[[np.ndarray], None]] = None,
     outer_state_callback: Optional[Callable[[int, np.ndarray, float], None]] = None,
@@ -1598,7 +1598,7 @@ def minimize_alm(
     run = _ALMRun(
         settings=settings,
         evaluate_problem=evaluate_problem,
-        inner_options=inner_options,
+        inner_options={} if inner_options is None else inner_options,
         call_start_inner_iterations=int(run_state.total_inner_iterations),
         inner_callback=inner_callback,
         accepted_callback=accepted_callback,
