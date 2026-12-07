@@ -12,7 +12,8 @@ penalty; :func:`cached_alm_evaluator` reuses it when ``minimize_alm`` revisits a
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Mapping, Protocol, Tuple
+from numbers import Real
+from typing import Callable, Mapping, Optional, Protocol, Sequence, Tuple
 
 import numpy as np
 
@@ -181,37 +182,90 @@ def signed_lower_bound(objective, lower_bound, base_objective):
     return -signed_value, -grad
 
 
-@set_module("simsopt_alm")
-def alm_problem_physics(dofs, base_objective, inequalities) -> ALMPhysics:
-    """Set ``base_objective.x = dofs``; return the :class:`ALMPhysics` of
-    ``f = base_objective.J()`` and one row per entry of ``inequalities``.
+def _is_real_dtype(dt) -> bool:
+    try:
+        dtype = np.dtype(dt)
+    except (TypeError, ValueError):
+        return False
+    return dtype.kind in ("f", "i", "u") or (
+        dtype.kind == "V" and dtype.fields is None and np.can_cast(dtype, np.float64, casting="safe")
+    )
 
-    ``cached_alm_evaluator(functools.partial(alm_problem_physics,
-    base_objective=..., inequalities=...))`` is an ``evaluate_problem``.
+
+def _is_real_scale(v) -> bool:
+    if isinstance(v, (bool, np.bool_, np.timedelta64, np.datetime64)):
+        return False
+    return isinstance(v, (Real, np.floating, np.integer)) or (
+        getattr(v, "ndim", None) == 0 and getattr(v, "dtype", None) is not None and _is_real_dtype(v.dtype)
+    )
+
+
+def _validated_constraint_scales(constraint_scales: Sequence[float], count: int) -> np.ndarray:
+    """Validate positive finite 1D real scales matching ``count`` rows."""
+    msg = "constraint_scales must be a 1D sequence of positive finite real numbers"
+    if isinstance(constraint_scales, (str, bytes, bytearray, Mapping, set, frozenset)):
+        raise ValueError(msg)
+    raw_dtype = getattr(constraint_scales, "dtype", None)
+    try:
+        if raw_dtype is not None and _is_real_dtype(raw_dtype):
+            scales = np.array(constraint_scales, dtype=float, copy=True)
+        else:
+            if raw_dtype is not None:
+                if np.dtype(raw_dtype).kind != "O":
+                    raise ValueError(msg)
+                items = np.asarray(constraint_scales, dtype=object)
+                if items.ndim != 1:
+                    raise ValueError(f"constraint_scales must have shape ({count},); got {items.shape}")
+            else:
+                items = list(constraint_scales)
+            if any(not _is_real_scale(v) for v in items):
+                raise ValueError(msg)
+            scales = np.array([float(v) for v in items], dtype=float)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(str(exc) if isinstance(exc, ValueError) else msg) from exc
+    if scales.ndim != 1 or scales.shape != (count,):
+        raise ValueError(f"constraint_scales must have shape ({count},); got {scales.shape}")
+    if not np.all(np.isfinite(scales)) or np.any(scales <= 0.0):
+        raise ValueError("constraint_scales must be finite and positive")
+    return scales
+
+
+@set_module("simsopt_alm")
+def alm_problem_physics(
+    dofs, base_objective, inequalities, *, constraint_scales: Optional[Sequence[float]] = None
+) -> ALMPhysics:
+    """Set ``base_objective.x = dofs``; return :class:`ALMPhysics` for ``f`` and ``inequalities``.
+
+    Optional positive ``constraint_scales`` divides each row and its gradient
+    by its scale and records ``constraint_scales`` and ``raw_constraint_values``.
     """
+    inequality_rows = tuple(inequalities)
+    scales = None if constraint_scales is None else _validated_constraint_scales(constraint_scales, len(inequality_rows))
     base_objective.x = dofs
-    base_value = float(base_objective.J())
-    base_grad = np.asarray(base_objective.dJ(), dtype=float)
-    rows = [row(base_objective)[:2] for row in inequalities]
+    base_value, base_grad = float(base_objective.J()), np.asarray(base_objective.dJ(), dtype=float)
+    rows = [row(base_objective)[:2] for row in inequality_rows]
+    if scales is None:
+        return ALMPhysics(
+            base_value=base_value, base_grad=base_grad,
+            constraint_values=[v for v, _ in rows], constraint_grads=[g for _, g in rows],
+        )
+    raw_values = np.array([v for v, _ in rows], dtype=float)
     return ALMPhysics(
-        base_value=base_value,
-        base_grad=base_grad,
-        constraint_values=[signed_value for signed_value, _grad in rows],
-        constraint_grads=[grad for _signed_value, grad in rows],
+        base_value=base_value, base_grad=base_grad,
+        constraint_values=raw_values / scales,
+        constraint_grads=[np.asarray(g, dtype=float) / float(s) for (_, g), s in zip(rows, scales)],
+        extras={"constraint_scales": scales, "raw_constraint_values": raw_values},
     )
 
 
 @set_module("simsopt_alm")
 def evaluate_alm_problem(
-    dofs, base_objective, inequalities, multipliers, penalty
+    dofs, base_objective, inequalities, multipliers, penalty, *,
+    constraint_scales: Optional[Sequence[float]] = None,
 ) -> ALMEvaluation:
     """Set ``base_objective.x = dofs``; return :func:`augmented_inequality_objective`
-    for ``f = base_objective.J()`` and one row per entry of ``inequalities``.
-
-    Wrap it as ``lambda x, multipliers, penalty: evaluate_alm_problem(x, ...)`` to
-    get the ``evaluate_problem`` that :func:`minimize_alm` calls; it evaluates the
-    physics on every call (see :func:`alm_problem_physics` to reuse it).
+    for ``f = base_objective.J()`` and ``inequalities`` (optionally scaled by ``constraint_scales``).
     """
-    return alm_problem_physics(dofs, base_objective, inequalities).evaluation(
-        multipliers, penalty
-    )
+    return alm_problem_physics(
+        dofs, base_objective, inequalities, constraint_scales=constraint_scales
+    ).evaluation(multipliers, penalty)

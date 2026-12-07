@@ -15,8 +15,8 @@ and the help of each module named below.
 | `ALMPhysics` | `simsopt_alm` | f, grad f, g, grad g (and x-only `extras`) at one x; `.evaluation(multipliers, penalty)` builds the evaluator dict. |
 | `cached_alm_evaluator` | `simsopt_alm` | Wraps `physics(x) -> ALMPhysics` into an evaluator that reuses the physics at a revisited x. Stateless physics only. |
 | `CachedALMEvaluator` | `simsopt_alm` | The type `cached_alm_evaluator` returns (has `cache_clear()`). |
-| `alm_problem_physics` | `simsopt_alm` | `alm_problem_physics(dofs, base_objective, inequalities) -> ALMPhysics` for a simsopt Optimizable and a list of rows. |
-| `evaluate_alm_problem` | `simsopt_alm` | The uncached evaluator form of `alm_problem_physics`. |
+| `alm_problem_physics` | `simsopt_alm` | `alm_problem_physics(dofs, base_objective, inequalities, *, constraint_scales=None) -> ALMPhysics` for a simsopt Optimizable and a list of rows; optional positive `constraint_scales` divides each row and its gradient by its scale and records `constraint_scales` and `raw_constraint_values` in `extras`. |
+| `evaluate_alm_problem` | `simsopt_alm` | The uncached evaluator form of `alm_problem_physics` (same optional `constraint_scales` keyword). |
 | `signed_upper_bound` | `simsopt_alm` | Row `objective.J() - bound` (with its gradient over the base objective's free dofs). |
 | `signed_lower_bound` | `simsopt_alm` | Row `bound - objective.J()`. |
 | `augmented_inequality_objective` | `simsopt_alm` | Builds the evaluator dict from f, grad f, g, grad g, multipliers, penalty (what `ALMPhysics.evaluation` calls). |
@@ -74,7 +74,11 @@ ignored by `alm_problem_physics`. Rows:
 
 Divide every row by a positive scale in its units (its bound, or a typical
 size) so all rows are O(1): the penalty is shared, and the tolerances are
-absolute. The templates use `scaled_row(row, scale, base_objective)`.
+absolute. Pass `constraint_scales` to `alm_problem_physics` /
+`evaluate_alm_problem` (or `Stage2JAXSpec` / `stage2_spec_from_simsopt`) to
+scale rows automatically while keeping `constraint_scales` and
+`raw_constraint_values` on the evaluation; for custom hybrid rows, the
+templates use `scaled_row(row, scale, base_objective)`.
 
 ## Evaluators
 

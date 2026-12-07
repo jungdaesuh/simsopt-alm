@@ -21,7 +21,13 @@ from simsopt.geo.curvexyzfourier import CurveXYZFourier
 from simsopt.geo.surfacerzfourier import SurfaceRZFourier
 from simsopt.objectives import SquaredFlux
 
-from simsopt_alm import ALMPhysics, cached_alm_evaluator, signed_constraints
+from simsopt_alm import (
+    ALMPhysics,
+    alm_problem_physics,
+    cached_alm_evaluator,
+    signed_constraints,
+    signed_upper_bound,
+)
 from simsopt_alm.errors import UnusableEvaluation
 from simsopt_alm.adaptive import (
     AdaptiveALMSettings,
@@ -461,6 +467,218 @@ class Stage2JAXEvaluatorTests(unittest.TestCase):
                     max_physics_evals=5,
                 ),
             )
+
+    def test_constraint_scales_normalize_values_grads_hybrid_batch_and_validation(self):
+        bundle = _qa_bundle()
+        x0 = bundle["x0"]
+        spec_raw = bundle["spec"]
+        raw_phys = bundle["physics"]
+        scales = np.array(
+            [0.1, 0.3] + [5.0] * spec_raw.n_basecurves + [5.0] * spec_raw.n_basecurves + [20.0],
+            dtype=float,
+        )
+        spec_scaled, x0_s, names_s = stage2_spec_from_simsopt(
+            bundle["base_curves"],
+            bundle["base_currents"],
+            bundle["surface"],
+            coils=bundle["coils"],
+            length_weight=1.0e-6,
+            flux_definition="quadratic_flux",
+            curvature_threshold=5.0,
+            curvature_temperature=0.05,
+            msc_threshold=5.0,
+            cc_threshold=0.1,
+            cc_temperature=0.005,
+            cs_threshold=0.3,
+            cs_temperature=0.005,
+            total_length_threshold=20.0,
+            constraint_scales=scales,
+        )
+        self.assertEqual(names_s, bundle["names"])
+        np.testing.assert_array_equal(x0_s, x0)
+        self.assertFalse(spec_scaled.constraint_scales.flags.writeable)
+        np.testing.assert_array_equal(spec_scaled.constraint_scales, scales)
+
+        ev_raw = bundle["evaluator"]
+        ev_scaled = Stage2JAXEvaluator(spec_scaled)
+        scaled_phys = ev_scaled(x0)
+
+        self.assertAlmostEqual(scaled_phys.base_value, raw_phys.base_value, places=15)
+        np.testing.assert_allclose(scaled_phys.base_grad, raw_phys.base_grad, rtol=1e-14, atol=1e-15)
+        np.testing.assert_allclose(
+            scaled_phys.constraint_values,
+            raw_phys.constraint_values / scales,
+            rtol=1e-14,
+            atol=1e-15,
+        )
+        for i, scale in enumerate(scales):
+            np.testing.assert_allclose(
+                scaled_phys.constraint_grads[i],
+                raw_phys.constraint_grads[i] / scale,
+                rtol=1e-13,
+                atol=1e-14,
+            )
+
+        raw_hard = raw_phys.extras["hard_signed_constraint_values"]
+        np.testing.assert_allclose(
+            scaled_phys.extras["hard_signed_constraint_values"],
+            raw_hard / scales,
+            rtol=1e-14,
+            atol=1e-15,
+        )
+        np.testing.assert_allclose(
+            scaled_phys.extras["feasibility_values"],
+            np.maximum(raw_hard / scales, 0.0),
+            rtol=1e-14,
+            atol=1e-15,
+        )
+        np.testing.assert_array_equal(scaled_phys.extras["constraint_scales"], scales)
+        np.testing.assert_allclose(
+            scaled_phys.extras["raw_constraint_values"],
+            raw_phys.constraint_values,
+            rtol=1e-14,
+            atol=1e-15,
+        )
+        np.testing.assert_allclose(
+            scaled_phys.extras["raw_hard_signed_constraint_values"],
+            raw_hard,
+            rtol=1e-14,
+            atol=1e-15,
+        )
+        np.testing.assert_allclose(
+            scaled_phys.extras["raw_hard_violation_values"],
+            np.maximum(raw_hard, 0.0),
+            rtol=1e-14,
+            atol=1e-15,
+        )
+        np.testing.assert_allclose(
+            scaled_phys.extras["raw_dual_update_values"],
+            raw_hard,
+            rtol=1e-14,
+            atol=1e-15,
+        )
+        np.testing.assert_allclose(
+            scaled_phys.extras["raw_hard_dual_update_values"],
+            raw_hard,
+            rtol=1e-14,
+            atol=1e-15,
+        )
+
+        # Cross-check against CPU alm_problem_physics(..., constraint_scales=scales).
+        total_len = sum(bundle["lengths"])
+        jf = bundle["flux"] + 1.0e-6 * total_len
+        ineqs = [
+            lambda obj: signed_constraints.smooth_min_curve_curve_signed_constraint(
+                bundle["curves"], 0.1, 0.005, obj
+            ),
+            lambda obj: signed_constraints.smooth_min_curve_surface_signed_constraint(
+                bundle["curves"], bundle["surface"], 0.3, 0.005, obj
+            ),
+            *[
+                (lambda obj, c=c: signed_constraints.smooth_max_curvature_signed_constraint(
+                    c, 5.0, 0.05, obj
+                ))
+                for c in bundle["base_curves"]
+            ],
+            *[
+                (lambda obj, c=c: signed_upper_bound(MeanSquaredCurvature(c), 5.0, obj))
+                for c in bundle["base_curves"]
+            ],
+            lambda obj: signed_upper_bound(total_len, 20.0, obj),
+        ]
+        cpu_phys = alm_problem_physics(
+            jf.x.copy(), jf, ineqs, constraint_scales=scales
+        )
+        np.testing.assert_allclose(
+            scaled_phys.constraint_values,
+            cpu_phys.constraint_values,
+            rtol=1e-11,
+            atol=1e-12,
+        )
+
+        # Batch evaluation and batched on-device adaptive ALM honor constraint_scales.
+        starts = np.stack([x0, x0 * 1.002])
+        raw_batch = ev_raw.evaluate_batch(starts)
+        scaled_batch = ev_scaled.evaluate_batch(starts)
+        np.testing.assert_allclose(
+            scaled_batch["constraint_values"],
+            raw_batch["constraint_values"] / scales[None, :],
+            rtol=1e-14,
+            atol=1e-15,
+        )
+        np.testing.assert_allclose(
+            scaled_batch["hard_constraint_values"],
+            raw_batch["hard_constraint_values"] / scales[None, :],
+            rtol=1e-14,
+            atol=1e-15,
+        )
+        np.testing.assert_allclose(
+            scaled_batch["constraint_grads"],
+            raw_batch["constraint_grads"] / scales[None, :, None],
+            rtol=1e-13,
+            atol=1e-14,
+        )
+        np.testing.assert_array_equal(scaled_batch["constraint_scales"], scales)
+        np.testing.assert_allclose(
+            scaled_batch["raw_constraint_values"],
+            raw_batch["constraint_values"],
+            rtol=1e-14,
+            atol=1e-15,
+        )
+
+        solved = ev_scaled.solve_batch_adaptive_alm(starts, max_outer=1, inner_steps=2)
+        self.assertTrue(np.all(np.isfinite(solved["constraint_values"])))
+        np.testing.assert_allclose(
+            solved["constraint_values"],
+            ev_raw.evaluate_batch(solved["x"])["constraint_values"] / scales[None, :],
+            rtol=1e-13,
+            atol=1e-14,
+        )
+
+        # Zero-constraint spec accepts empty constraint_scales.
+        zero_spec = replace(
+            spec_raw,
+            cc_threshold=None,
+            cs_threshold=None,
+            curvature_threshold=None,
+            msc_threshold=None,
+            total_length_threshold=None,
+            constraint_scales=np.zeros(0),
+        )
+        zero_phys = Stage2JAXEvaluator(zero_spec)(x0)
+        self.assertEqual(zero_phys.constraint_values.shape, (0,))
+        self.assertEqual(zero_phys.extras["constraint_scales"].shape, (0,))
+
+        # Hostile constraint_scales rejected loudly (including JAX non-real dtypes).
+        for bad in (
+            np.ones(spec_raw.n_constraints, dtype=bool),
+            jnp.ones(spec_raw.n_constraints, dtype=jnp.bool_),
+            jnp.ones(spec_raw.n_constraints, dtype=jnp.complex64),
+            np.zeros(spec_raw.n_constraints),
+            -scales,
+            np.concatenate([scales[:1], [np.nan], scales[2:]]),
+            np.concatenate([scales[:1], [np.inf], scales[2:]]),
+            scales[:-1],
+            scales[None, :],
+            "invalid",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    replace(spec_raw, constraint_scales=bad)
+        for bad_jax in (
+            jnp.ones(len(ineqs), dtype=jnp.bool_),
+            jnp.ones(len(ineqs), dtype=jnp.complex64),
+        ):
+            with self.subTest(bad_jax=bad_jax.dtype):
+                with self.assertRaises(ValueError):
+                    alm_problem_physics(jf.x.copy(), jf, ineqs, constraint_scales=bad_jax)
+        for bad_jax_empty in (
+            jnp.empty((0,), dtype=jnp.bool_),
+            jnp.empty((0,), dtype=jnp.complex64),
+        ):
+            with self.subTest(bad_jax_empty=bad_jax_empty.dtype):
+                with self.assertRaises(ValueError):
+                    alm_problem_physics(jf.x.copy(), jf, (), constraint_scales=bad_jax_empty)
 
 
 if __name__ == "__main__":

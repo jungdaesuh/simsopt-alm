@@ -103,16 +103,21 @@ Jls = [CurveLength(c) for c in base_curves]
 JF = Jf + LENGTH_WEIGHT * sum(Jls)
 
 # One row per constraint: row(JF) -> (signed value, gradient, ...).
+# Scale each row by its positive threshold so mixed units (meters vs 1/meters
+# vs 1/meters^2) enter the shared augmented-Lagrangian penalty at O(1).
 constraint_names = ["coil_coil_distance", "coil_surface_distance"]
+constraint_scales = [CC_THRESHOLD, CS_THRESHOLD]
 inequalities = [
     partial(smooth_min_curve_curve_signed_constraint, curves, CC_THRESHOLD, DISTANCE_TEMPERATURE),
     partial(smooth_min_curve_surface_signed_constraint, curves, s, CS_THRESHOLD, DISTANCE_TEMPERATURE),
 ]
 for i, c in enumerate(base_curves):
     constraint_names.append(f"max_curvature_{i}")
+    constraint_scales.append(CURVATURE_THRESHOLD)
     inequalities.append(partial(smooth_max_curvature_signed_constraint, c, CURVATURE_THRESHOLD, CURVATURE_TEMPERATURE))
 for i, c in enumerate(base_curves):
     constraint_names.append(f"mean_squared_curvature_{i}")
+    constraint_scales.append(MSC_THRESHOLD)
     inequalities.append(partial(signed_upper_bound, MeanSquaredCurvature(c), MSC_THRESHOLD))
 
 
@@ -120,8 +125,14 @@ for i, c in enumerate(base_curves):
 # penalty. The physics (Jf, the constraint rows and their gradients) depends only
 # on the coils, so the evaluator reuses it and recomputes only the augmented terms,
 # bit for bit. It reads nothing else that changes, so its cache never needs clearing.
-evaluate_problem = cached_alm_evaluator(partial(alm_problem_physics, base_objective=JF,
-                                                inequalities=inequalities))
+evaluate_problem = cached_alm_evaluator(
+    partial(
+        alm_problem_physics,
+        base_objective=JF,
+        inequalities=inequalities,
+        constraint_scales=constraint_scales,
+    )
+)
 
 
 def report(label, objective, max_violation, constraint_values):
