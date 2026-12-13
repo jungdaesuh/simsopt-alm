@@ -404,6 +404,7 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
         # grown_trust_radius, the one trust-radius growth rule.
         # +152 attempts: dof_scale coordinates, the absolute trust box and
         # capped trust-radius growth.
+        # loop/measurement.py (new, 369): the opt-in measure_alm_state facade.
         budgets = {
             "_src/alm_math.py": 747,
             "_src/checkpoint/boundary.py": 288,
@@ -411,6 +412,7 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
             "_src/checkpoint/snapshot.py": 408,
             "_src/inner/attempts.py": 983,
             "_src/loop/history.py": 652,
+            "_src/loop/measurement.py": 369,
             "_src/loop/outer.py": 1723,
             "_src/policy/decisions.py": 90,
             "_src/policy/default.py": 383,
@@ -448,15 +450,20 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
     def test_alm_core_package_line_budget(self):
         # The core package: math, settings, shared state, loop, continuation
         # vocabulary, default policy, hybrid rules, inner solve, boundaries
-        # and problem API: every implementation module but the opt-in history
-        # and checkpoint plugins (and the package __init__ docstrings).
+        # and problem API: every implementation module but the opt-in history,
+        # measurement and checkpoint plugins (and the package __init__ docstrings).
         # The 0.2.0 behavior fixes: 5387 -> 5579 (the module budgets).
         # +29 scalar arithmetic; +65 accepted-inner incumbent retention and row metadata.
         # +8 rejection checks and pre-restore resume validation.
         # +56 settings: the trust-radius ceiling and multiplier decay damping.
         # +152 attempts: dof_scale coordinates and capped trust-radius growth.
         # +30 outer: damped multiplier decreases and the dof_scale keyword.
-        plugins = {"_src/loop/history.py", "_src/checkpoint/snapshot.py", "_src/checkpoint/codec.py"}
+        plugins = {
+            "_src/loop/history.py",
+            "_src/loop/measurement.py",
+            "_src/checkpoint/snapshot.py",
+            "_src/checkpoint/codec.py",
+        }
         core_files = [filename for filename in LIBRARY_MODULE_FILES if filename not in plugins]
         self.assertEqual(len(core_files), len(LIBRARY_MODULE_FILES) - len(plugins))
         line_count = sum(
