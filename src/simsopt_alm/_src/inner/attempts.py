@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from numbers import Integral
 from types import SimpleNamespace
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.optimize import minimize
@@ -97,6 +97,9 @@ class ALMInnerAttemptRequest:
     continuation_policy: ALMContinuationPolicy = DEFAULT_CONTINUATION_POLICY
     # Observe usable L-BFGS-B accepted iterates, never line-search trials.
     on_accepted_iterate: Optional[Callable[[np.ndarray, dict, float], None]] = None
+    # Per-coordinate scale of the geometric trust box (None: raw coordinates
+    # and the relative box).
+    dof_scale: Optional[np.ndarray] = None
 
 @dataclass(frozen=True)
 class ALMInnerAttemptResult:
@@ -361,6 +364,142 @@ def _candidate_is_acceptable(
 # SciPy's L-BFGS-B ``gtol`` when the options carry none.
 _LBFGSB_DEFAULT_GTOL = 1.0e-5
 
+def _checked_dof_scale(dof_scale, size: int) -> Optional[np.ndarray]:
+    """``dof_scale`` as an owned float vector of ``size`` finite positive
+    entries, or None (raw coordinates)."""
+    if dof_scale is None:
+        return None
+    scale = np.array(dof_scale, dtype=float).reshape(-1)
+    if scale.shape != (size,):
+        raise ValueError("ALM dof_scale must match the iterate shape.")
+    if not np.all(np.isfinite(scale) & (scale > 0.0)):
+        raise ValueError("ALM dof_scale entries must be finite and positive.")
+    scale.setflags(write=False)
+    return scale
+
+def _trust_step_extent(step: np.ndarray, dof_scale: Optional[np.ndarray]) -> float:
+    """A step's size in trust-radius units: its 2-norm with raw coordinates,
+    and with a ``dof_scale`` the largest ``|step_i| / s_i``, the fraction of
+    the scaled box (half-width radius in every coordinate) it used."""
+    if dof_scale is None:
+        return float(np.linalg.norm(step))
+    return float(np.max(np.abs(step) / dof_scale, initial=0.0))
+
+def _held_by_bounds(
+    x,
+    grad: np.ndarray,
+    base_bounds: Optional[Sequence[Tuple[float, float]]],
+) -> np.ndarray:
+    """Mask of the coordinates where ``x`` equals a base bound exactly and
+    ``grad`` points out of the box there (all False without bounds)."""
+    x_array = np.asarray(x, dtype=float).reshape(-1)
+    if base_bounds is None:
+        return np.zeros(x_array.shape, dtype=bool)
+    lower, upper = np.asarray(base_bounds, dtype=float).T
+    return ((x_array == upper) & (grad < 0.0)) | ((x_array == lower) & (grad > 0.0))
+
+@dataclass(frozen=True)
+class _InnerCoordinates:
+    """The coordinates one L-BFGS-B attempt iterates in.
+
+    With a ``scale`` they are ``y = (x - origin) / scale``: L-BFGS-B sees the
+    gradient ``scale * grad_x`` and the bounds mapped the same way, so its
+    identity initial Hessian is the metric ``diag(1 / scale**2)`` in x. The
+    origin is the attempt's start, so ``y = 0`` maps back to it bitwise.
+    Its ``gtol`` stays a raw-gradient tolerance (:meth:`options`). Without a
+    ``scale`` they are x itself. :meth:`for_attempt` sizes the scale.
+    """
+
+    origin: np.ndarray
+    scale: Optional[np.ndarray]
+
+    @classmethod
+    def for_attempt(
+        cls,
+        origin: np.ndarray,
+        dof_scale: Optional[np.ndarray],
+        start_grad,
+        movable: np.ndarray,
+        radius: Optional[float],
+    ) -> "_InnerCoordinates":
+        """Coordinates whose first L-BFGS-B step spans the trust box.
+
+        L-BFGS-B's first step is ``-grad`` in its own coordinates (identity
+        initial Hessian, unit step on a boxed problem), so with ``y = (x -
+        origin) / dof_scale`` it moves ``|dof_scale * grad_x|``, which nothing
+        ties to the box: at tiny scales a minute step whose decrease looks like
+        convergence. The scale is therefore ``k * dof_scale`` with ``k**2 =
+        radius / max |dof_scale * start_grad|`` over the ``movable``
+        coordinates (radius None: one scaled unit), so that step's largest
+        component is the box half-width ``radius`` in ``dof_scale`` units; the
+        box itself is set in x. A stationary start keeps ``dof_scale``. No
+        ``dof_scale``: raw x.
+        """
+        if dof_scale is None:
+            return cls(origin=origin, scale=None)
+        scaled_grad = dof_scale * np.asarray(start_grad, dtype=float).reshape(-1)
+        largest = float(np.max(np.abs(scaled_grad[movable]), initial=0.0))
+        if largest == 0.0:
+            return cls(origin=origin, scale=dof_scale)
+        step_unit = 1.0 if radius is None else float(radius)
+        return cls(origin=origin, scale=dof_scale * np.sqrt(step_unit / largest))
+
+    def start(self) -> np.ndarray:
+        if self.scale is None:
+            return self.origin.copy()
+        return np.zeros_like(self.origin)
+
+    def to_x(self, y) -> np.ndarray:
+        y_array = np.asarray(y, dtype=float)
+        if self.scale is None:
+            return y_array.copy()
+        return self.origin + self.scale * y_array
+
+    def bounds(self, x_bounds):
+        """``(lower, upper)`` pairs in these coordinates (None: no bounds)."""
+        if self.scale is None or x_bounds is None:
+            return x_bounds
+        lower, upper = np.asarray(x_bounds, dtype=float).T
+        return list(
+            zip(
+                ((lower - self.origin) / self.scale).tolist(),
+                ((upper - self.origin) / self.scale).tolist(),
+            )
+        )
+
+    def objective(self, fun_x: Callable[[np.ndarray], tuple]):
+        if self.scale is None:
+            return fun_x
+
+        def fun_y(y):
+            total, grad_x = fun_x(self.to_x(y))
+            return total, self.scale * np.asarray(grad_x, dtype=float)
+
+        return fun_y
+
+    def callback(self, callback_x: Callable[[np.ndarray], None]):
+        if self.scale is None:
+            return callback_x
+        return lambda y: callback_x(self.to_x(y))
+
+    def options(self, x_options: Mapping[str, object]) -> Mapping[str, object]:
+        """L-BFGS-B ``options`` whose convergence test is on the raw gradient.
+        ``gtol`` (absent: SciPy's default) is a raw projected-gradient
+        tolerance; L-BFGS-B tests ``max_i |proj (scale * grad_x)_i|``, so it
+        gets ``gtol * min(scale)``: a stop on that test leaves every free
+        coordinate with ``|grad_x_i| <= gtol``. ``ftol`` becomes 0: a small
+        per-iteration decrease measures the scaled metric's conditioning, not
+        raw stationarity. ``maxiter``/``maxfun`` still bound the work.
+        """
+        if self.scale is None:
+            return x_options
+        return {
+            **x_options,
+            "gtol": float(x_options.get("gtol", _LBFGSB_DEFAULT_GTOL))
+            * float(np.min(self.scale)),
+            "ftol": 0.0,
+        }
+
 def _inner_stop(result, x, grad, gtol: float, base_bounds) -> Optional[str]:
     """The stationarity test an L-BFGS-B attempt's reported success passed at
     ``x``: raw stationarity when every component of the gradient's unit
@@ -563,6 +702,7 @@ def _build_box_bounds(
     center: np.ndarray,
     trust_radius: Optional[float],
     base_bounds=None,
+    dof_scale: Optional[np.ndarray] = None,
 ):
     center_array = np.asarray(center, dtype=float)
     normalized_base_bounds = _normalize_base_bounds(
@@ -574,7 +714,9 @@ def _build_box_bounds(
         return normalized_base_bounds
     # This is a lightweight trust-region proxy implemented with L-BFGS-B bounds:
     # each continuation centers a symmetric box around the current iterate.
-    widths = checked_trust_radius * np.maximum(1.0, np.abs(center_array))
+    widths = checked_trust_radius * (
+        np.maximum(1.0, np.abs(center_array)) if dof_scale is None else dof_scale
+    )
     trust_bounds = [
         (float(value - width), float(value + width))
         for value, width in zip(center_array, widths)
@@ -583,6 +725,10 @@ def _build_box_bounds(
 
 def _run_alm_inner_attempts(request: ALMInnerAttemptRequest) -> ALMInnerAttemptResult:
     evaluator = _ALMInnerAttemptEvaluator(request)
+    dof_scale = _checked_dof_scale(request.dof_scale, request.x.size)
+    origin = np.asarray(request.x, dtype=float).copy()
+    start_grad = np.asarray(request.current_eval["grad"], dtype=float).reshape(-1)
+    movable = ~_held_by_bounds(origin, start_grad, request.base_bounds)
     accepted_result = None
     accepted_eval = None
     accepted_x = None
@@ -662,6 +808,10 @@ def _run_alm_inner_attempts(request: ALMInnerAttemptRequest) -> ALMInnerAttemptR
             request.x,
             attempt_radius,
             base_bounds=request.base_bounds,
+            dof_scale=dof_scale,
+        )
+        coordinates = _InnerCoordinates.for_attempt(
+            origin, dof_scale, start_grad, movable, attempt_radius
         )
         last_inner_options = dict(inner_attempt_options)
         last_inner_profile = plan.profile
@@ -669,15 +819,15 @@ def _run_alm_inner_attempts(request: ALMInnerAttemptRequest) -> ALMInnerAttemptR
         evaluator.attempt_iterations = 0
         try:
             result = minimize(
-                evaluator.fun,
-                request.x,
+                coordinates.objective(evaluator.fun),
+                coordinates.start(),
                 jac=True,
                 method="L-BFGS-B",
-                bounds=attempt_bounds,
-                callback=evaluator.callback,
-                options=inner_attempt_options,
+                bounds=coordinates.bounds(attempt_bounds),
+                callback=coordinates.callback(evaluator.callback),
+                options=coordinates.options(inner_attempt_options),
             )
-            candidate_x = np.asarray(result.x, dtype=float).copy()
+            candidate_x = coordinates.to_x(result.x)
             candidate_eval = evaluator.evaluation_at(candidate_x)
             stopped_at_kkt_gate = False
         except _EarlyStopInnerSolve as early_stop:
@@ -750,8 +900,10 @@ def _run_alm_inner_attempts(request: ALMInnerAttemptRequest) -> ALMInnerAttemptR
             if attempt_radius is not None:
                 # Only a step within the slack that used half the box grows it.
                 trust_radius = float(attempt_radius)
-                if within_slack and moved_norm >= 0.5 * trust_radius:
-                    trust_radius *= float(request.settings.trust_radius_grow)
+                if within_slack and _trust_step_extent(
+                    candidate_x - request.x, dof_scale
+                ) >= 0.5 * trust_radius:
+                    trust_radius = request.settings.grown_trust_radius(trust_radius)
             break
         if infeasible_inner_stall:
             retry_radius = request.continuation_policy.retry_stalled_trial(

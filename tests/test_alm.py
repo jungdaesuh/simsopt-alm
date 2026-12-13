@@ -402,12 +402,14 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
         # +5 outer, +3 evaluation: rejection checks and pre-restore cap checks.
         # +56 settings: the trust-radius ceiling, multiplier decay damping and
         # grown_trust_radius, the one trust-radius growth rule.
+        # +152 attempts: dof_scale coordinates, the absolute trust box and
+        # capped trust-radius growth.
         budgets = {
             "_src/alm_math.py": 747,
             "_src/checkpoint/boundary.py": 288,
             "_src/checkpoint/codec.py": 200,
             "_src/checkpoint/snapshot.py": 408,
-            "_src/inner/attempts.py": 831,
+            "_src/inner/attempts.py": 983,
             "_src/loop/history.py": 652,
             "_src/loop/outer.py": 1723,
             "_src/policy/decisions.py": 90,
@@ -451,6 +453,7 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
         # +29 scalar arithmetic; +65 accepted-inner incumbent retention and row metadata.
         # +8 rejection checks and pre-restore resume validation.
         # +56 settings: the trust-radius ceiling and multiplier decay damping.
+        # +152 attempts: dof_scale coordinates and capped trust-radius growth.
         plugins = {"_src/loop/history.py", "_src/checkpoint/snapshot.py", "_src/checkpoint/codec.py"}
         core_files = [filename for filename in LIBRARY_MODULE_FILES if filename not in plugins]
         self.assertEqual(len(core_files), len(LIBRARY_MODULE_FILES) - len(plugins))
@@ -460,8 +463,8 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
         )
         self.assertLessEqual(
             line_count,
-            5737,
-            f"the core package has {line_count} lines; budget is 5737",
+            5889,
+            f"the core package has {line_count} lines; budget is 5889",
         )
 
 

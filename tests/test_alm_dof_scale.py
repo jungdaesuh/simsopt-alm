@@ -1,0 +1,381 @@
+"""The inner attempts' scaled coordinates and the trust-radius ceiling.
+
+With a ``dof_scale`` an L-BFGS-B attempt iterates in ``y = (x - origin) /
+scale``, a box of absolute half-width ``radius * dof_scale_i`` and a first step
+sized to span it; trust growth measures the step in the same scaled units. The
+helpers are private, so these tests import them directly.
+
+The loop-level case runs through the public ``minimize_alm`` without a
+``dof_scale``: it checks that ``trust_radius_max`` caps the growth the solver
+already performs, and that passing ``None`` changes nothing.
+"""
+
+import unittest
+
+import numpy as np
+
+from simsopt_alm import (
+    ALMPhysics,
+    ALMSettings,
+    cached_alm_evaluator,
+    minimize_alm,
+)
+from simsopt_alm._src.inner.attempts import (
+    _InnerCoordinates,
+    _build_box_bounds,
+    _checked_dof_scale,
+    _held_by_bounds,
+    _trust_step_extent,
+)
+from simsopt_alm.history import ALMHistoryRecorder
+
+TARGET = np.array([3.0, -2.0, 0.5])
+CURVATURE = np.array([1.0, 100.0, 1.0e4])
+
+
+def _quadratic(x):
+    delta = np.asarray(x, dtype=float) - TARGET
+    return 0.5 * float(np.sum(CURVATURE * delta**2)), CURVATURE * delta
+
+
+def _linear(gradient):
+    return lambda x: (float(np.dot(gradient, x)), np.asarray(gradient, dtype=float))
+
+
+class AlmDofScaleFiniteDifferenceTests(unittest.TestCase):
+    def test_scaled_gradient_matches_central_differences(self):
+        origin = np.array([0.3, -0.7, 1.1])
+        scale = np.array([2.0, 1.0e-3, 5.0e-5])
+        y = np.array([0.4, -3.0, 25.0])
+        scaled_objective = _InnerCoordinates(origin=origin, scale=scale).objective(
+            _quadratic
+        )
+        _total, scaled_gradient = scaled_objective(y)
+        scaled_gradient = np.asarray(scaled_gradient, dtype=float)
+
+        # Measured max relative errors at steps 0.1, 0.01 and 0.001 are
+        # 7.1e-12, 1.9e-10 and 1.4e-9: round-off grows as 1 / step, as the
+        # quadratic's central difference is otherwise exact. 1e-8 is one
+        # decade above the measured floor.
+        for step in (0.1, 0.01, 0.001):
+            with self.subTest(step=step):
+                finite_difference = np.empty(3)
+                for index in range(3):
+                    offset = np.zeros(3)
+                    offset[index] = step
+                    upper_total = scaled_objective(y + offset)[0]
+                    lower_total = scaled_objective(y - offset)[0]
+                    finite_difference[index] = (upper_total - lower_total) / (2.0 * step)
+                relative_error = np.abs(finite_difference - scaled_gradient) / np.abs(
+                    scaled_gradient
+                )
+                self.assertLessEqual(float(np.max(relative_error)), 1.0e-8)
+
+
+class AlmDofScaleCoordinateTests(unittest.TestCase):
+    def test_start_maps_back_to_the_origin_bitwise(self):
+        origin = np.array([0.3, -0.7, 1.1])
+        scale = np.array([2.0, 1.0e-3, 5.0e-5])
+        coordinates = _InnerCoordinates(origin=origin, scale=scale)
+        self.assertTrue(np.array_equal(coordinates.to_x(coordinates.start()), origin))
+
+    def test_bounds_map_to_the_scaled_coordinates_and_back(self):
+        origin = np.array([0.5, -1.0, 0.3])
+        scale = np.array([2.0, 0.25, 4.0])
+        coordinates = _InnerCoordinates(origin=origin, scale=scale)
+        x_bounds = [(-1.0, 1.0), (-np.inf, 4.0), (0.3, 0.3)]
+
+        y_bounds = coordinates.bounds(x_bounds)
+
+        self.assertEqual(
+            y_bounds, [(-0.75, 0.25), (-np.inf, 20.0), (0.0, 0.0)]
+        )
+        back_mapped = [
+            (
+                float(origin[index] + scale[index] * y_bounds[index][0]),
+                float(origin[index] + scale[index] * y_bounds[index][1]),
+            )
+            for index in range(3)
+        ]
+        self.assertEqual(back_mapped, x_bounds)
+
+    def test_raw_coordinates_are_the_identity(self):
+        origin = np.array([0.3, -0.7, 1.1])
+        coordinates = _InnerCoordinates(origin=origin, scale=None)
+        objective = _linear(np.array([1.0, 2.0, 3.0]))
+
+        def callback(_x):
+            return None
+
+        def bounds(x_bounds):
+            return x_bounds
+
+        def options(x_options):
+            return x_options
+
+        self.assertIs(coordinates.objective(objective), objective)
+        self.assertIs(coordinates.callback(callback), callback)
+        self.assertIs(coordinates.options(options), options)
+        self.assertIs(coordinates.bounds(bounds), bounds)
+        self.assertTrue(np.array_equal(coordinates.start(), origin))
+
+    def test_gtol_is_a_raw_gradient_tolerance_and_ftol_is_off(self):
+        scale = np.array([1.0e-8, 3.0e-6, 2.0e-4])
+        coordinates = _InnerCoordinates(origin=np.zeros(3), scale=scale)
+        options = coordinates.options({"gtol": 1.0e-4, "ftol": 1.0e-11, "maxiter": 7})
+
+        self.assertEqual(options["gtol"], 1.0e-4 * 1.0e-8)
+        self.assertEqual(options["ftol"], 0.0)
+        self.assertEqual(options["maxiter"], 7)
+
+    def test_first_step_spans_the_box(self):
+        dof_scale = np.array([1.0e-8, 1.0e-6, 1.0e-4])
+        start_grad = np.array([3.0, -40.0, 0.2])
+        # A zero origin keeps this check clear of the cancellation in
+        # to_x(y) - origin at these steps (about 1e-10 in the largest
+        # coordinate's scaled units for an origin near 1).
+        origin = np.zeros(3)
+        radius = 0.7
+        coordinates = _InnerCoordinates.for_attempt(
+            origin,
+            dof_scale,
+            start_grad,
+            np.ones(3, dtype=bool),
+            radius,
+        )
+
+        # L-BFGS-B's first step is -grad in its own coordinates; that
+        # gradient is scale * start_grad.
+        step = coordinates.to_x(-coordinates.scale * start_grad) - origin
+        extent = np.max(np.abs(step) / dof_scale)
+
+        self.assertAlmostEqual(float(extent), radius, places=12)
+
+    def test_a_coordinate_held_by_its_bound_does_not_size_the_step(self):
+        dof_scale = np.array([1.0, 1.0])
+        start_grad = np.array([100.0, 1.0])
+        coordinates = _InnerCoordinates.for_attempt(
+            np.zeros(2),
+            dof_scale,
+            start_grad,
+            np.array([False, True]),
+            1.0,
+        )
+
+        self.assertTrue(np.array_equal(coordinates.scale, dof_scale))
+
+    def test_a_stationary_start_keeps_dof_scale(self):
+        dof_scale = np.array([2.0, 3.0])
+        coordinates = _InnerCoordinates.for_attempt(
+            np.zeros(2),
+            dof_scale,
+            np.zeros(2),
+            np.ones(2, dtype=bool),
+            0.5,
+        )
+
+        self.assertIs(coordinates.scale, dof_scale)
+
+
+class AlmDofScaleBoxAndExtentTests(unittest.TestCase):
+    def test_scaled_box_half_width_is_radius_times_the_scale(self):
+        center = np.array([5.0, -0.2, 0.0])
+        scale = np.array([1.0e-3, 0.5, 2.0])
+        radius = 0.4
+
+        bounds = _build_box_bounds(center, radius, dof_scale=scale)
+
+        expected = [
+            (float(value - width), float(value + width))
+            for value, width in zip(center, radius * scale)
+        ]
+        self.assertEqual(bounds, expected)
+
+    def test_relative_box_is_unchanged_without_a_scale(self):
+        bounds = _build_box_bounds(np.array([5.0, -0.2]), 0.1)
+
+        np.testing.assert_allclose(
+            np.asarray(bounds, dtype=float),
+            np.array([[4.5, 5.5], [-0.3, -0.1]]),
+            rtol=0.0,
+            atol=1.0e-15,
+        )
+
+    def test_step_extent_is_the_largest_box_fraction(self):
+        scale = np.array([1.0, 0.01])
+
+        self.assertEqual(_trust_step_extent(np.array([0.5, 0.004]), scale), 0.5)
+        self.assertEqual(_trust_step_extent(np.array([0.1, 0.004]), scale), 0.4)
+        self.assertEqual(_trust_step_extent(np.array([3.0, 4.0]), None), 5.0)
+
+
+class AlmDofScaleCheckedScaleTests(unittest.TestCase):
+    def test_none_stays_none(self):
+        self.assertIsNone(_checked_dof_scale(None, 3))
+
+    def test_returns_an_owned_read_only_vector(self):
+        source = np.array([1.0, 2.0, 3.0])
+        scale = _checked_dof_scale(source, 3)
+
+        self.assertFalse(scale.flags.writeable)
+        self.assertFalse(np.shares_memory(scale, source))
+        source[0] = 99.0
+        self.assertEqual(list(scale), [1.0, 2.0, 3.0])
+
+    def test_rejects_invalid_entries_and_the_wrong_length(self):
+        for bad in (0.0, -1.0, float("nan"), float("inf")):
+            with self.subTest(value=bad):
+                with self.assertRaises(ValueError) as caught:
+                    _checked_dof_scale(np.array([1.0, bad, 2.0]), 3)
+                self.assertEqual(
+                    str(caught.exception),
+                    "ALM dof_scale entries must be finite and positive.",
+                )
+        with self.assertRaises(ValueError) as caught:
+            _checked_dof_scale(np.array([1.0, 2.0]), 3)
+        self.assertEqual(
+            str(caught.exception), "ALM dof_scale must match the iterate shape."
+        )
+
+
+class AlmDofScaleHeldByBoundsTests(unittest.TestCase):
+    _BOUNDS = [(-1.0, 1.0), (0.0, 2.0), (-2.0, -1.0)]
+
+    def test_without_bounds_every_coordinate_is_free(self):
+        mask = _held_by_bounds(np.array([1.0, 0.0, -2.0]), np.array([-1.0, 1.0, 1.0]), None)
+
+        self.assertFalse(np.any(mask))
+
+    def test_a_bound_coordinate_with_an_outward_gradient_is_held(self):
+        mask = _held_by_bounds(
+            np.array([1.0, 0.0, -2.0]), np.array([-1.0, 1.0, 1.0]), self._BOUNDS
+        )
+
+        self.assertEqual(list(mask), [True, True, True])
+
+    def test_a_bound_coordinate_with_an_inward_gradient_is_free(self):
+        mask = _held_by_bounds(
+            np.array([1.0, 0.0, -2.0]), np.array([1.0, -1.0, -1.0]), self._BOUNDS
+        )
+
+        self.assertFalse(np.any(mask))
+
+    def test_interior_coordinates_are_free(self):
+        mask = _held_by_bounds(
+            np.array([0.0, 1.0, -1.5]), np.array([-1.0, 1.0, 1.0]), self._BOUNDS
+        )
+
+        self.assertFalse(np.any(mask))
+
+
+class AlmDofScalePropertyTests(unittest.TestCase):
+    def test_bounds_round_trip_keeps_the_point_inside_the_x_bounds(self):
+        rng = np.random.default_rng(2026)
+        for _ in range(500):
+            origin = rng.uniform(-5.0, 5.0, size=3)
+            scale = 10.0 ** rng.uniform(-8.0, 2.0, size=3)
+            coordinates = _InnerCoordinates(origin=origin, scale=scale)
+            lower = rng.uniform(-10.0, 0.0, size=3)
+            upper = lower + 10.0 ** rng.uniform(-3.0, 1.0, size=3)
+            x_bounds = list(zip(lower.tolist(), upper.tolist()))
+            y_lower, y_upper = np.asarray(coordinates.bounds(x_bounds), dtype=float).T
+            fraction = rng.random(3)
+            y = y_lower + fraction * (y_upper - y_lower)
+
+            x = coordinates.to_x(y)
+
+            tolerance = 1.0e-12 * np.maximum(1.0, np.abs(np.concatenate((lower, upper))))
+            self.assertTrue(np.all(x >= lower - tolerance[:3]))
+            self.assertTrue(np.all(x <= upper + tolerance[3:]))
+            self.assertTrue(np.array_equal(coordinates.to_x(coordinates.start()), origin))
+
+    def test_first_step_extent_in_scaled_units_is_the_radius(self):
+        rng = np.random.default_rng(2026)
+        for _ in range(500):
+            origin = rng.uniform(-5.0, 5.0, size=3)
+            dof_scale = 10.0 ** rng.uniform(-8.0, 2.0, size=3)
+            start_grad = rng.normal(size=3)
+            movable = rng.random(3) < 0.6
+            if not np.any(movable):
+                movable[int(rng.integers(0, 3))] = True
+            radius = float(10.0 ** rng.uniform(-3.0, 2.0))
+            coordinates = _InnerCoordinates.for_attempt(
+                origin, dof_scale, start_grad, movable, radius
+            )
+
+            # The x image of the first y step, computed without the
+            # cancellation of to_x(y) - origin (about 1e-6 relative at
+            # scale 1e-8, beyond this test's 1e-12).
+            step = -coordinates.scale * (coordinates.scale * start_grad)
+            extent = float(np.max(np.abs(step[movable]) / dof_scale[movable]))
+
+            self.assertAlmostEqual(extent / radius, 1.0, delta=1.0e-12)
+
+    def test_raw_step_extent_is_the_plain_norm_bitwise(self):
+        rng = np.random.default_rng(2026)
+        for _ in range(500):
+            step = rng.normal(size=3)
+            self.assertEqual(
+                _trust_step_extent(step, None), float(np.linalg.norm(step))
+            )
+
+
+_LOOP_TARGET = np.array([1.0, -1.0, 2.0])
+
+
+def _loop_physics(x):
+    delta = np.asarray(x, dtype=float) - _LOOP_TARGET
+    return ALMPhysics(
+        base_value=0.5 * float(np.dot(delta, delta)),
+        base_grad=delta.copy(),
+        constraint_values=np.array([x[0] - 10.0]),
+        constraint_grads=(np.array([1.0, 0.0, 0.0]),),
+    )
+
+
+def _run_loop_toy(**settings_kwargs):
+    """The loop-level quadratic, with every evaluator x recorded bitwise."""
+    seen = []
+    cached = cached_alm_evaluator(_loop_physics)
+
+    def evaluate_problem(x, multipliers, penalty):
+        seen.append(np.asarray(x, dtype=float).tobytes())
+        return cached(x, multipliers, penalty)
+
+    recorder = ALMHistoryRecorder(None)
+    result = minimize_alm(
+        np.zeros(3),
+        ["inactive"],
+        evaluate_problem,
+        ALMSettings(max_outer_iterations=3, trust_radius_init=0.05, **settings_kwargs),
+        {"maxiter": 50},
+        on_outer_step=recorder.record,
+    )
+    return result, recorder, seen
+
+
+class AlmDofScaleTrustRadiusCapTests(unittest.TestCase):
+    def test_the_cap_binds_and_no_recorded_radius_exceeds_it(self):
+        _result, recorder, _seen = _run_loop_toy(trust_radius_max=0.08)
+        radii = [entry["trust_radius"] for entry in recorder.history()]
+
+        self.assertTrue(radii)
+        self.assertTrue(all(float(radius) <= 0.08 for radius in radii))
+        self.assertTrue(any(float(radius) == 0.08 for radius in radii))
+
+        _uncapped_result, uncapped_recorder, _uncapped_seen = _run_loop_toy(
+            trust_radius_max=None
+        )
+        uncapped_radii = [entry["trust_radius"] for entry in uncapped_recorder.history()]
+        self.assertTrue(any(float(radius) > 0.08 for radius in uncapped_radii))
+
+    def test_explicit_none_matches_an_omitted_maximum_bitwise(self):
+        _result_none, _recorder_none, seen_none = _run_loop_toy(trust_radius_max=None)
+        _result_omitted, _recorder_omitted, seen_omitted = _run_loop_toy()
+
+        self.assertTrue(seen_none)
+        self.assertEqual(seen_none, seen_omitted)
+
+
+if __name__ == "__main__":
+    unittest.main()
