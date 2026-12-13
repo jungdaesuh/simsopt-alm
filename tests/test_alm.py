@@ -434,10 +434,11 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
         # (the penalty stop result moved to _penalty_increase_stop_result).
         # +19 continuation: retain inner incumbents; +5 facade: snapshot hook.
         # +4 facade: validate resumed incumbent caps before state restoration.
+        # +11 minimize_alm: the dof_scale keyword, its docstring and its wiring.
         budgets = (
             ("_src/loop/outer.py", "_run_alm_continuation_step", 257),
             ("_src/loop/outer.py", "_execute_step_decision", 162),
-            ("_src/loop/outer.py", "minimize_alm", 230),
+            ("_src/loop/outer.py", "minimize_alm", 241),
             ("_src/checkpoint/snapshot.py", "ALMTransitionSnapshot", 132),
         )
         for filename, name, budget in budgets:
@@ -454,6 +455,7 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
         # +8 rejection checks and pre-restore resume validation.
         # +56 settings: the trust-radius ceiling and multiplier decay damping.
         # +152 attempts: dof_scale coordinates and capped trust-radius growth.
+        # +30 outer: damped multiplier decreases and the dof_scale keyword.
         plugins = {"_src/loop/history.py", "_src/checkpoint/snapshot.py", "_src/checkpoint/codec.py"}
         core_files = [filename for filename in LIBRARY_MODULE_FILES if filename not in plugins]
         self.assertEqual(len(core_files), len(LIBRARY_MODULE_FILES) - len(plugins))
@@ -463,8 +465,8 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
         )
         self.assertLessEqual(
             line_count,
-            5889,
-            f"the core package has {line_count} lines; budget is 5889",
+            5919,
+            f"the core package has {line_count} lines; budget is 5919",
         )
 
 

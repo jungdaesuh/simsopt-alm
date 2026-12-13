@@ -377,5 +377,266 @@ class AlmDofScaleTrustRadiusCapTests(unittest.TestCase):
         self.assertEqual(seen_none, seen_omitted)
 
 
+class MinimizeWithDofScaleTests(unittest.TestCase):
+    """Run-level checks of ``minimize_alm(dof_scale=...)``: the absolute
+    scaled trust box, the unchanged default trajectory, validation before any
+    evaluation, the inner callback's early stop, base-bound clamping and
+    seeded containment."""
+
+    _INNER_OPTIONS = {
+        "maxiter": 40,
+        "maxcor": 10,
+        "ftol": 1.0e-14,
+        "gtol": 1.0e-10,
+    }
+
+    def _physics(self, x):
+        delta = np.asarray(x, dtype=float) - TARGET
+        return ALMPhysics(
+            base_value=0.5 * float(np.sum(CURVATURE * delta**2)),
+            base_grad=CURVATURE * delta,
+            constraint_values=np.array([x[0] - 10.0]),
+            constraint_grads=(np.array([1.0, 0.0, 0.0]),),
+        )
+
+    def _run(
+        self,
+        start,
+        settings,
+        dof_scale=None,
+        *,
+        omit_scale=False,
+        base_bounds=None,
+        record_events=False,
+    ):
+        seen = []
+        cached = cached_alm_evaluator(self._physics)
+
+        def evaluate_problem(x, multipliers, penalty):
+            seen.append(np.asarray(x, dtype=float).copy())
+            return cached(x, multipliers, penalty)
+
+        events = []
+        recorder = ALMHistoryRecorder(None)
+
+        def record(event):
+            events.append(event)
+            recorder.record(event)
+
+        kwargs = dict(
+            base_bounds=base_bounds,
+            on_outer_step=record if record_events else None,
+        )
+        if not omit_scale:
+            kwargs["dof_scale"] = (
+                None
+                if dof_scale is None
+                else np.asarray(dof_scale, dtype=float)
+            )
+        result = minimize_alm(
+            np.asarray(start, dtype=float),
+            ["inactive"],
+            evaluate_problem,
+            settings,
+            dict(self._INNER_OPTIONS),
+            **kwargs,
+        )
+        return result, seen, events
+
+    def test_every_trial_of_the_first_inner_solve_stays_in_the_scaled_box(self):
+        scale = np.array([0.1, 0.01, 0.001])
+        radius = 2.0
+        settings = ALMSettings(
+            max_outer_iterations=1,
+            max_subproblem_continuations=0,
+            trust_radius_init=radius,
+            trust_radius_max=radius,
+        )
+
+        _result, seen, _events = self._run(
+            np.zeros(3), settings, dof_scale=scale
+        )
+
+        points = np.asarray(seen, dtype=float)
+        self.assertTrue(points.size)
+        self.assertTrue(
+            np.all(np.abs(points) <= radius * scale * (1.0 + 1.0e-12))
+        )
+        self.assertGreater(
+            float(np.max(np.abs(points) / scale)), 0.5 * radius
+        )
+
+    def test_a_scaled_run_reaches_the_minimizer(self):
+        scale = np.array([1.0, 0.1, 0.01])
+        settings = ALMSettings(
+            max_outer_iterations=3,
+            trust_radius_init=1.0,
+            trust_radius_max=50.0,
+        )
+
+        result, _seen, _events = self._run(
+            np.zeros(3), settings, dof_scale=scale
+        )
+
+        np.testing.assert_allclose(
+            result.x, TARGET, rtol=0.0, atol=1.0e-5
+        )
+
+    def test_no_scale_keeps_todays_trajectory(self):
+        settings = ALMSettings(
+            max_outer_iterations=3,
+            trust_radius_init=0.5,
+            trust_radius_max=2.0,
+        )
+        start = np.array([2.5, -1.5, 0.75])
+
+        _none_result, none_seen, _none_events = self._run(
+            start, settings, dof_scale=None
+        )
+        _omitted_result, omitted_seen, _omitted_events = self._run(
+            start, settings, omit_scale=True
+        )
+
+        self.assertTrue(none_seen)
+        self.assertEqual(len(none_seen), len(omitted_seen))
+        for none_point, omitted_point in zip(none_seen, omitted_seen):
+            self.assertEqual(none_point.tobytes(), omitted_point.tobytes())
+
+    def test_bad_scales_raise_before_any_evaluation(self):
+        calls = []
+        cached = cached_alm_evaluator(self._physics)
+
+        def evaluate_problem(x, multipliers, penalty):
+            calls.append(np.asarray(x, dtype=float).copy())
+            return cached(x, multipliers, penalty)
+
+        cases = (
+            (
+                np.array([0.0, 1.0, 1.0]),
+                "ALM dof_scale entries must be finite and positive.",
+            ),
+            (
+                np.array([-1.0, 1.0, 1.0]),
+                "ALM dof_scale entries must be finite and positive.",
+            ),
+            (
+                np.array([np.nan, 1.0, 1.0]),
+                "ALM dof_scale entries must be finite and positive.",
+            ),
+            (
+                np.array([1.0, 1.0]),
+                "ALM dof_scale must match the iterate shape.",
+            ),
+        )
+        for scale, message in cases:
+            with self.subTest(scale=scale):
+                calls.clear()
+                with self.assertRaises(ValueError) as caught:
+                    minimize_alm(
+                        np.zeros(3),
+                        ["inactive"],
+                        evaluate_problem,
+                        ALMSettings(),
+                        dict(self._INNER_OPTIONS),
+                        dof_scale=scale,
+                    )
+                self.assertEqual(str(caught.exception), message)
+                self.assertEqual(len(calls), 0)
+
+    def test_the_kkt_early_stop_still_works_with_scaled_coordinates(self):
+        # The callback's gate is the dual-update gate: max violation within
+        # max(feasibility_tol, 1 / penalty^0.1) and the augmented-gradient
+        # norm within max(stationarity_tol, 1 / penalty). At the target the
+        # gradient is zero; the start is t + [0.05, 0.001, 1e-5], so
+        # ||c * delta|| = sqrt(0.05^2 + 0.1^2 + 0.1^2) ~ 0.15 <= 1 and the
+        # inactive constraint's violation is 0.
+        start = TARGET + np.array([0.05, 0.001, 1.0e-5])
+        scale = np.array([1.0, 0.1, 0.001])
+        radius = 0.5
+        self.assertLessEqual(
+            float(np.linalg.norm(CURVATURE * (start - TARGET))), 1.0
+        )
+        self.assertLessEqual(float(start[0]), 10.0)
+        settings = ALMSettings(
+            max_outer_iterations=1,
+            max_subproblem_continuations=0,
+            trust_radius_init=radius,
+            trust_radius_max=radius,
+        )
+
+        result, _seen, events = self._run(
+            start, settings, dof_scale=scale, record_events=True
+        )
+
+        self.assertEqual(len(events), 1)
+        inner = events[0].inner
+        self.assertIsNotNone(inner)
+        self.assertEqual(inner.inner_stop, "raw_stationarity")
+        self.assertEqual(inner.attempts, 1)
+        self.assertTrue(
+            np.all(
+                np.abs(result.x - start)
+                <= radius * scale * (1.0 + 1.0e-12)
+            )
+        )
+
+    def test_base_bounds_still_clamp_correctly(self):
+        # The target of coordinate 1 is -2, outside its base box [0, 0.5]:
+        # the constrained minimum is the lower bound 0.
+        bounds = [(-np.inf, np.inf), (0.0, 0.5), (-np.inf, np.inf)]
+        settings = ALMSettings(
+            max_outer_iterations=10,
+            trust_radius_init=1.0,
+            trust_radius_max=50.0,
+        )
+
+        result, seen, _events = self._run(
+            np.zeros(3),
+            settings,
+            dof_scale=np.array([1.0, 0.1, 0.01]),
+            base_bounds=bounds,
+        )
+
+        self.assertEqual(float(result.x[1]), 0.0)
+        points = np.asarray(seen, dtype=float)
+        self.assertTrue(points.size)
+        self.assertTrue(np.all(points[:, 1] >= bounds[1][0]))
+        self.assertTrue(np.all(points[:, 1] <= bounds[1][1]))
+
+    def test_property_scaled_box_containment(self):
+        rng = np.random.default_rng(11)
+        checked = 0
+        while checked < 30:
+            checked += 1
+            scale = 10.0 ** rng.uniform(-6.0, 0.0, size=3)
+            radius = float(rng.uniform(0.1, 3.0))
+            start = rng.uniform(-2.0, 2.0, size=3)
+            settings = ALMSettings(
+                max_outer_iterations=1,
+                max_subproblem_continuations=0,
+                trust_radius_init=radius,
+                trust_radius_max=radius,
+            )
+
+            _result, seen, _events = self._run(
+                start, settings, dof_scale=scale
+            )
+
+            points = np.asarray(seen, dtype=float)
+            self.assertTrue(points.size)
+            width = radius * scale
+            # The box corners are float64 sums of start and width; allow one
+            # spacing at the corner so the check compares the points, not
+            # the rounding of the bound itself. The relative 1e-12 term is
+            # far below that spacing when width is tiny next to |start|.
+            limit = width * (1.0 + 1.0e-12) + np.spacing(
+                np.maximum(np.abs(start), width)
+            )
+            self.assertTrue(
+                np.all(np.abs(points - start) <= limit),
+                f"start={start} scale={scale} radius={radius}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
