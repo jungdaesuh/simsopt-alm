@@ -44,11 +44,33 @@ def _strict_alm_bool(name: str, value) -> bool:
         raise ValueError(f"{name} must be bool")
     return value
 
+def _strict_alm_float_or_none(name: str, value) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(f"{name} must be a finite float in (0, 1] or None")
+    return _finite_alm_value(name, value)
+
+def _strict_positive_alm_float_or_none(name: str, value) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(f"{name} must be a finite positive float or None")
+    return _finite_alm_value(name, value)
+
 _MUST_BE_POSITIVE = (lambda value: value <= 0.0, "must be positive")
 _POSITIVE_WHEN_PROVIDED = (lambda value: value <= 0.0, "must be positive when provided")
 _MUST_BE_NONNEGATIVE = (lambda value: value < 0.0, "must be nonnegative")
 _MUST_EXCEED_ONE = (lambda value: value <= 1.0, "must be greater than 1")
 _IN_OPEN_UNIT_INTERVAL = (lambda value: not (0.0 < value < 1.0), "must be in (0, 1)")
+_IN_LEFT_OPEN_UNIT_INTERVAL_WHEN_PROVIDED = (
+    lambda value: not (0.0 < value <= 1.0),
+    "must be in (0, 1] when provided",
+)
 
 # ``ALMSettings`` numeric fields: (name, finite parser, (out_of_range, message)).
 # All fields are parsed in this order before any range check runs; a None
@@ -71,6 +93,12 @@ _ALM_SETTINGS_BOUNDS = (
     ("relaxed_feasibility_gate_cap", _finite_alm_value, _MUST_BE_POSITIVE),
     ("multiplier_max", _finite_alm_value_or_none, _POSITIVE_WHEN_PROVIDED),
     ("history_max_entries", _finite_alm_integer_or_none, _POSITIVE_WHEN_PROVIDED),
+    ("trust_radius_max", _strict_positive_alm_float_or_none, _POSITIVE_WHEN_PROVIDED),
+    (
+        "multiplier_decay_damping",
+        _strict_alm_float_or_none,
+        _IN_LEFT_OPEN_UNIT_INTERVAL_WHEN_PROVIDED,
+    ),
 )
 
 @set_module("simsopt_alm")
@@ -109,6 +137,13 @@ class ALMSettings:
     # already-inflated penalty (the resulting jump in step size can break a
     # stateful inner solve).
     penalty_sufficient_decrease_tau: float = 0.5
+    # Ceiling of the trust radius: no growth rule takes it past this (None:
+    # unbounded growth). It must be >= trust_radius_min and, when both are
+    # set, >= trust_radius_init.
+    trust_radius_max: Optional[float] = None
+    # Optional damping theta in (0, 1] on PHR multiplier decreases (1.0
+    # normalizes to None, undamped PHR).
+    multiplier_decay_damping: Optional[float] = None
 
     def __post_init__(self) -> None:
         # Every construction path is validated here, so a value such as
@@ -133,3 +168,24 @@ class ALMSettings:
                     f"ALMSettings.penalty_max ({self.penalty_max}) must be >= "
                     f"penalty_init ({self.penalty_init})"
                 )
+            if name == "trust_radius_max" and value is not None:
+                floor = max(
+                    parsed["trust_radius_min"],
+                    parsed["trust_radius_init"] or parsed["trust_radius_min"],
+                )
+                if value < floor:
+                    raise ValueError(
+                        f"ALMSettings.trust_radius_max ({self.trust_radius_max}) "
+                        "must be >= trust_radius_min and trust_radius_init "
+                        f"(got {self.trust_radius_min}, {self.trust_radius_init})"
+                    )
+        if parsed["multiplier_decay_damping"] == 1.0:
+            object.__setattr__(self, "multiplier_decay_damping", None)
+
+    def grown_trust_radius(self, radius: float) -> float:
+        """``radius`` times ``trust_radius_grow``, capped at ``trust_radius_max``
+        when that is set: the one growth rule every trust-radius increase uses."""
+        grown = float(radius) * float(self.trust_radius_grow)
+        if self.trust_radius_max is None:
+            return grown
+        return min(grown, float(self.trust_radius_max))
