@@ -2,12 +2,13 @@
 
 numpy's ``set_module`` pattern: every class and function a facade exports
 (``simsopt_alm``, ``simsopt_alm.policy``, ``simsopt_alm.checkpoint``,
-``simsopt_alm.history``) has that facade as its ``__module__`` (the root
-first, for a name two facades export). A pickle names a class by its module
-path, so pickles name the facades, never ``simsopt_alm._src``, unpickling
-resolves through them, and a move inside ``_src`` breaks no saved pickle. The
-class keeps its defining module as ``_module_source``; ``typing``,
-``inspect.signature``, ``dataclasses`` and ``help`` still work.
+``simsopt_alm.history``, ``simsopt_alm.measurement``) has that facade as its
+``__module__`` (the root first, for a name two facades export). A pickle names
+a class by its module path, so pickles name the facades, never
+``simsopt_alm._src``, unpickling resolves through them, and a move inside
+``_src`` breaks no saved pickle. The class keeps its defining module as
+``_module_source``; ``typing``, ``inspect.signature``, ``dataclasses`` and
+``help`` still work.
 
 Instances holding the solver's read-only mappings (``ALMResult``,
 ``ALMPhysics``, outer-step events, boundaries with an incumbent) cannot be
@@ -33,10 +34,11 @@ import numpy as np
 import simsopt_alm as alm
 from simsopt_alm import checkpoint as alm_checkpoint
 from simsopt_alm import history as alm_history
+from simsopt_alm import measurement as alm_measurement
 from simsopt_alm import policy as alm_policy
 
 # The facades in precedence order: a name two of them export belongs to the first.
-FACADES = (alm, alm_policy, alm_checkpoint, alm_history)
+FACADES = (alm, alm_policy, alm_checkpoint, alm_history, alm_measurement)
 
 
 def _public_objects():
