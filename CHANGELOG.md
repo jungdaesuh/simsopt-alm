@@ -30,6 +30,18 @@
 - Legacy ALM accepts `inner_options=None` for default options. The adaptive,
   boxed, hybrid and continuation drivers raise `TypeError` for a non-callable
   evaluator or callback.
+- `ALMSettings.trust_radius_max` (None: uncapped) caps every trust-radius
+  growth through the new public method
+  `ALMSettings.grown_trust_radius(radius)`.
+- `ALMSettings.multiplier_decay_damping` (None: undamped; values in (0, 1],
+  with 1.0 normalized to None) damps PHR multiplier decreases. Increases and
+  the cap flags are unchanged.
+- `minimize_alm(..., *, dof_scale=None)` runs each inner attempt in scaled
+  coordinates inside an absolute trust box, `x_k ± radius * dof_scale`.
+- The new opt-in module `simsopt_alm.measurement` provides
+  `measure_alm_state`, `ALMStateMeasurement`, `ALMConditioningMetrics`,
+  `alm_penalty_schedule_tolerances` and `validate_initial_multipliers`.
+- With defaults, every recorded golden trajectory is unchanged.
 
 ## 0.2.0
 
