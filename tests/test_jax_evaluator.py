@@ -469,37 +469,63 @@ class Stage2JAXEvaluatorTests(unittest.TestCase):
             )
 
     def test_constraint_scales_normalize_values_grads_hybrid_batch_and_validation(self):
-        bundle = _qa_bundle()
-        x0 = bundle["x0"]
-        spec_raw = bundle["spec"]
-        raw_phys = bundle["physics"]
-        scales = np.array(
-            [0.1, 0.3] + [5.0] * spec_raw.n_basecurves + [5.0] * spec_raw.n_basecurves + [20.0],
-            dtype=float,
+        # Compact torus with all five constraint families so JAX 0.4.13 (Python 3.8)
+        # compiles single, batched, and on-device solver paths in seconds.
+        surface = _compact_torus_surface(6, 5, r1=0.35)
+        base_curves = create_equally_spaced_curves(
+            2, 1, stellsym=False, R0=1.0, R1=0.4, order=1, numquadpoints=8
         )
-        spec_scaled, x0_s, names_s = stage2_spec_from_simsopt(
-            bundle["base_curves"],
-            bundle["base_currents"],
-            bundle["surface"],
-            coils=bundle["coils"],
+        base_currents = [Current(1.0e4), Current(1.0e4)]
+        base_currents[0].fix_all()
+        coils = coils_via_symmetries(base_curves, base_currents, 1, False)
+        bs = BiotSavart(coils)
+        bs.set_points(surface.gamma().reshape((-1, 3)))
+        flux = SquaredFlux(surface, bs)
+        lengths = [CurveLength(curve) for curve in base_curves]
+        spec_raw, x0, names_raw = stage2_spec_from_simsopt(
+            base_curves,
+            base_currents,
+            surface,
+            coils=coils,
             length_weight=1.0e-6,
             flux_definition="quadratic_flux",
             curvature_threshold=5.0,
             curvature_temperature=0.05,
             msc_threshold=5.0,
             cc_threshold=0.1,
-            cc_temperature=0.005,
-            cs_threshold=0.3,
-            cs_temperature=0.005,
+            cc_temperature=0.01,
+            cs_threshold=0.05,
+            cs_temperature=0.01,
+            total_length_threshold=20.0,
+        )
+        ev_raw = Stage2JAXEvaluator(spec_raw)
+        raw_phys = ev_raw(x0)
+        scales = np.array(
+            [0.1, 0.05] + [5.0] * spec_raw.n_basecurves + [5.0] * spec_raw.n_basecurves + [20.0],
+            dtype=float,
+        )
+        spec_scaled, x0_s, names_s = stage2_spec_from_simsopt(
+            base_curves,
+            base_currents,
+            surface,
+            coils=coils,
+            length_weight=1.0e-6,
+            flux_definition="quadratic_flux",
+            curvature_threshold=5.0,
+            curvature_temperature=0.05,
+            msc_threshold=5.0,
+            cc_threshold=0.1,
+            cc_temperature=0.01,
+            cs_threshold=0.05,
+            cs_temperature=0.01,
             total_length_threshold=20.0,
             constraint_scales=scales,
         )
-        self.assertEqual(names_s, bundle["names"])
+        self.assertEqual(names_s, names_raw)
         np.testing.assert_array_equal(x0_s, x0)
         self.assertFalse(spec_scaled.constraint_scales.flags.writeable)
         np.testing.assert_array_equal(spec_scaled.constraint_scales, scales)
 
-        ev_raw = bundle["evaluator"]
         ev_scaled = Stage2JAXEvaluator(spec_scaled)
         scaled_phys = ev_scaled(x0)
 
@@ -565,24 +591,25 @@ class Stage2JAXEvaluatorTests(unittest.TestCase):
         )
 
         # Cross-check against CPU alm_problem_physics(..., constraint_scales=scales).
-        total_len = sum(bundle["lengths"])
-        jf = bundle["flux"] + 1.0e-6 * total_len
+        total_len = sum(lengths)
+        jf = flux + 1.0e-6 * total_len
+        curves = [c.curve for c in coils]
         ineqs = [
             lambda obj: signed_constraints.smooth_min_curve_curve_signed_constraint(
-                bundle["curves"], 0.1, 0.005, obj
+                curves, 0.1, 0.01, obj
             ),
             lambda obj: signed_constraints.smooth_min_curve_surface_signed_constraint(
-                bundle["curves"], bundle["surface"], 0.3, 0.005, obj
+                curves, surface, 0.05, 0.01, obj
             ),
             *[
                 (lambda obj, c=c: signed_constraints.smooth_max_curvature_signed_constraint(
                     c, 5.0, 0.05, obj
                 ))
-                for c in bundle["base_curves"]
+                for c in base_curves
             ],
             *[
                 (lambda obj, c=c: signed_upper_bound(MeanSquaredCurvature(c), 5.0, obj))
-                for c in bundle["base_curves"]
+                for c in base_curves
             ],
             lambda obj: signed_upper_bound(total_len, 20.0, obj),
         ]
