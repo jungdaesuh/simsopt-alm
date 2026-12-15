@@ -13,7 +13,11 @@ import unittest
 
 import numpy as np
 
-from simsopt_alm import ALMSettings
+from simsopt_alm import (
+    ALMSettings,
+    augmented_inequality_objective,
+    minimize_alm,
+)
 
 _PICKLE_0_2_0_DEFAULT = b'\x80\x04\x95\t\x02\x00\x00\x00\x00\x00\x00\x8c\x0bsimsopt_alm\x94\x8c\x0bALMSettings\x94\x93\x94)\x81\x94}\x94(\x8c\x14max_outer_iterations\x94K\n\x8c\x1cmax_subproblem_continuations\x94K\x14\x8c\x0cpenalty_init\x94G?\xf0\x00\x00\x00\x00\x00\x00\x8c\rpenalty_scale\x94G@$\x00\x00\x00\x00\x00\x00\x8c\x0bpenalty_max\x94GA\x97\xd7\x84\x00\x00\x00\x00\x8c\x0ffeasibility_tol\x94G>\xb0\xc6\xf7\xa0\xb5\xed\x8d\x8c\x10stationarity_tol\x94G>\xb0\xc6\xf7\xa0\xb5\xed\x8d\x8c\x11trust_radius_init\x94N\x8c\x10trust_radius_min\x94G?\x1a6\xe2\xeb\x1cC-\x8c\x13trust_radius_shrink\x94G?\xe0\x00\x00\x00\x00\x00\x00\x8c\x11trust_radius_grow\x94G?\xf8\x00\x00\x00\x00\x00\x00\x8c\x12max_inner_attempts\x94K\x04\x8c\x1crelaxed_feasibility_gate_cap\x94G?\x84z\xe1G\xae\x14{\x8c\x0emultiplier_max\x94GA.\x84\x80\x00\x00\x00\x00\x8c\x13history_max_entries\x94M\x00\x02\x8c\x1bcontinue_on_signal_mismatch\x94\x89\x8c\x1fpenalty_sufficient_decrease_tau\x94G?\xe0\x00\x00\x00\x00\x00\x00ub.'
 _PICKLE_0_2_0_CUSTOM = b'\x80\x04\x95\x11\x02\x00\x00\x00\x00\x00\x00\x8c\x0bsimsopt_alm\x94\x8c\x0bALMSettings\x94\x93\x94)\x81\x94}\x94(\x8c\x14max_outer_iterations\x94K\n\x8c\x1cmax_subproblem_continuations\x94K\x14\x8c\x0cpenalty_init\x94G@\x00\x00\x00\x00\x00\x00\x00\x8c\rpenalty_scale\x94G@$\x00\x00\x00\x00\x00\x00\x8c\x0bpenalty_max\x94GA\x97\xd7\x84\x00\x00\x00\x00\x8c\x0ffeasibility_tol\x94G>\xb0\xc6\xf7\xa0\xb5\xed\x8d\x8c\x10stationarity_tol\x94G>\xb0\xc6\xf7\xa0\xb5\xed\x8d\x8c\x11trust_radius_init\x94G?\xa9\x99\x99\x99\x99\x99\x9a\x8c\x10trust_radius_min\x94G?\x1a6\xe2\xeb\x1cC-\x8c\x13trust_radius_shrink\x94G?\xe0\x00\x00\x00\x00\x00\x00\x8c\x11trust_radius_grow\x94G?\xf8\x00\x00\x00\x00\x00\x00\x8c\x12max_inner_attempts\x94K\x04\x8c\x1crelaxed_feasibility_gate_cap\x94G?\x84z\xe1G\xae\x14{\x8c\x0emultiplier_max\x94GA.\x84\x80\x00\x00\x00\x00\x8c\x13history_max_entries\x94M\x00\x02\x8c\x1bcontinue_on_signal_mismatch\x94\x89\x8c\x1fpenalty_sufficient_decrease_tau\x94G?\xe0\x00\x00\x00\x00\x00\x00ub.'
@@ -163,6 +167,92 @@ class AlmTrustRadiusMaxGrowthTests(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         ALMSettings(**kwargs)
+
+    def test_resume_rejects_trust_radius_exceeding_max_or_mismatched_presence(self):
+        class _Stop(Exception):
+            pass
+
+        boundaries = []
+        seen = []
+
+        def obj(x, lam, penalty):
+            seen.append(x.copy())
+            return augmented_inequality_objective(
+                float(x @ x), 2.0 * x, [-1.0], [[0.0, 0.0]], lam, penalty
+            )
+
+        def on_boundary(boundary):
+            boundaries.append(boundary)
+            raise _Stop()
+
+        with self.assertRaises(_Stop):
+            minimize_alm(
+                np.array([30.0, 30.0]),
+                ["inactive"],
+                obj,
+                ALMSettings(
+                    max_outer_iterations=3,
+                    max_subproblem_continuations=0,
+                    trust_radius_init=6.0,
+                    trust_radius_max=12.0,
+                ),
+                {"maxiter": 1},
+                dof_scale=np.ones(2),
+                on_outer_boundary=on_boundary,
+            )
+        saved = boundaries[0]
+        self.assertEqual(saved.state.trust_radius, 9.0)
+
+        # Resuming with a tighter trust_radius_max=4.0 must fail before any eval.
+        seen.clear()
+        with self.assertRaisesRegex(ValueError, "trust_radius_max"):
+            minimize_alm(
+                saved.state.x,
+                ["inactive"],
+                obj,
+                ALMSettings(
+                    max_outer_iterations=3,
+                    max_subproblem_continuations=0,
+                    trust_radius_init=1.0,
+                    trust_radius_max=4.0,
+                ),
+                {"maxiter": 1},
+                dof_scale=np.ones(2),
+                resume_from=saved,
+            )
+        self.assertEqual(seen, [])
+
+        # Resuming with trust_radius_init=None when boundary carries a radius must fail.
+        with self.assertRaisesRegex(ValueError, "trust_radius_init is None"):
+            minimize_alm(
+                saved.state.x,
+                ["inactive"],
+                obj,
+                ALMSettings(max_outer_iterations=3, trust_radius_init=None),
+                {"maxiter": 1},
+                resume_from=saved,
+            )
+        self.assertEqual(seen, [])
+
+        # Resuming with a boundary whose trust_radius is None under active trust box must fail.
+        null_radius_boundary = dataclasses.replace(
+            saved, state=dataclasses.replace(saved.state, trust_radius=None)
+        )
+        with self.assertRaisesRegex(ValueError, "must be provided"):
+            minimize_alm(
+                saved.state.x,
+                ["inactive"],
+                obj,
+                ALMSettings(
+                    max_outer_iterations=3,
+                    trust_radius_init=1.0,
+                    trust_radius_max=4.0,
+                ),
+                {"maxiter": 1},
+                dof_scale=np.ones(2),
+                resume_from=null_radius_boundary,
+            )
+        self.assertEqual(seen, [])
 
 
 if __name__ == "__main__":

@@ -458,6 +458,7 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
         # +56 settings: the trust-radius ceiling and multiplier decay damping.
         # +152 attempts: dof_scale coordinates and capped trust-radius growth.
         # +30 outer: damped multiplier decreases and the dof_scale keyword.
+        # +14 attempts/outer: strict dof_scale, box projection in to_x, resume trust_radius cap.
         plugins = {
             "_src/loop/history.py",
             "_src/loop/measurement.py",
@@ -472,8 +473,8 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
         )
         self.assertLessEqual(
             line_count,
-            5919,
-            f"the core package has {line_count} lines; budget is 5919",
+            5933,
+            f"the core package has {line_count} lines; budget is 5933",
         )
 
 

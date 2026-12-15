@@ -365,11 +365,17 @@ def _candidate_is_acceptable(
 _LBFGSB_DEFAULT_GTOL = 1.0e-5
 
 def _checked_dof_scale(dof_scale, size: int) -> Optional[np.ndarray]:
-    """``dof_scale`` as an owned float vector of ``size`` finite positive
-    entries, or None (raw coordinates)."""
+    """``dof_scale`` as an owned 1-D real float vector of ``size`` finite positive entries, or None."""
     if dof_scale is None:
         return None
-    scale = np.array(dof_scale, dtype=float).reshape(-1)
+    if isinstance(dof_scale, (bool, np.bool_)) or (
+        isinstance(dof_scale, (list, tuple)) and any(isinstance(v, (bool, np.bool_)) for v in dof_scale)
+    ):
+        raise ValueError("ALM dof_scale must be a 1-D real numeric vector, not bool.")
+    raw = np.asarray(dof_scale)
+    if raw.ndim != 1 or raw.dtype.kind not in "fiu":
+        raise ValueError("ALM dof_scale must be a 1-D real numeric vector (not bool or complex).")
+    scale = np.array(raw, dtype=float)
     if scale.shape != (size,):
         raise ValueError("ALM dof_scale must match the iterate shape.")
     if not np.all(np.isfinite(scale) & (scale > 0.0)):
@@ -412,6 +418,7 @@ class _InnerCoordinates:
 
     origin: np.ndarray
     scale: Optional[np.ndarray]
+    x_bounds: Optional[Tuple[Tuple[float, float], ...]] = None
 
     @classmethod
     def for_attempt(
@@ -421,39 +428,27 @@ class _InnerCoordinates:
         start_grad,
         movable: np.ndarray,
         radius: Optional[float],
+        x_bounds: Optional[Sequence[Tuple[float, float]]] = None,
     ) -> "_InnerCoordinates":
-        """Coordinates whose first L-BFGS-B step spans the trust box.
-
-        L-BFGS-B's first step is ``-grad`` in its own coordinates (identity
-        initial Hessian, unit step on a boxed problem), so with ``y = (x -
-        origin) / dof_scale`` it moves ``|dof_scale * grad_x|``, which nothing
-        ties to the box: at tiny scales a minute step whose decrease looks like
-        convergence. The scale is therefore ``k * dof_scale`` with ``k**2 =
-        radius / max |dof_scale * start_grad|`` over the ``movable``
-        coordinates (radius None: one scaled unit), so that step's largest
-        component is the box half-width ``radius`` in ``dof_scale`` units; the
-        box itself is set in x. A stationary start keeps ``dof_scale``. No
-        ``dof_scale``: raw x.
-        """
+        """Size scaled coordinates so L-BFGS-B's first step spans the trust box.
+        When ``x_bounds`` is given, :meth:`to_x` projects roundoff onto the box."""
+        frozen_bounds = None if x_bounds is None else tuple((float(lo), float(hi)) for lo, hi in x_bounds)
         if dof_scale is None:
-            return cls(origin=origin, scale=None)
+            return cls(origin=origin, scale=None, x_bounds=frozen_bounds)
         scaled_grad = dof_scale * np.asarray(start_grad, dtype=float).reshape(-1)
         largest = float(np.max(np.abs(scaled_grad[movable]), initial=0.0))
         if largest == 0.0:
-            return cls(origin=origin, scale=dof_scale)
+            return cls(origin=origin, scale=dof_scale, x_bounds=frozen_bounds)
         step_unit = 1.0 if radius is None else float(radius)
-        return cls(origin=origin, scale=dof_scale * np.sqrt(step_unit / largest))
+        return cls(origin=origin, scale=dof_scale * np.sqrt(step_unit / largest), x_bounds=frozen_bounds)
 
     def start(self) -> np.ndarray:
-        if self.scale is None:
-            return self.origin.copy()
-        return np.zeros_like(self.origin)
+        return self.origin.copy() if self.scale is None else np.zeros_like(self.origin)
 
     def to_x(self, y) -> np.ndarray:
         y_array = np.asarray(y, dtype=float)
-        if self.scale is None:
-            return y_array.copy()
-        return self.origin + self.scale * y_array
+        x = y_array.copy() if self.scale is None else self.origin + self.scale * y_array
+        return x if self.x_bounds is None else _project_onto_bounds(x, self.x_bounds)
 
     def bounds(self, x_bounds):
         """``(lower, upper)`` pairs in these coordinates (None: no bounds)."""
@@ -607,11 +602,27 @@ def _checked_trust_radius(trust_radius: Optional[float]) -> Optional[float]:
     settings', a checkpoint's or a policy's) must be finite and positive."""
     if trust_radius is None:
         return None
+    if isinstance(trust_radius, (bool, np.bool_)):
+        raise ValueError(f"ALM trust radius must be a real float, not bool; got {trust_radius!r}")
     radius = float(trust_radius)
     if not np.isfinite(radius) or radius <= 0.0:
         raise ValueError(
             f"ALM trust radius must be finite and positive (None: no box); got {trust_radius!r}"
         )
+    return radius
+
+def _require_alm_trust_radius_within_bounds(
+    trust_radius, settings: ALMSettings, *, label: str
+) -> Optional[float]:
+    if settings.trust_radius_init is None:
+        if trust_radius is not None:
+            raise ValueError(f"{label} must be None when settings.trust_radius_init is None")
+        return None
+    if trust_radius is None:
+        raise ValueError(f"{label} must be provided when settings.trust_radius_init is set")
+    radius = _checked_trust_radius(trust_radius)
+    if settings.trust_radius_max is not None and radius > float(settings.trust_radius_max):
+        raise ValueError(f"{label} ({radius}) must be <= settings.trust_radius_max ({settings.trust_radius_max})")
     return radius
 
 def _normalize_base_bounds(base_bounds, size: int):
@@ -811,7 +822,7 @@ def _run_alm_inner_attempts(request: ALMInnerAttemptRequest) -> ALMInnerAttemptR
             dof_scale=dof_scale,
         )
         coordinates = _InnerCoordinates.for_attempt(
-            origin, dof_scale, start_grad, movable, attempt_radius
+            origin, dof_scale, start_grad, movable, attempt_radius, x_bounds=attempt_bounds
         )
         last_inner_options = dict(inner_attempt_options)
         last_inner_profile = plan.profile

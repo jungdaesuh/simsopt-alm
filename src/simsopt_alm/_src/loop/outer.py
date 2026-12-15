@@ -41,6 +41,7 @@ from ..inner.attempts import (
     _checked_trust_radius,
     _checked_dof_scale,
     _project_onto_bounds,
+    _require_alm_trust_radius_within_bounds,
     _run_alm_inner_attempts,
 )
 from ..policy.decisions import ALMContinue, ALMConverge, ALMDualUpdateStep, ALMHold, ALMStepDecision, ALMStop
@@ -1574,7 +1575,9 @@ def minimize_alm(
             update_feasibility_tol=float(resumed.update_feasibility_tol),
             update_stationarity_tol=float(resumed.update_stationarity_tol),
             total_inner_iterations=int(resumed.total_inner_iterations),
-            trust_radius=resumed.trust_radius,
+            trust_radius=_require_alm_trust_radius_within_bounds(
+                resumed.trust_radius, settings, label="resume ALM trust_radius"
+            ),
             cap_binding_detected=bool(resumed.cap_binding_detected),
             cap_binding_indices=set(resumed.cap_binding_indices),
             penalty_cap_reached=bool(resumed.penalty_cap_reached),

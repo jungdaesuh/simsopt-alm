@@ -17,6 +17,7 @@ import numpy as np
 from simsopt_alm import (
     ALMPhysics,
     ALMSettings,
+    augmented_inequality_objective,
     cached_alm_evaluator,
     minimize_alm,
 )
@@ -636,6 +637,71 @@ class MinimizeWithDofScaleTests(unittest.TestCase):
                 np.all(np.abs(points - start) <= limit),
                 f"start={start} scale={scale} radius={radius}",
             )
+
+    def test_scaled_coordinates_never_escape_base_bounds_on_eval_callback_or_restore(self):
+        seen = []
+        callbacks = []
+
+        def strict_nonnegative(x, lam, penalty):
+            seen.append(x.copy())
+            if float(x[0]) < 0.0:
+                raise ValueError(f"escaped lower bound: {x[0]!r}")
+            return augmented_inequality_objective(
+                1.2 * float(x[0]) + float(x[1]),
+                np.array([1.2, 1.0]),
+                np.array([-1.0]),
+                np.array([[0.0, 0.0]]),
+                lam,
+                penalty,
+            )
+
+        boundaries = []
+        result = minimize_alm(
+            np.array([0.2, 0.05]),
+            ["inactive"],
+            strict_nonnegative,
+            ALMSettings(
+                max_outer_iterations=1,
+                max_subproblem_continuations=0,
+                trust_radius_init=0.5,
+            ),
+            {"maxiter": 1},
+            base_bounds=[(0.0, 10.0), (-1.0, 10.0)],
+            dof_scale=np.array([5.0, 0.1]),
+            inner_callback=lambda x: callbacks.append(x.copy()),
+            on_outer_boundary=boundaries.append,
+        )
+        self.assertTrue(seen)
+        self.assertTrue(all(float(p[0]) >= 0.0 for p in seen))
+        self.assertTrue(all(float(p[0]) >= 0.0 for p in callbacks))
+        self.assertGreaterEqual(float(result.x[0]), 0.0)
+        for boundary in boundaries:
+            self.assertGreaterEqual(float(boundary.state.x[0]), 0.0)
+            if boundary.state.best_feasible is not None:
+                self.assertGreaterEqual(float(boundary.state.best_feasible.x[0]), 0.0)
+
+    def test_dof_scale_rejects_2d_bool_and_complex_inputs(self):
+        def trivial(x, lam, penalty):
+            return augmented_inequality_objective(
+                0.5 * float(x[0]) ** 2,
+                np.array([float(x[0])]),
+                np.array([-1.0]),
+                np.array([[0.0]]),
+                lam,
+                penalty,
+            )
+
+        for bad_scale in (np.array([[1.0]]), True, [True], np.array([1.0 + 1.0j])):
+            with self.subTest(bad_scale=bad_scale):
+                with self.assertRaises(ValueError):
+                    minimize_alm(
+                        np.array([0.1]),
+                        ["inactive"],
+                        trivial,
+                        ALMSettings(max_outer_iterations=1, trust_radius_init=1.0),
+                        {"maxiter": 1},
+                        dof_scale=bad_scale,
+                    )
 
 
 if __name__ == "__main__":
