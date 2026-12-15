@@ -10,6 +10,7 @@ Importing a demo builds nothing that runs Newton: ``boozerQA_alm`` builds its
 problem in ``build_problem()``, which the evaluator tests below call per test.
 """
 
+import io
 import json
 import os
 import subprocess
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -333,6 +335,66 @@ class BoozerQADemoEvaluatorTests(unittest.TestCase):
                 values[name], 0.0, delta=1e-10,
                 msg=f"{name} must be active at the initial coils, as boozerQA.py targets that value",
             )
+
+    def test_boozer_problem_legacy_unscaled_init_validation_and_physical_report(self):
+        # Legacy callers omitting constraint_scales still work (unscaled).
+        legacy = boozerQA_alm.BoozerQAProblem(
+            boozer_surface=self.problem.boozer_surface,
+            J_nonQSRatio=self.problem.J_nonQSRatio,
+            iotas=self.problem.iotas,
+            iota_target=self.problem.iota_target,
+            major_radius=self.problem.major_radius,
+            major_radius_target=self.problem.major_radius_target,
+            coil_lengths=self.problem.coil_lengths,
+            curves=self.problem.curves,
+            constraint_names=self.problem.constraint_names,
+            inequalities=self.problem.inequalities,
+        )
+        self.assertIsNone(legacy.constraint_scales)
+        ev_legacy = legacy.evaluate(self.initial_dofs, self.multipliers, 1.0)
+        self.assertNotIn("constraint_scales", ev_legacy)
+
+        # report() displays the physical J_nonQSRatio, not only the normalized ratio.
+        ev_scaled = self._evaluate(self.initial_dofs)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.problem.report(
+                "initial",
+                ev_scaled["base_value"],
+                ev_scaled["max_violation"],
+                ev_scaled["constraint_values"],
+            )
+        out = buf.getvalue()
+        actual_qs = float(self.problem.J_nonQSRatio.J())
+        self.assertIn(f"J_nonQSRatio={actual_qs:.3e}", out)
+        self.assertIn("normalized=1.000e+00", out)
+        self.assertIn("max normalized violation=", out)
+
+        # Invalid objective_scale / constraint_scales rejected loudly.
+        base_kwargs = dict(
+            boozer_surface=self.problem.boozer_surface,
+            J_nonQSRatio=self.problem.J_nonQSRatio,
+            iotas=self.problem.iotas,
+            iota_target=self.problem.iota_target,
+            major_radius=self.problem.major_radius,
+            major_radius_target=self.problem.major_radius_target,
+            coil_lengths=self.problem.coil_lengths,
+            curves=self.problem.curves,
+            constraint_names=self.problem.constraint_names,
+            inequalities=self.problem.inequalities,
+        )
+        for bad_kwargs in (
+            {"objective_scale": 0.0},
+            {"objective_scale": -1.0},
+            {"objective_scale": True},
+            {"objective_scale": np.nan},
+            {"constraint_scales": [1.0]},
+            {"constraint_scales": np.zeros(len(self.problem.inequalities))},
+            {"constraint_scales": np.ones(len(self.problem.inequalities), dtype=bool)},
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaises(ValueError):
+                    boozerQA_alm.BoozerQAProblem(**base_kwargs, **bad_kwargs)
 
 
 if __name__ == "__main__":

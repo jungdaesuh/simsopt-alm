@@ -119,7 +119,35 @@ class BoozerQAProblem:
     """The constrained problem, and the Boozer solutions that warm-start Newton."""
 
     def __init__(self, *, boozer_surface, J_nonQSRatio, iotas, iota_target, major_radius,
-                 major_radius_target, coil_lengths, curves, constraint_names, inequalities):
+                 major_radius_target, coil_lengths, curves, constraint_names, inequalities,
+                 constraint_scales=None, objective_scale=1.0):
+        if isinstance(objective_scale, (bool, np.bool_)):
+            raise ValueError("objective_scale must be a positive finite real number")
+        try:
+            obj_scale = float(objective_scale)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("objective_scale must be a positive finite real number") from exc
+        if not (np.isfinite(obj_scale) and obj_scale > 0.0):
+            raise ValueError("objective_scale must be a positive finite real number")
+        if constraint_scales is None:
+            validated_scales = None
+        else:
+            raw_scales = np.asarray(constraint_scales)
+            if raw_scales.dtype == np.bool_ or np.issubdtype(raw_scales.dtype, np.complexfloating):
+                raise ValueError("constraint_scales must be positive finite real numbers")
+            if raw_scales.dtype == object and any(
+                isinstance(v, (bool, np.bool_, complex, np.complexfloating)) for v in raw_scales.flat
+            ):
+                raise ValueError("constraint_scales must be positive finite real numbers")
+            scales_arr = np.array(constraint_scales, dtype=float, copy=True)
+            if scales_arr.ndim != 1 or scales_arr.shape != (len(inequalities),):
+                raise ValueError(
+                    f"constraint_scales must have shape ({len(inequalities)},); got {scales_arr.shape}"
+                )
+            if not np.all(np.isfinite(scales_arr)) or np.any(scales_arr <= 0.0):
+                raise ValueError("constraint_scales must be positive finite real numbers")
+            scales_arr.setflags(write=False)
+            validated_scales = scales_arr
         self.boozer_surface = boozer_surface
         self.J_nonQSRatio = J_nonQSRatio
         self.iotas = iotas
@@ -130,6 +158,8 @@ class BoozerQAProblem:
         self.curves = curves
         self.constraint_names = constraint_names
         self.inequalities = inequalities
+        self.constraint_scales = validated_scales
+        self.objective_scale = obj_scale
         # Accepted by minimize_alm, the current L-BFGS-B iterate, and the last
         # successful solve:
         self.accepted = self.iterate = self.solved = self._solution_at(J_nonQSRatio.x)
@@ -180,14 +210,33 @@ class BoozerQAProblem:
             )
         # The coils stay set, so the objectives below reuse this solve.
         rows = [row(self.J_nonQSRatio)[:2] for row in self.inequalities]
-        return augmented_inequality_objective(
-            base_value=float(self.J_nonQSRatio.J()),
-            base_grad=np.asarray(self.J_nonQSRatio.dJ(), dtype=float),
-            constraint_values=[signed_value for signed_value, _grad in rows],
-            constraint_grads=[grad for _signed_value, grad in rows],
+        raw_values = np.array([signed_value for signed_value, _grad in rows], dtype=float)
+        base_value = float(self.J_nonQSRatio.J()) / self.objective_scale
+        base_grad = np.asarray(self.J_nonQSRatio.dJ(), dtype=float) / self.objective_scale
+        if self.constraint_scales is None:
+            return augmented_inequality_objective(
+                base_value=base_value,
+                base_grad=base_grad,
+                constraint_values=raw_values,
+                constraint_grads=[np.asarray(grad, dtype=float) for _signed_value, grad in rows],
+                multipliers=multipliers,
+                penalty=penalty,
+            )
+        scales = self.constraint_scales
+        evaluation = augmented_inequality_objective(
+            base_value=base_value,
+            base_grad=base_grad,
+            constraint_values=raw_values / scales,
+            constraint_grads=[
+                np.asarray(grad, dtype=float) / float(scale)
+                for (_signed_value, grad), scale in zip(rows, scales)
+            ],
             multipliers=multipliers,
             penalty=penalty,
         )
+        evaluation["constraint_scales"] = np.array(scales, dtype=float, copy=True)
+        evaluation["raw_constraint_values"] = raw_values
+        return evaluation
 
     def accept_inner_iterate(self, coil_dofs):
         """``inner_callback``: L-BFGS-B moved its iterate to ``coil_dofs``."""
@@ -218,7 +267,17 @@ class BoozerQAProblem:
         self._restore_surface(solution)
 
     def report(self, label, objective, max_violation, constraint_values):
-        print(f"{label}: J_nonQSRatio={objective:.3e}, max violation={max_violation:.3e}")
+        raw_objective = objective * self.objective_scale
+        scale_note = (
+            f" (normalized={objective:.3e})" if self.objective_scale != 1.0 else ""
+        )
+        violation_label = (
+            "max normalized violation" if self.constraint_scales is not None else "max violation"
+        )
+        print(
+            f"{label}: J_nonQSRatio={raw_objective:.3e}{scale_note}, "
+            f"{violation_label}={max_violation:.3e}"
+        )
         for name, value in zip(self.constraint_names, constraint_values):
             print(f"    g[{name}] = {value:+.3e}")
 
@@ -271,8 +330,18 @@ def build_problem():
     base_currents[0].fix_all()
 
     # One row per constraint: row(J_nonQSRatio) -> (signed value, gradient, ...).
+    # Scale each row by its positive target/threshold so mixed units enter the
+    # shared augmented-Lagrangian penalty at O(1).
     constraint_names = ["iota_min", "iota_max", "major_radius_min", "major_radius_max",
                         "total_coil_length", "coil_coil_distance"]
+    constraint_scales = [
+        abs(float(iota_target)),
+        abs(float(iota_target)),
+        abs(float(major_radius_target)),
+        abs(float(major_radius_target)),
+        length_max,
+        MIN_DIST_THRESHOLD,
+    ]
     inequalities = [
         partial(signed_lower_bound, iotas, iota_target),
         partial(signed_upper_bound, iotas, iota_target),
@@ -283,15 +352,21 @@ def build_problem():
     ]
     for i, c in enumerate(base_curves):
         constraint_names.append(f"max_curvature_{i}")
+        constraint_scales.append(KAPPA_THRESHOLD)
         inequalities.append(partial(smooth_max_curvature_signed_constraint, c, KAPPA_THRESHOLD, CURVATURE_TEMPERATURE))
     for i, c in enumerate(base_curves):
         constraint_names.append(f"mean_squared_curvature_{i}")
+        constraint_scales.append(MSC_THRESHOLD)
         inequalities.append(partial(signed_upper_bound, MeanSquaredCurvature(c), MSC_THRESHOLD))
 
+    # Scale f by its initial value so f and the normalized constraints are O(1),
+    # guarding an exact-QA zero start.
+    objective_scale = abs(float(J_nonQSRatio.J())) or 1.0
     return BoozerQAProblem(
         boozer_surface=boozer_surface, J_nonQSRatio=J_nonQSRatio, iotas=iotas, iota_target=iota_target,
         major_radius=major_radius, major_radius_target=major_radius_target,
         coil_lengths=coil_lengths, curves=curves, constraint_names=constraint_names, inequalities=inequalities,
+        constraint_scales=constraint_scales, objective_scale=objective_scale,
     )
 
 
@@ -361,6 +436,13 @@ def main():
         "final_major_radius": final_major_radius,
         "major_radius_target": float(problem.major_radius_target),
         "final_constraint_values": {
+            name: float(value)
+            for name, value in zip(
+                problem.constraint_names,
+                result.evaluation.get("raw_constraint_values", result.constraint_values),
+            )
+        },
+        "final_normalized_constraint_values": {
             name: float(value)
             for name, value in zip(problem.constraint_names, result.constraint_values)
         },

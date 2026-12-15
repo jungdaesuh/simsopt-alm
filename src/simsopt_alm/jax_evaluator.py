@@ -277,6 +277,7 @@ class Stage2JAXSpec:
     total_length_threshold: Optional[float] = None
     use_symmetry_cc: bool = True
     current_scales: Optional[np.ndarray] = None
+    constraint_scales: Optional[np.ndarray] = None
 
     def __post_init__(self):
         base_count = _require_count("n_basecurves", self.n_basecurves, 1, 64)
@@ -429,6 +430,18 @@ class Stage2JAXSpec:
                 "total_length_threshold", self.total_length_threshold
             ),
         )
+        if self.constraint_scales is None:
+            object.__setattr__(self, "constraint_scales", None)
+        else:
+            c_scales = _require_real_array("constraint_scales", self.constraint_scales)
+            if c_scales.ndim != 1 or c_scales.shape != (self.n_constraints,):
+                raise ValueError(
+                    f"constraint_scales must have shape ({self.n_constraints},); "
+                    f"got {c_scales.shape}"
+                )
+            if np.any(c_scales <= 0.0):
+                raise ValueError("constraint_scales must be finite and positive")
+            object.__setattr__(self, "constraint_scales", _ro_copy(c_scales))
 
     @property
     def n_dof(self) -> int:
@@ -604,6 +617,7 @@ def stage2_spec_from_simsopt(
     total_length_threshold=None,
     use_symmetry_cc=True,
     coils=None,
+    constraint_scales=None,
 ) -> Tuple[Stage2JAXSpec, np.ndarray, Tuple[str, ...]]:
     """Extract a :class:`Stage2JAXSpec`, its ``x0`` and constraint names from
     live SIMSOPT objects, without importing ``simsopt``.
@@ -893,6 +907,7 @@ def stage2_spec_from_simsopt(
         cs_temperature=cs_temperature,
         total_length_threshold=total_length_threshold,
         use_symmetry_cc=use_symmetry_cc,
+        constraint_scales=constraint_scales,
     )
     return spec, x0, spec.constraint_names()
 
@@ -985,6 +1000,11 @@ class Stage2JAXEvaluator:
         self._surface_count = int(self._surface_points.shape[0])
         self._base_currents = jnp.asarray(spec.fixed_currents)
         self._current_scales = jnp.asarray(spec.current_scales)
+        self._constraint_scales = (
+            None
+            if spec.constraint_scales is None
+            else jnp.asarray(spec.constraint_scales)
+        )
         self._free_current_mask = jnp.asarray(spec.free_current_mask)
         self._pair_indices = (
             self._build_pair_indices()
@@ -1227,7 +1247,7 @@ class Stage2JAXEvaluator:
     def _coil_surface_distances(self, gammas):
         return [_pair_distances(gamma, self._surface_points) for gamma in gammas]
 
-    def _constraint_bundle(self, x):
+    def _raw_constraint_bundle(self, x):
         spec = self.spec
         (
             _gamma,
@@ -1290,6 +1310,12 @@ class Stage2JAXEvaluator:
             return jnp.zeros(0), jnp.zeros(0)
         return jnp.stack(smooth_rows), jnp.stack(hard_rows)
 
+    def _constraint_bundle(self, x):
+        smooth, hard = self._raw_constraint_bundle(x)
+        if self._constraint_scales is None:
+            return smooth, hard
+        return smooth / self._constraint_scales, hard / self._constraint_scales
+
     def _constraint_values(self, x):
         smooth, _hard = self._constraint_bundle(x)
         return smooth
@@ -1302,15 +1328,22 @@ class Stage2JAXEvaluator:
         # Runs on JIT cache misses when tracing, rather than on cached calls.
         self.jit_compile_count += 1
         base_value, base_grad = jax.value_and_grad(self._base_objective)(x)
-        constraint_values = self._constraint_values(x)
+        raw_smooth, raw_hard = self._raw_constraint_bundle(x)
+        if self._constraint_scales is None:
+            constraint_values = raw_smooth
+            hard_values = raw_hard
+        else:
+            constraint_values = raw_smooth / self._constraint_scales
+            hard_values = raw_hard / self._constraint_scales
         constraint_jacobian = jax.jacrev(self._constraint_values)(x)
-        hard_values = self._constraint_hard_values(x)
         return (
             base_value,
             base_grad,
             constraint_values,
             constraint_jacobian,
             hard_values,
+            raw_smooth,
+            raw_hard,
         )
 
     # -------------------------------------------------------------------- public
@@ -1330,46 +1363,65 @@ class Stage2JAXEvaluator:
             constraint_values,
             constraint_jacobian,
             hard_values,
+            raw_smooth,
+            raw_hard,
         ) = self._full_physics_jit(jnp.asarray(array))
         base_value = float(np.asarray(base_value))
         base_grad = np.asarray(base_grad)
         constraint_values = np.asarray(constraint_values)
         constraint_jacobian = np.asarray(constraint_jacobian)
         hard_values = np.asarray(hard_values)
+        raw_smooth = np.asarray(raw_smooth)
+        raw_hard = np.asarray(raw_hard)
         if not (
             np.isfinite(base_value)
             and np.all(np.isfinite(base_grad))
             and np.all(np.isfinite(constraint_values))
             and np.all(np.isfinite(constraint_jacobian))
             and np.all(np.isfinite(hard_values))
+            and np.all(np.isfinite(raw_smooth))
+            and np.all(np.isfinite(raw_hard))
         ):
             raise UnusableEvaluation("the JAX Stage-2 evaluation is not finite at x")
         hard_violation = np.maximum(hard_values, 0.0)
         max_violation = (
             float(np.max(hard_violation)) if hard_violation.size else 0.0
         )
+        extras = {
+            "dual_update_values": hard_values,
+            "feasibility_values": hard_violation,
+            "max_feasibility_violation": max_violation,
+            "hard_signed_constraint_values": hard_values,
+            "hard_violation_values": hard_violation,
+            "surrogate_signed_constraint_values": constraint_values,
+            "hard_dual_update_values": hard_values,
+        }
+        if self.spec.constraint_scales is not None:
+            extras["constraint_scales"] = self.spec.constraint_scales
+            extras["raw_constraint_values"] = raw_smooth
+            extras["raw_surrogate_signed_constraint_values"] = raw_smooth
+            extras["raw_hard_signed_constraint_values"] = raw_hard
+            extras["raw_hard_violation_values"] = np.maximum(raw_hard, 0.0)
+            extras["raw_dual_update_values"] = raw_hard
+            extras["raw_hard_dual_update_values"] = raw_hard
         return ALMPhysics(
             base_value=base_value,
             base_grad=base_grad,
             constraint_values=constraint_values,
             constraint_grads=tuple(constraint_jacobian),
-            extras={
-                "dual_update_values": hard_values,
-                "feasibility_values": hard_violation,
-                "max_feasibility_violation": max_violation,
-                "hard_signed_constraint_values": hard_values,
-                "hard_violation_values": hard_violation,
-                "surrogate_signed_constraint_values": constraint_values,
-                "hard_dual_update_values": hard_values,
-            },
+            extras=extras,
         )
 
     def evaluate_batch(self, xs) -> Dict[str, np.ndarray]:
         """Evaluate a ``(B, n_dof)`` batch, returning NumPy arrays."""
         array = _require_real_array("xs", xs)
+        if array.ndim != 1 and array.ndim != 2:
+            raise ValueError(
+                f"xs must have shape (B, {self.spec.n_dof}); got {array.shape}"
+            )
         if array.ndim == 1:
             array = array[None, :]
-        if array.ndim != 2 or array.shape[1] != self.spec.n_dof:
+        if array.shape[1] != self.spec.n_dof:
             raise ValueError(
                 f"xs must have shape (B, {self.spec.n_dof}); got {array.shape}"
             )
@@ -1381,12 +1433,16 @@ class Stage2JAXEvaluator:
             constraint_values,
             constraint_jacobian,
             hard_values,
+            raw_smooth,
+            raw_hard,
         ) = self._batch_jit(jnp.asarray(array))
         base_value_arr = np.asarray(base_value)
         base_grad_arr = np.asarray(base_grad)
         constraint_values_arr = np.asarray(constraint_values)
         constraint_jacobian_arr = np.asarray(constraint_jacobian)
         hard_values_arr = np.asarray(hard_values)
+        raw_smooth_arr = np.asarray(raw_smooth)
+        raw_hard_arr = np.asarray(raw_hard)
         finite_rows = np.ones(base_value_arr.shape[0], dtype=bool)
         for values in (
             base_value_arr,
@@ -1394,6 +1450,8 @@ class Stage2JAXEvaluator:
             constraint_values_arr,
             constraint_jacobian_arr,
             hard_values_arr,
+            raw_smooth_arr,
+            raw_hard_arr,
         ):
             finite_rows &= np.all(
                 np.isfinite(values).reshape(values.shape[0], -1), axis=1
@@ -1405,13 +1463,20 @@ class Stage2JAXEvaluator:
                 f"{bad_row}"
             )
         self.batch_eval_count += 1
-        return {
+        out = {
             "base_value": base_value_arr,
             "base_grad": base_grad_arr,
             "constraint_values": constraint_values_arr,
             "constraint_grads": constraint_jacobian_arr,
             "hard_constraint_values": hard_values_arr,
         }
+        if self.spec.constraint_scales is not None:
+            out["constraint_scales"] = np.array(
+                self.spec.constraint_scales, dtype=float, copy=True
+            )
+            out["raw_constraint_values"] = raw_smooth_arr
+            out["raw_hard_constraint_values"] = raw_hard_arr
+        return out
 
     # ------------------------------------------------------------------- solver
     def _scaled_phr_value(self, z, scales, multipliers, penalty, reference):
