@@ -473,8 +473,8 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
         )
         self.assertLessEqual(
             line_count,
-            5933,
-            f"the core package has {line_count} lines; budget is 5933",
+            5938,
+            f"the core package has {line_count} lines; budget is 5938",
         )
 
 

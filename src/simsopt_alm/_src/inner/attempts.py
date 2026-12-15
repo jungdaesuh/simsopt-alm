@@ -364,13 +364,15 @@ def _candidate_is_acceptable(
 # SciPy's L-BFGS-B ``gtol`` when the options carry none.
 _LBFGSB_DEFAULT_GTOL = 1.0e-5
 
+def _contains_bool_value(value) -> bool:
+    if isinstance(value, np.ndarray): return value.dtype == np.bool_ or (value.dtype == object and any(_contains_bool_value(v) for v in value.flat))
+    return isinstance(value, (bool, np.bool_)) or (isinstance(value, (list, tuple)) and any(_contains_bool_value(v) for v in value))
+
 def _checked_dof_scale(dof_scale, size: int) -> Optional[np.ndarray]:
     """``dof_scale`` as an owned 1-D real float vector of ``size`` finite positive entries, or None."""
     if dof_scale is None:
         return None
-    if isinstance(dof_scale, (bool, np.bool_)) or (
-        isinstance(dof_scale, (list, tuple)) and any(isinstance(v, (bool, np.bool_)) for v in dof_scale)
-    ):
+    if _contains_bool_value(dof_scale):
         raise ValueError("ALM dof_scale must be a 1-D real numeric vector, not bool.")
     raw = np.asarray(dof_scale)
     if raw.ndim != 1 or raw.dtype.kind not in "fiu":

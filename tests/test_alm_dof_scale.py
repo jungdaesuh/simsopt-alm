@@ -10,6 +10,7 @@ The loop-level case runs through the public ``minimize_alm`` without a
 already performs, and that passing ``None`` changes nothing.
 """
 
+import dataclasses
 import unittest
 
 import numpy as np
@@ -691,7 +692,7 @@ class MinimizeWithDofScaleTests(unittest.TestCase):
                 penalty,
             )
 
-        for bad_scale in (np.array([[1.0]]), True, [True], np.array([1.0 + 1.0j])):
+        for bad_scale in (np.array([[1.0]]), True, [True], [np.array(True)], np.array([1.0 + 1.0j])):
             with self.subTest(bad_scale=bad_scale):
                 with self.assertRaises(ValueError):
                     minimize_alm(
@@ -702,6 +703,74 @@ class MinimizeWithDofScaleTests(unittest.TestCase):
                         {"maxiter": 1},
                         dof_scale=bad_scale,
                     )
+        # Mixed 2-element list containing a 0-d bool ndarray must also be rejected.
+        def trivial2(x, lam, penalty):
+            return augmented_inequality_objective(
+                0.5 * float(np.dot(x, x)),
+                np.array(x, dtype=float),
+                np.array([-1.0]),
+                np.array([[0.0, 0.0]]),
+                lam,
+                penalty,
+            )
+
+        with self.assertRaises(ValueError):
+            minimize_alm(
+                np.array([0.1, 0.2]),
+                ["inactive"],
+                trivial2,
+                ALMSettings(max_outer_iterations=1, trust_radius_init=1.0),
+                {"maxiter": 1},
+                dof_scale=[np.array(True), 0.2],
+            )
+
+    def test_resume_rejects_best_feasible_incumbent_outside_tighter_base_bounds(self):
+        calls = []
+
+        def eval_fn(x, lam, penalty):
+            calls.append(float(x[0]))
+            return augmented_inequality_objective(
+                float((x[0] - 0.9) ** 2),
+                np.array([2.0 * (float(x[0]) - 0.9)]),
+                np.array([float(x[0]) - 0.5]),
+                np.array([[1.0]]),
+                lam,
+                penalty,
+            )
+
+        boundaries = []
+        minimize_alm(
+            np.array([0.5]),
+            ["c"],
+            eval_fn,
+            ALMSettings(max_outer_iterations=3, max_subproblem_continuations=0, trust_radius_init=0.2),
+            {"maxiter": 1},
+            base_bounds=[(0.0, 1.0)],
+            on_outer_boundary=boundaries.append,
+        )
+        # Synthesize a boundary where current x=0.4 is inside [0, 0.45] while
+        # best_feasible.x=0.5 lies outside the tighter upper bound 0.45.
+        nonterminal = [
+            b
+            for b in boundaries
+            if b.termination_reason is None and b.state.best_feasible is not None
+        ]
+        self.assertTrue(nonterminal)
+        boundary = nonterminal[0]
+        shifted_state = dataclasses.replace(boundary.state, x=np.array([0.4]))
+        shifted_boundary = dataclasses.replace(boundary, state=shifted_state)
+        calls.clear()
+        with self.assertRaisesRegex(ValueError, "best_feasible.x lies outside base_bounds"):
+            minimize_alm(
+                np.array([0.4]),
+                ["c"],
+                eval_fn,
+                ALMSettings(max_outer_iterations=3, trust_radius_init=0.2),
+                {"maxiter": 1},
+                base_bounds=[(0.0, 0.45)],
+                resume_from=shifted_boundary,
+            )
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

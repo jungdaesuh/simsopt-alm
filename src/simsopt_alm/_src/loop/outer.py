@@ -1548,6 +1548,10 @@ def minimize_alm(
         # continue the run that wrote it.
         if not np.array_equal(_project_onto_bounds(resume_x, normalized.base_bounds), resume_x):
             raise ValueError("resume_from.state.x lies outside base_bounds")
+        if resumed.best_feasible is not None:
+            bf_x = np.asarray(resumed.best_feasible.x, dtype=float)
+            if not np.array_equal(_project_onto_bounds(bf_x, normalized.base_bounds), bf_x):
+                raise ValueError("resume_from.state.best_feasible.x lies outside base_bounds")
         if not np.array_equal(normalized.x, resume_x):
             raise ValueError("x0 does not match resume_from.state.x")
         if resume_from.constraint_names != constraint_names_tuple:
