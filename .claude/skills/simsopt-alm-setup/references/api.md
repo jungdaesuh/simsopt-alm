@@ -36,6 +36,11 @@ and the help of each module named below.
 | `smooth_min_curve_curve_signed_constraint` | `simsopt_alm.signed_constraints` | Row `minimum_distance - min dist(curve_i, curve_j)`, smooth; returns `(signed, grad, hard_signed)`. |
 | `smooth_min_curve_surface_signed_constraint` | `simsopt_alm.signed_constraints` | Row `minimum_distance - min dist(curve_i, surface)`, smooth. |
 | `smooth_max_curvature_signed_constraint` | `simsopt_alm.signed_constraints` | Row `max(kappa) - threshold` for one curve, smooth. |
+| `measure_alm_state` | `simsopt_alm.measurement` | `measure_alm_state(evaluation, *, multipliers, penalty, settings, effective_feasibility_tol=None, x=None, base_bounds=None, constraint_names=None, constraint_blocks=None)` returns an `ALMStateMeasurement`: the loop's iterate measurement plus the augmented-gradient and KKT norms, complementarity gap, `kkt_point`, PHR terms, the undamped multiplier update with cap flags, and conditioning. `x` is needed only with `base_bounds` (`x=None` is accepted without it; `base_bounds` without `x`, or of another length, raises `ValueError`). Opt-in: `import simsopt_alm` does not load the module. |
+| `ALMStateMeasurement` | `simsopt_alm.measurement` | The frozen measurement `measure_alm_state` returns: `iterate`, `augmented_gradient_norm`, `surrogate_kkt_stationarity_norm`, `complementarity_gap`, `kkt_point`, `penalty_values`, `positive_shift_values`, `augmented_terms`, `raw_dual_estimates`, `dual_update_multipliers` (the undamped PHR projection `min(max(0, λ + ρ g), multiplier_max)`; the loop applies `multiplier_decay_damping` afterwards), `multiplier_cap_binding`, `multiplier_cap_binding_indices`, `conditioning`, `multiplier_interpretation`, `block_diagnostics`. Arrays are read-only copies. |
+| `ALMConditioningMetrics` | `simsopt_alm.measurement` | The conditioning summary `ALMStateMeasurement.conditioning` holds: the base and penalty objective values, the total, base and penalty gradient norms, the penalty-to-base ratios of the objectives and of the gradient norms, and `penalty_gradient_norm` (`penalty_grad_norm` again, under the history entry's key). |
+| `alm_penalty_schedule_tolerances` | `simsopt_alm.measurement` | `alm_penalty_schedule_tolerances(settings, penalty)` returns the `(feasibility, stationarity)` tolerances the loop schedules at that penalty (a scalar or one value per row). |
+| `validate_initial_multipliers` | `simsopt_alm.measurement` | `validate_initial_multipliers(multipliers, n_constraints)` returns an owned `(n_constraints,)` array, finite and nonnegative, or raises `ValueError` (the solver's initial-multiplier validation). |
 
 ## Rows
 
@@ -208,6 +213,13 @@ def hybrid_physics(base_value, base_grad, surrogate, hard, constraint_grads):
   object with `lb`/`ub`. x0 is projected onto the box (as L-BFGS-B does); a
   `resume_from` whose x lies outside it raises `ValueError` (it came from
   other bounds).
+- `dof_scale`: keyword-only; per-coordinate scale of a geometric trust box;
+  with it each inner attempt runs in `y = (x - x_k) / s` inside the absolute
+  box `x_k ± radius * s`, and growth (through
+  `ALMSettings.grown_trust_radius(radius)`) measures a step by
+  `max |step_i| / s_i`; shape (n,), finite and positive, else `ValueError`
+  before any evaluation; None (default) keeps raw coordinates and the
+  relative box.
 - `resume_from`, `on_outer_boundary`: checkpoint/resume (use
   `alm_checkpointing`); resuming needs the same x0 (the checkpoint's x), names
   and blocks.

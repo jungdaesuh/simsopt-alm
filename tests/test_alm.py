@@ -400,13 +400,19 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
         # +6 attempts, +54 outer: retain feasible inner iterates with matching
         # snapshots and attach the optimizer result only at its own endpoint.
         # +5 outer, +3 evaluation: rejection checks and pre-restore cap checks.
+        # +56 settings: the trust-radius ceiling, multiplier decay damping and
+        # grown_trust_radius, the one trust-radius growth rule.
+        # +152 attempts: dof_scale coordinates, the absolute trust box and
+        # capped trust-radius growth.
+        # loop/measurement.py (new, 369): the opt-in measure_alm_state facade.
         budgets = {
             "_src/alm_math.py": 747,
             "_src/checkpoint/boundary.py": 288,
             "_src/checkpoint/codec.py": 200,
             "_src/checkpoint/snapshot.py": 408,
-            "_src/inner/attempts.py": 831,
+            "_src/inner/attempts.py": 983,
             "_src/loop/history.py": 652,
+            "_src/loop/measurement.py": 369,
             "_src/loop/outer.py": 1723,
             "_src/policy/decisions.py": 90,
             "_src/policy/default.py": 383,
@@ -416,7 +422,7 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
             "_src/problem/evaluation.py": 396,
             "_src/problem/taylor.py": 203,
             "_src/public_api.py": 40,
-            "_src/settings/settings.py": 135,
+            "_src/settings/settings.py": 191,
             "_src/state.py": 258,
             "_src/state_views.py": 205,
         }
@@ -430,10 +436,11 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
         # (the penalty stop result moved to _penalty_increase_stop_result).
         # +19 continuation: retain inner incumbents; +5 facade: snapshot hook.
         # +4 facade: validate resumed incumbent caps before state restoration.
+        # +11 minimize_alm: the dof_scale keyword, its docstring and its wiring.
         budgets = (
             ("_src/loop/outer.py", "_run_alm_continuation_step", 257),
             ("_src/loop/outer.py", "_execute_step_decision", 162),
-            ("_src/loop/outer.py", "minimize_alm", 230),
+            ("_src/loop/outer.py", "minimize_alm", 241),
             ("_src/checkpoint/snapshot.py", "ALMTransitionSnapshot", 132),
         )
         for filename, name, budget in budgets:
@@ -443,12 +450,21 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
     def test_alm_core_package_line_budget(self):
         # The core package: math, settings, shared state, loop, continuation
         # vocabulary, default policy, hybrid rules, inner solve, boundaries
-        # and problem API: every implementation module but the opt-in history
-        # and checkpoint plugins (and the package __init__ docstrings).
+        # and problem API: every implementation module but the opt-in history,
+        # measurement and checkpoint plugins (and the package __init__ docstrings).
         # The 0.2.0 behavior fixes: 5387 -> 5579 (the module budgets).
         # +29 scalar arithmetic; +65 accepted-inner incumbent retention and row metadata.
         # +8 rejection checks and pre-restore resume validation.
-        plugins = {"_src/loop/history.py", "_src/checkpoint/snapshot.py", "_src/checkpoint/codec.py"}
+        # +56 settings: the trust-radius ceiling and multiplier decay damping.
+        # +152 attempts: dof_scale coordinates and capped trust-radius growth.
+        # +30 outer: damped multiplier decreases and the dof_scale keyword.
+        # +14 attempts/outer: strict dof_scale, box projection in to_x, resume trust_radius cap.
+        plugins = {
+            "_src/loop/history.py",
+            "_src/loop/measurement.py",
+            "_src/checkpoint/snapshot.py",
+            "_src/checkpoint/codec.py",
+        }
         core_files = [filename for filename in LIBRARY_MODULE_FILES if filename not in plugins]
         self.assertEqual(len(core_files), len(LIBRARY_MODULE_FILES) - len(plugins))
         line_count = sum(
@@ -457,8 +473,8 @@ class AlmLibrarySizeBudgetTests(unittest.TestCase):
         )
         self.assertLessEqual(
             line_count,
-            5681,
-            f"the core package has {line_count} lines; budget is 5681",
+            5938,
+            f"the core package has {line_count} lines; budget is 5938",
         )
 
 

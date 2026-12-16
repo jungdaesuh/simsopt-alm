@@ -331,6 +331,11 @@ and the help of each module named below.
 | `smooth_min_curve_curve_signed_constraint` | `simsopt_alm.signed_constraints` | Row `minimum_distance - min dist(curve_i, curve_j)`, smooth; returns `(signed, grad, hard_signed)`. |
 | `smooth_min_curve_surface_signed_constraint` | `simsopt_alm.signed_constraints` | Row `minimum_distance - min dist(curve_i, surface)`, smooth. |
 | `smooth_max_curvature_signed_constraint` | `simsopt_alm.signed_constraints` | Row `max(kappa) - threshold` for one curve, smooth. |
+| `measure_alm_state` | `simsopt_alm.measurement` | `measure_alm_state(evaluation, *, multipliers, penalty, settings, effective_feasibility_tol=None, x=None, base_bounds=None, constraint_names=None, constraint_blocks=None)` returns an `ALMStateMeasurement`: the loop's iterate measurement plus the augmented-gradient and KKT norms, complementarity gap, `kkt_point`, PHR terms, the undamped multiplier update with cap flags, and conditioning. `x` is needed only with `base_bounds` (`x=None` is accepted without it; `base_bounds` without `x`, or of another length, raises `ValueError`). Opt-in: `import simsopt_alm` does not load the module. |
+| `ALMStateMeasurement` | `simsopt_alm.measurement` | The frozen measurement `measure_alm_state` returns: `iterate`, `augmented_gradient_norm`, `surrogate_kkt_stationarity_norm`, `complementarity_gap`, `kkt_point`, `penalty_values`, `positive_shift_values`, `augmented_terms`, `raw_dual_estimates`, `dual_update_multipliers` (the undamped PHR projection `min(max(0, λ + ρ g), multiplier_max)`; the loop applies `multiplier_decay_damping` afterwards), `multiplier_cap_binding`, `multiplier_cap_binding_indices`, `conditioning`, `multiplier_interpretation`, `block_diagnostics`. Arrays are read-only copies. |
+| `ALMConditioningMetrics` | `simsopt_alm.measurement` | The conditioning summary `ALMStateMeasurement.conditioning` holds: the base and penalty objective values, the total, base and penalty gradient norms, the penalty-to-base ratios of the objectives and of the gradient norms, and `penalty_gradient_norm` (`penalty_grad_norm` again, under the history entry's key). |
+| `alm_penalty_schedule_tolerances` | `simsopt_alm.measurement` | `alm_penalty_schedule_tolerances(settings, penalty)` returns the `(feasibility, stationarity)` tolerances the loop schedules at that penalty (a scalar or one value per row). |
+| `validate_initial_multipliers` | `simsopt_alm.measurement` | `validate_initial_multipliers(multipliers, n_constraints)` returns an owned `(n_constraints,)` array, finite and nonnegative, or raises `ValueError` (the solver's initial-multiplier validation). |
 
 ### Rows
 
@@ -503,6 +508,13 @@ def hybrid_physics(base_value, base_grad, surrogate, hard, constraint_grads):
   object with `lb`/`ub`. x0 is projected onto the box (as L-BFGS-B does); a
   `resume_from` whose x lies outside it raises `ValueError` (it came from
   other bounds).
+- `dof_scale`: keyword-only; per-coordinate scale of a geometric trust box;
+  with it each inner attempt runs in `y = (x - x_k) / s` inside the absolute
+  box `x_k ± radius * s`, and growth (through
+  `ALMSettings.grown_trust_radius(radius)`) measures a step by
+  `max |step_i| / s_i`; shape (n,), finite and positive, else `ValueError`
+  before any evaluation; None (default) keeps raw coordinates and the
+  relative box.
 - `resume_from`, `on_outer_boundary`: checkpoint/resume (use
   `alm_checkpointing`); resuming needs the same x0 (the checkpoint's x), names
   and blocks.
@@ -794,13 +806,15 @@ tolerances.
 | `trust_radius_init` | None | Initial trust radius of each inner L-BFGS-B attempt: a box of half-width radius x max(1, abs(x_i)) around the iterate. None: no box; a given radius must be positive (`ValueError` otherwise). | A stateful inner solve (Newton warm start) fails on long trial steps: a box keeps the trials near the accepted point. |
 | `trust_radius_min` | 1e-4 | Smallest radius. An attempt whose step is rejected (a rejected or unusable trial, or a higher total) keeps the start iterate at it; a step that only exceeds the feasibility slack (max violation above max(the scheduled tolerance, the start's)) is accepted there, and the outer loop raises the penalty. | Rarely. |
 | `trust_radius_shrink` | 0.5 | Radius factor after a rejected attempt, in (0, 1). | Rarely. |
-| `trust_radius_grow` | 1.5 | Radius factor after an accepted step that used at least half the radius (> 1). | Rarely. |
+| `trust_radius_grow` | 1.5 | Radius factor after an accepted step that used at least half the radius (> 1). Growth goes through `ALMSettings.grown_trust_radius(radius)`. | Rarely. |
 | `max_inner_attempts` | 4 | L-BFGS-B attempts per subproblem; a rejected attempt, or one beyond the feasibility slack, retries with a shrunk radius (only with a trust radius; without one the step beyond the slack is accepted). | Rarely; with a trust radius, more attempts tolerate more rejected trials. |
 | `relaxed_feasibility_gate_cap` | 0.01 | Cap on the loose early feasibility gate that classifies active rows for routing and the dual update: max(`feasibility_tol`, min(scheduled tolerance, cap)). Convergence is judged at `feasibility_tol`, not this gate. | Rarely. |
 | `multiplier_max` | 1e6 | Largest multiplier; a clamped update blocks convergence until a later update is not clamped. `initial_multipliers`, or a resumed checkpoint's multipliers (its best feasible iterate's too), above it raise `ValueError` before any evaluation; they are never clamped. | Multipliers pin at the cap with O(1) rows: a row is nearly infeasible or conflicting; fix the problem first. |
 | `history_max_entries` | 512 | Entries `ALMHistoryRecorder.from_settings` keeps (None: all); `minimize_alm` itself keeps no history. | Long runs whose full history you want. |
 | `continue_on_signal_mismatch` | False | Hybrid quartet only: a stalled mismatch (always a row with a live surrogate shift) keeps re-solving the subproblem instead of raising the penalty. | `signal_mismatch_*` reasons with a smooth surrogate you trust. |
 | `penalty_sufficient_decrease_tau` | 0.5 | ALGENCAN's tau: an infeasible step holds the penalty when the infeasibility measure fell to <= tau x its previous value. | Rarely; smaller raises the penalty sooner. |
+| `trust_radius_max` | None | Largest trust radius any growth rule may reach (`ALMSettings.grown_trust_radius`). None: growth is uncapped. Must be >= `trust_radius_min` and >= `trust_radius_init` when that is set; booleans and non-finite or non-positive values raise `ValueError`. No effect without `trust_radius_init`. | A stateful inner solve fails once the box has grown past a size it tolerates: cap the box there. |
+| `multiplier_decay_damping` | None | Damping θ in (0, 1] of PHR multiplier decreases: a multiplier that would fall moves only θ of the way, clipped to [0, previous] and under `multiplier_max`; increases are not damped. 1.0 normalizes to None (undamped PHR). The cap-binding flags come from the undamped update. | A constraint that turns inactive loses its multiplier in one update and then bounces back: damp the decrease (0.5 halves it per update). |
 
 The loop also schedules looser tolerances early: at penalty rho the
 multiplier-update test holds the max violation to max(`feasibility_tol`,

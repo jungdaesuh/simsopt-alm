@@ -35,6 +35,7 @@ import numpy as np
 
 import simsopt_alm as alm
 import simsopt_alm.errors as alm_errors
+import simsopt_alm.measurement as alm_measurement
 import simsopt_alm.signed_constraints as signed_constraints
 from simsopt_alm import ALMResult, ALMSettings, checkpoint, history, policy
 
@@ -58,6 +59,7 @@ MODULES = {
     "simsopt_alm.checkpoint": checkpoint,
     "simsopt_alm.errors": alm_errors,
     "simsopt_alm.history": history,
+    "simsopt_alm.measurement": alm_measurement,
     "simsopt_alm.policy": policy,
     "simsopt_alm.signed_constraints": signed_constraints,
 }

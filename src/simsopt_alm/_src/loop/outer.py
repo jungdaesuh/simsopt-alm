@@ -39,7 +39,9 @@ from ..inner.attempts import (
     _made_meaningful_inner_progress,
     _normalize_base_bounds,
     _checked_trust_radius,
+    _checked_dof_scale,
     _project_onto_bounds,
+    _require_alm_trust_radius_within_bounds,
     _run_alm_inner_attempts,
 )
 from ..policy.decisions import ALMContinue, ALMConverge, ALMDualUpdateStep, ALMHold, ALMStepDecision, ALMStop
@@ -169,6 +171,7 @@ class _ALMRun(Generic[AcceptedStateT]):
     constraint_names_tuple: Tuple[str, ...]
     constraint_blocks_tuple: Optional[Tuple[str, ...]]
     continuation_policy: ALMContinuationPolicy
+    dof_scale: Optional[np.ndarray] = None
 
     def evaluate_state(self, state: ALMRunState, penalty: float, *, context: str) -> dict:
         """Evaluate this iterate against the constraint schema for the run."""
@@ -271,6 +274,7 @@ class _ALMNormalizedRunInputs:
     update_feasibility_tol: float
     update_stationarity_tol: float
     base_bounds: Optional[List[Tuple[float, float]]]
+    dof_scale: Optional[np.ndarray] = None
 
 def _normalize_alm_run_inputs(
     x0,
@@ -282,11 +286,13 @@ def _normalize_alm_run_inputs(
     snapshot_accepted_state_fn,
     restore_incumbent_state_fn,
     base_bounds=None,
+    dof_scale=None,
 ) -> _ALMNormalizedRunInputs:
     if (snapshot_accepted_state_fn is None) != (restore_incumbent_state_fn is None):
         raise ValueError(
             "snapshot_accepted_state_fn and restore_incumbent_state_fn must be provided together"
         )
+    dof_scale = _checked_dof_scale(dof_scale, np.size(x0))
     # ALMSettings.__post_init__ owns penalty_max / history_max_entries
     # validation; only runtime-supplied values are validated here.
     constraint_names_tuple, constraint_blocks_tuple = _build_constraint_metadata_tuples(
@@ -322,6 +328,7 @@ def _normalize_alm_run_inputs(
         update_feasibility_tol=update_feasibility_tol,
         update_stationarity_tol=update_stationarity_tol,
         base_bounds=base_bounds,
+        dof_scale=dof_scale,
     )
 
 def _apply_alm_penalty_increase(
@@ -621,7 +628,9 @@ def _handle_alm_dual_update_transition(
 ) -> ALMDualUpdate:
     """``max(0, λ + ρg)`` on ``measured``'s preferred dual-update signal at
     its penalty (capped at ``multiplier_max``), with the update tolerances
-    divided by ``penalty_scale`` down to the settings' floors."""
+    divided by ``penalty_scale`` down to the settings' floors. With
+    ``multiplier_decay_damping`` θ, a decrease moves only θ of the way to the
+    PHR value."""
     new_multipliers, cap_binding, cap_binding_indices = (
         _project_nonnegative_multipliers_with_diagnostics(
             run_state.multipliers,
@@ -630,6 +639,16 @@ def _handle_alm_dual_update_transition(
             settings.multiplier_max,
         )
     )
+    if settings.multiplier_decay_damping is not None:
+        theta = float(settings.multiplier_decay_damping)
+        prev = np.asarray(run_state.multipliers, dtype=float)
+        # Translation-invariant update clipped into [0, prev] and multiplier_max,
+        # so float64 rounding on a one-ulp decrease near the cap can never
+        # exceed prev or multiplier_max.
+        damped = np.clip(prev + theta * (new_multipliers - prev), 0.0, prev)
+        if settings.multiplier_max is not None:
+            damped = np.minimum(damped, float(settings.multiplier_max))
+        new_multipliers = np.where(new_multipliers < prev, damped, new_multipliers)
     penalty_tolerance_scale = float(settings.penalty_scale)
     return ALMDualUpdate(
         multipliers=new_multipliers,
@@ -1262,6 +1281,7 @@ def _run_alm_continuation_step(
             constraint_blocks_tuple=run.constraint_blocks_tuple,
             continuation_policy=run.continuation_policy,
             on_accepted_iterate=retain_inner_incumbent,
+            dof_scale=run.dof_scale,
         )
     )
 
@@ -1474,7 +1494,16 @@ def minimize_alm(
     continuation_policy: ALMContinuationPolicy = DEFAULT_CONTINUATION_POLICY,
     *,
     snapshot_inner_state_fn: Optional[Callable[[np.ndarray], Optional[AcceptedStateT]]] = None,
+    dof_scale: Optional[np.ndarray] = None,
 ) -> ALMResult:
+    """Minimize one ALM problem.
+
+    ``dof_scale`` is the per-coordinate scale of a geometric trust box. With
+    it, each inner attempt runs in ``y = (x - x_k) / s`` inside the absolute
+    box ``x_k ± radius * s``, and trust growth measures a step by
+    ``max |step_i| / s_i``. None (default): raw coordinates and the relative
+    box ``radius * max(1, |x_i|)``.
+    """
     if resume_from is not None and (
         initial_multipliers is not None or initial_penalty is not None
     ):
@@ -1493,6 +1522,7 @@ def minimize_alm(
         snapshot_accepted_state_fn,
         restore_incumbent_state_fn,
         base_bounds,
+        dof_scale,
     )
     constraint_names_tuple = normalized.constraint_names_tuple
     constraint_blocks_tuple = normalized.constraint_blocks_tuple
@@ -1518,6 +1548,10 @@ def minimize_alm(
         # continue the run that wrote it.
         if not np.array_equal(_project_onto_bounds(resume_x, normalized.base_bounds), resume_x):
             raise ValueError("resume_from.state.x lies outside base_bounds")
+        if resumed.best_feasible is not None:
+            bf_x = np.asarray(resumed.best_feasible.x, dtype=float)
+            if not np.array_equal(_project_onto_bounds(bf_x, normalized.base_bounds), bf_x):
+                raise ValueError("resume_from.state.best_feasible.x lies outside base_bounds")
         if not np.array_equal(normalized.x, resume_x):
             raise ValueError("x0 does not match resume_from.state.x")
         if resume_from.constraint_names != constraint_names_tuple:
@@ -1545,7 +1579,9 @@ def minimize_alm(
             update_feasibility_tol=float(resumed.update_feasibility_tol),
             update_stationarity_tol=float(resumed.update_stationarity_tol),
             total_inner_iterations=int(resumed.total_inner_iterations),
-            trust_radius=resumed.trust_radius,
+            trust_radius=_require_alm_trust_radius_within_bounds(
+                resumed.trust_radius, settings, label="resume ALM trust_radius"
+            ),
             cap_binding_detected=bool(resumed.cap_binding_detected),
             cap_binding_indices=set(resumed.cap_binding_indices),
             penalty_cap_reached=bool(resumed.penalty_cap_reached),
@@ -1611,6 +1647,7 @@ def minimize_alm(
         constraint_names_tuple=constraint_names_tuple,
         constraint_blocks_tuple=constraint_blocks_tuple,
         continuation_policy=continuation_policy,
+        dof_scale=normalized.dof_scale,
     )
     # Whether the run ends because the call's maxiter budget is spent; then
     # its termination reason is the latest step's action.

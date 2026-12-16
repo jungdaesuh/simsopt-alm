@@ -25,6 +25,7 @@ from pathlib import Path
 import simsopt_alm as alm
 from simsopt_alm import checkpoint as alm_checkpoint
 from simsopt_alm import history as alm_history
+from simsopt_alm import measurement as alm_measurement
 from simsopt_alm import policy as alm_policy
 
 # The distribution: pyproject.toml, src/, examples/ and tests/.
@@ -150,7 +151,7 @@ def _public_annotated_objects():
     """``(label, object)`` for each public class, its public methods and each
     public function the package, its policy facade, its plugin modules or the
     examples export."""
-    modules = (alm, alm_checkpoint, alm_history, alm_policy, *EXAMPLE_MODULES)
+    modules = (alm, alm_checkpoint, alm_history, alm_policy, alm_measurement, *EXAMPLE_MODULES)
     owners = {module.__name__ for module in EXAMPLE_MODULES}
     seen = set()
     for module in modules:
